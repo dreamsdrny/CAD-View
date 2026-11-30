@@ -227,3 +227,6 @@ aqtinstall.log
 
 # Local packaged release binaries kept for manual testing (not source)
 CAD-test-software/
+
+# Local assistant memory index (session state, never part of the source tree)
+.memsearch/
