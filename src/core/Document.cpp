@@ -1,5 +1,6 @@
 #include "Document.h"
 #include <algorithm>
+#include <limits>
 
 namespace cad {
 EntityId Document::allocateId() { return nextId_++; }
@@ -103,10 +104,10 @@ QRectF Document::bounds(bool visibleOnly) const {
     return extrema.isEmpty()?QRectF(-50,-35,100,70):geo::bounds(extrema);
 }
 QString Document::unitName() const {
-    switch(units) {case 1:return "inch";case 4:return "mm";case 5:return "cm";case 6:return "m";case 9:return "mil";case 13:return "µm";default:return "图形单位";}
+    switch(units) {case 1:return "inch";case 2:return "ft";case 4:return "mm";case 5:return "cm";case 6:return "m";case 9:return "mil";case 13:return "µm";case 0:return "图形单位";default:return "未支持单位 ("+QString::number(units)+")";}
 }
 double Document::mmPerUnit(int units) {
-    switch(units) {case 1:return 25.4;case 5:return 10.;case 6:return 1000.;case 9:return 0.0254;case 13:return 0.001;case 4:default:return 1.;}
+    switch(units) {case 1:return 25.4;case 2:return 304.8;case 5:return 10.;case 6:return 1000.;case 9:return 0.0254;case 13:return 0.001;case 0:case 4:return 1.;default:return std::numeric_limits<double>::quiet_NaN();}
 }
 double Document::mmPerUnit() const {return mmPerUnit(units);}
 QString Document::dualLengthInUnits(double length,int units,int mmPrecision,int milPrecision) {

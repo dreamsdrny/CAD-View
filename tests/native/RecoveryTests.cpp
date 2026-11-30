@@ -46,7 +46,7 @@ private slots:
     void untitledRecoveryIsUnsavedAndOriginalUntouched() {
         QTemporaryDir temp;QVERIFY(temp.isValid());auto root=temp.filePath("recovery");
         auto original=temp.filePath("原图[01].dwg");QFile source(original);QVERIFY(source.open(QIODevice::WriteOnly));source.write("AC1032 original");source.close();
-        auto before=readBytes(original);auto document=drawing();document->title="中文图纸";document->path=original;
+        auto before=readBytes(original);auto document=drawing();document->title="中文图纸";document->path=original;document->protectedSourcePaths={original};
         auto layers=document->layers;layers.insert("编辑层",Layer{"编辑层"});document->changeLayers("layer",layers);document->currentLayer="编辑层";
         {
             RecoveryManager manager(root);QSignalSpy saved(&manager,&RecoveryManager::snapshotSaved);QSignalSpy errors(&manager,&RecoveryManager::failure);
@@ -59,7 +59,7 @@ private slots:
         RecoveryManager manager(root);auto entries=manager.available();QCOMPARE(entries.size(),1);
         QCOMPARE(entries[0].title,QString("中文图纸"));QCOMPARE(entries[0].originalPath,original);QVERIFY(entries[0].error.isEmpty());
         auto restored=manager.restore(entries[0]);QVERIFY(restored.modified());QVERIFY(restored.path.isEmpty());QVERIFY(!restored.canUndo());
-        QCOMPARE(restored.title,QString("中文图纸（已恢复）"));QCOMPARE(restored.currentLayer,QString("编辑层"));QCOMPARE(restored.entities.size(),1);
+        QCOMPARE(restored.title,QString("中文图纸（已恢复）"));QCOMPARE(restored.currentLayer,QString("编辑层"));QCOMPARE(restored.entities.size(),1);QCOMPARE(restored.protectedSourcePaths,QStringList{original});
         QCOMPARE(restored.entities.begin()->points.last(),QPointF(10,0));QCOMPARE(readBytes(original),before);
         QVERIFY(QFile::exists(entries[0].filePath));QVERIFY(manager.discard(entries[0]));QVERIFY(manager.available().isEmpty());QCOMPARE(readBytes(original),before);
     }

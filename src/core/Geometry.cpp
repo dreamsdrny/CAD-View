@@ -53,9 +53,12 @@ double segmentGap(QPointF a,QPointF b,QPointF c,QPointF d) {
 }
 double signedArea(const QVector<QPointF>& points) {
     if(points.size()<3) return 0;
-    double area=0;
-    for(qsizetype i=0;i<points.size();++i) area+=cross(points[i],points[(i+1)%points.size()]);
-    return area/2;
+    const auto origin=points.first();long double area=0;
+    for(qsizetype i=0;i<points.size();++i) {
+        auto a=points[i]-origin,b=points[(i+1)%points.size()]-origin;
+        area+=(long double)a.x()*b.y()-(long double)a.y()*b.x();
+    }
+    return double(area/2);
 }
 double polyLength(const QVector<QPointF>& points,bool closed) {
     double total=0;

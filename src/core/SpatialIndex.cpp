@@ -9,8 +9,10 @@ std::unique_ptr<SpatialIndex::Node> SpatialIndex::build(QVector<Entry> entries) 
     for(const auto& e:entries)node->box=node->box.united(e.box);
     if(entries.size()<=16) {node->entries=std::move(entries);return node;}
     bool x=node->box.width()>=node->box.height();
-    std::sort(entries.begin(),entries.end(),[x](const Entry& a,const Entry& b){return x?a.box.center().x()<b.box.center().x():a.box.center().y()<b.box.center().y();});
     auto middle=entries.size()/2;
+    // Only the median partition is needed; fully sorting every subtree adds
+    // unnecessary work when rebuilding indexes for large drawings.
+    std::nth_element(entries.begin(),entries.begin()+middle,entries.end(),[x](const Entry& a,const Entry& b){return x?a.box.center().x()<b.box.center().x():a.box.center().y()<b.box.center().y();});
     node->left=build(entries.mid(0,middle));node->right=build(entries.mid(middle));return node;
 }
 void SpatialIndex::rebuild(const Document& document) {

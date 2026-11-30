@@ -1,4 +1,5 @@
 #include "DxfAdapter.h"
+#include "FileSafety.h"
 #include "core/DimensionLayout.h"
 #include <QFile>
 #include <QFileInfo>
@@ -11,6 +12,7 @@
 #include <QRegularExpression>
 #include <QStringDecoder>
 #include <QCryptographicHash>
+#include <cstring>
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -74,11 +76,66 @@ bool saneGeometry(const Entity& e,double limit) {
     return true;
 }
 void checkCancelled(const DxfReadOptions& options) {if(options.cancelled&&options.cancelled())fail("DXF 读取已取消。");}
-Tags parseTags(const QByteArray& bytes,const DxfReadOptions& options={}) {
+bool binaryDxf(const QByteArray& bytes){return bytes.startsWith(QByteArray("AutoCAD Binary DXF\r\n\x1a\0",22));}
+Tags parseBinaryTags(const QByteArray& bytes,const DxfReadOptions& options,int* escapedNewlines){
+    if(!binaryDxf(bytes))fail("二进制 DXF 文件头不完整或无效。");
+    if(bytes.size()>options.maxBytes)fail("DXF 文件超过大小限制。");
+    qsizetype pos=22;Tags result;qsizetype records=0,vertices=0;bool lwpolyline=false;
+    // R12 uses one-byte codes (255 introduces a 16-bit extended code); later
+    // files use 16-bit little-endian codes. Both start with group 0 SECTION.
+    if(bytes.size()<pos+3||bytes[pos]!=0)fail("二进制 DXF 首个组码无效。");
+    bool old=bytes[pos+1]!=0,sawEof=false;
+    auto require=[&](qsizetype count){if(count<0||pos>bytes.size()-count)fail("二进制 DXF 数据截断。 ");};
+    auto readUnsigned=[&](int size)->quint64 {require(size);quint64 value=0;for(int i=0;i<size;++i)value|=quint64(uchar(bytes[pos+i]))<<(8*i);pos+=size;return value;};
+    auto in=[](int code,int lo,int hi){return code>=lo&&code<=hi;};
+    while(pos<bytes.size()){
+        if(result.size()%4096==0)checkCancelled(options);
+        int code=int(readUnsigned(old?1:2));if(old&&code==255)code=int(readUnsigned(2));
+        if(code<0||code>1071)fail("二进制 DXF 含无效组码。");
+        QByteArray value;
+        if(in(code,310,319)||code==1004){int length=int(readUnsigned(1));require(length);value=bytes.mid(pos,length).toHex().toUpper();pos+=length;}
+        else if(in(code,10,59)||in(code,110,149)||in(code,210,239)||in(code,460,469)||in(code,1010,1059)){
+            quint64 bits=readUnsigned(8);double number;std::memcpy(&number,&bits,sizeof(number));
+            if(!std::isfinite(number))fail(QString("二进制 DXF 组码 %1 含无效数值。").arg(code));
+            value=QByteArray::number(number,'g',17);
+        }else if(in(code,60,79)||in(code,170,179)||in(code,270,289)||in(code,370,389)||in(code,400,409)||in(code,1060,1070)){
+            quint16 rawValue=quint16(readUnsigned(2));qint16 signedValue;std::memcpy(&signedValue,&rawValue,sizeof(signedValue));value=QByteArray::number(signedValue);
+        }else if(in(code,90,99)||in(code,420,429)||in(code,440,459)||code==1071){
+            quint32 rawValue=quint32(readUnsigned(4));qint32 signedValue;std::memcpy(&signedValue,&rawValue,sizeof(signedValue));value=QByteArray::number(signedValue);
+        }else if(in(code,160,169)){
+            quint64 rawValue=readUnsigned(8);qint64 signedValue;std::memcpy(&signedValue,&rawValue,sizeof(signedValue));value=QByteArray::number(signedValue);
+        }else if(in(code,290,299))value=QByteArray::number(readUnsigned(1));
+        else {
+            auto end=bytes.indexOf('\0',pos);if(end<0)fail("二进制 DXF 字符串未终止。");
+            if(end-pos>options.maxBytes/2)fail("二进制 DXF 单个字符串过长。");
+            value=bytes.mid(pos,end-pos);pos=end+1;
+            // An ASCII DXF value occupies one physical line. Translate raw
+            // embedded newline controls to DXF text escapes; the file-based
+            // path still protects the original binary bytes from overwrite.
+            if(value.contains('\n')||value.contains('\r')){
+                value.replace("\r\n","\\P");value.replace("\r","\\P");value.replace("\n","\\P");if(escapedNewlines)++*escapedNewlines;
+            }
+        }
+        if(code==0){if(++records>options.maxRecords)fail("DXF 记录数超过限制。");vertices=0;lwpolyline=value.trimmed()=="LWPOLYLINE";}
+        if(lwpolyline&&code==10&&++vertices>options.maxVerticesPerEntity)fail("DXF 单个对象的顶点数超过限制。");
+        if(result.size()>=options.maxTags)fail("DXF 组码数量超过限制。");
+        result.append({code,value});
+        if(code==0&&value.trimmed()=="EOF"){sawEof=true;break;}
+    }
+    if(!sawEof)fail("二进制 DXF 缺少 EOF，文件可能损坏。");
+    if(pos!=bytes.size())fail("二进制 DXF 的 EOF 后存在额外数据，无法安全转换；请在专业 CAD 中检查该文件。");
+    bool declaresR12=false,declaresLater=false;
+    for(qsizetype i=0;i+1<result.size();++i)if(result[i].code==9&&result[i].raw=="$ACADVER"){
+        const auto version=result[i+1].raw.trimmed();declaresR12=version.startsWith("AC")&&version<"AC1012";declaresLater=version.startsWith("AC")&&version>="AC1012";break;
+    }
+    if((old&&declaresLater)||(!old&&declaresR12))fail("二进制 DXF 组码格式与声明版本不一致，文件可能损坏。");
+    return result;
+}
+Tags parseTags(const QByteArray& bytes,const DxfReadOptions& options={},int* binaryEscapedNewlines=nullptr) {
     checkCancelled(options);
     if(bytes.size()>options.maxBytes)fail("DXF 文件超过大小限制。");
-    if(bytes.startsWith("AutoCAD Binary DXF"))fail("首版 C++ 适配器支持 ASCII DXF；请先将二进制 DXF 转为 ASCII DXF。");
-    Tags result;qsizetype records=0,vertices=0,pos=0;bool lwpolyline=false;
+    if(bytes.startsWith("AutoCAD Binary DXF"))return parseBinaryTags(bytes,options,binaryEscapedNewlines);
+    Tags result;qsizetype records=0,vertices=0,pos=bytes.startsWith("\xEF\xBB\xBF")?3:0;bool lwpolyline=false;
     auto line=[&]() {
         qsizetype end=bytes.indexOf('\n',pos);if(end<0)end=bytes.size();
         auto value=bytes.mid(pos,end-pos);pos=end<bytes.size()?end+1:end;
@@ -274,11 +331,13 @@ std::optional<Entity> convert(const Record& r,const DxfReadOptions& options,QHas
     } else if(r.type=="HATCH") {
         // Display solid polyline boundaries only. Keep the original HATCH and its
         // associations untouched; this entity is a read-only drawing preview.
-        if(intNum(t,70)!=1)return {};
+        // Patterned HATCH is deliberately not rendered as solid: its boundary
+        // can be useful for preview, but its original hatch lines are not drawn.
+        const bool patterned=intNum(t,70)!=1;
         int style=intNum(t,75);if(style<0||style>2)return {};
         double paths=num(t,91);if(paths<1||paths!=std::floor(paths)||paths>t.size())return {};
         qsizetype pathCount=qsizetype(paths),totalVertices=0;
-        e.kind=Kind::Hatch;e.readOnly=true;
+        e.kind=patterned?Kind::Polyline:Kind::Hatch;e.readOnly=true;e.closed=patterned;
         qsizetype i=0;while(i<t.size()&&t[i].code!=91)++i;
         for(qsizetype path=0;path<pathCount;++path) {
             checkCancelled(options);
@@ -308,6 +367,9 @@ std::optional<Entity> convert(const Record& r,const DxfReadOptions& options,QHas
             i=end;
         }
         if(e.hatchLoops.isEmpty())return {};
+        // A single closed boundary can safely use the normal outline renderer.
+        // Multiple loops need a separate multi-loop outline representation.
+        if(patterned){if(e.hatchLoops.size()!=1)return {};e.hatchLoops.clear();}
     } else if(r.type=="ELLIPSE") {
         e.kind=Kind::Ellipse;e.points={point(t),point(t,11)};e.ratio=num(t,40,0.5);e.start=num(t,41);e.sweep=num(t,42,2*geo::pi);
         if(e.sweep<=e.start)e.sweep+=2*geo::pi;
@@ -539,14 +601,20 @@ Document DxfAdapter::read(const QString& path,const DxfReadOptions& options) {
     if(file.size()>options.maxBytes)fail("DXF 文件超过大小限制。");
     QByteArray bytes;
     while(!file.atEnd()){checkCancelled(options);auto chunk=file.read(1024*1024);if(chunk.isEmpty()&&file.error()!=QFileDevice::NoError)fail(file.errorString());bytes+=chunk;if(bytes.size()>options.maxBytes)fail("DXF 文件超过大小限制。");}
-    auto d=parse(bytes,options);d.path=path;d.title=QFileInfo(path).completeBaseName();return d;
+    auto d=parse(bytes,options);d.path=path;d.title=QFileInfo(path).completeBaseName();
+    if(binaryDxf(bytes))d.protectedSourcePaths.append(QFileInfo(path).absoluteFilePath());
+    return d;
 }
 Document DxfAdapter::parse(const QByteArray& bytes,const DxfReadOptions& options) {
-    auto tags=parseTags(bytes,options);checkCancelled(options);auto recs=records(tags,options);bool entitiesSection=false,eof=false;
-    Document d;d.sourceDxf=bytes;d.units=0;QHash<QString,QByteArray> attributesCache;qsizetype expandedBytes=0;
+    int binaryEscapedNewlines=0;auto tags=parseTags(bytes,options,&binaryEscapedNewlines);checkCancelled(options);auto recs=records(tags,options);bool entitiesSection=false,eof=false;
+    // Remove an optional UTF-8 BOM from the retained source too, otherwise the
+    // writer would parse the first group code differently on a subsequent save.
+    Document d;d.sourceDxf=binaryDxf(bytes)?encode(tags):(bytes.startsWith("\xEF\xBB\xBF")?bytes.mid(3):bytes);
+    if(d.sourceDxf.size()>options.maxBytes)fail("二进制 DXF 转为文本后超过大小限制。");
+    d.units=0;QHash<QString,QByteArray> attributesCache;qsizetype expandedBytes=0;
     for(const auto& r:recs){auto layer=str(r.tags,8);if(!layer.isEmpty())d.sourceLayerKeys[layer].insert(r.key);}
     for(qsizetype i=0;i<tags.size();++i)if(tags[i].code==9&&string(tags[i].raw)=="$INSUNITS"&&i+1<tags.size())d.units=intNum(tags.mid(i+1,1),70);
-    QMap<QString,int> skipped;int partialInserts=0,splinePreviews=0,textPreviews=0,dimensionPreviews=0,dimensionTextEditors=0,paperEntities=0;
+    QMap<QString,int> skipped;int partialInserts=0,splinePreviews=0,textPreviews=0,dimensionPreviews=0,dimensionTextEditors=0,paperEntities=0,complexOutlines=0,patternHatchPreviews=0;
     Blocks blocks;QString blockName;
     for(const auto& r:recs)if(r.section=="BLOCKS") {
         checkCancelled(options);
@@ -601,21 +669,28 @@ Document DxfAdapter::parse(const QByteArray& bytes,const DxfReadOptions& options
                 continue;
             }
             auto e=convert(r,options,&attributesCache);
-            if(e){if(e->kind==Kind::SplinePreview)++splinePreviews;if(e->kind==Kind::Text&&e->readOnly)++textPreviews;if(e->readOnly)e->sourceKey=r.key+"/preview";d.load(*e);
+            if(e){if(e->kind==Kind::SplinePreview)++splinePreviews;if(e->kind==Kind::Text&&e->readOnly)++textPreviews;if(r.type=="HATCH"&&e->kind==Kind::Polyline)++patternHatchPreviews;if(e->readOnly)e->sourceKey=r.key+"/preview";d.load(*e);
                 if(!e->readOnly)d.importedKeys.insert(r.key);
             }else skipped[r.type]++;
         }
     }
     if(!entitiesSection||!eof)fail("文件缺少 ENTITIES 或 EOF，无法作为完整 DXF 打开。");
-    recordNumber=0;for(const auto& e:d.entities){if(++recordNumber%1024==0)checkCancelled(options);d.baseline.insert(e.sourceKey,e);if(!d.layers.contains(e.layer))d.layers.insert(e.layer,Layer{e.layer});}
+    recordNumber=0;for(const auto& e:d.entities){if(++recordNumber%1024==0)checkCancelled(options);d.baseline.insert(e.sourceKey,e);if(!d.layers.contains(e.layer))d.layers.insert(e.layer,Layer{e.layer});
+        if(e.kind==Kind::Polyline||e.kind==Kind::Rectangle){geo::TessellationStatus status;e.outline(e.maximumWidth()>0?0.001:0.01,&status);if(status.budgetExceeded)++complexOutlines;}
+        else if(e.kind==Kind::Hatch)for(qsizetype i=0;i<e.hatchLoops.size();++i){auto begin=e.hatchLoops[i],end=i+1<e.hatchLoops.size()?e.hatchLoops[i+1]:e.points.size();if(begin<0||end<=begin||end>e.points.size())continue;Entity loop;loop.kind=Kind::Polyline;loop.closed=true;loop.points=e.points.mid(begin,end-begin);loop.bulges=e.bulges.mid(begin,end-begin);geo::TessellationStatus status;loop.outline(0.001,&status);if(status.budgetExceeded){++complexOutlines;break;}}}
     d.sourceLayers=d.layers;
     for(auto it=skipped.begin();it!=skipped.end();++it)d.warnings.append(QString("%1 × %2 暂不显示/编辑，保存时保留源记录。").arg(it.key()).arg(it.value()));
     if(partialInserts)d.warnings.append(QString("%1 个块部分显示；为保护原始数据，这些块只读，保存时保留原始块引用。").arg(partialInserts));
     if(splinePreviews)d.warnings.append(QString("SPLINE × %1 为近似只读预览，不参与捕捉、长度和工程间距计算；保存时保留原记录。").arg(splinePreviews));
+    if(patternHatchPreviews)d.warnings.append(QString("图案 HATCH × %1 仅显示闭合边界，不显示填充线；为只读预览，不参与拼版或工程检查，保存时保留原记录。").arg(patternHatchPreviews));
+    if(complexOutlines)d.warnings.append(QString("%1 个复杂多段线或填充边界超出显示离散预算，可能仅显示外接范围或省略；PDF 和工程检查将拒绝超预算结果，请勿据此出图。").arg(complexOutlines));
     if(textPreviews)d.warnings.append(QString("文字 × %1 为只读预览：支持 MTEXT 段落、栏宽自动换行及 TEXT 对齐；字体和复杂格式可能不同，保存时保留原记录。").arg(textPreviews));
     if(dimensionPreviews)d.warnings.append(QString("DIMENSION × %1 按原始图形块预览，尺寸线和箭头不可改几何，但选中任意部分可删除整条标注；其中 %2 个支持双击编辑单行文字 / 公差（<> 保留原实测值）。").arg(dimensionPreviews).arg(dimensionTextEditors));
     if(paperEntities)d.warnings.append(QString("布局/图纸空间 × %1 条记录未显示；当前画布仅显示模型空间，保存时保留源记录。").arg(paperEntities));
     if(d.units==0)d.warnings.append("文件未声明单位，按图形坐标单位显示。");
+    else if(!std::isfinite(Document::mmPerUnit(d.units)))d.warnings.append(QString("DXF 单位代码 %1 尚不支持换算；请确认实际单位并通过文件菜单设置后再进行工程计算。").arg(d.units));
+    if(binaryDxf(bytes))d.warnings.prepend("二进制 DXF 已转为 ASCII 工作副本；不覆盖原文件，保存时须另存为新 DXF。请检查不支持的对象和编码。");
+    if(binaryEscapedNewlines)d.warnings.append(QString("二进制 DXF 中 %1 个字符串含原始换行，已转为 DXF 段落转义；可能改变不支持对象的显示，须人工核对。").arg(binaryEscapedNewlines));
     for(const auto& l:d.layers)if(l.visible&&!l.locked){d.currentLayer=l.name;break;}
     d.markSaved();return d;
 }
@@ -830,9 +905,12 @@ QByteArray DxfAdapter::serialize(const Document& d) {
     }
     return encode(out);
 }
-void DxfAdapter::write(const Document& d,const QString& path) {
-    auto data=serialize(d);QSaveFile file(path);
-    if(!file.open(QIODevice::WriteOnly)||file.write(data)!=data.size()||!file.commit())fail("DXF 保存失败："+file.errorString());
+void DxfAdapter::write(const Document& d,const QString& path,const std::function<void()>& beforeCommit) {
+    protectSources(d,path);
+    auto data=serialize(d);QSaveFile file(path);file.setDirectWriteFallback(false);
+    if(!file.open(QIODevice::WriteOnly)||file.write(data)!=data.size())fail("DXF 保存失败："+file.errorString());
+    protectSources(d,path);if(beforeCommit)beforeCommit();
+    if(!file.commit())fail("DXF 保存失败："+file.errorString());
 }
 bool DxfAdapter::sourceLayerInUse(const Document& d,const QString& layer) {
     if(d.sourceDxf.isEmpty())return false;

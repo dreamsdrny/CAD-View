@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QSaveFile>
 #include <QStandardPaths>
@@ -32,6 +33,7 @@ QJsonObject readHeader(QFile& file) {
     if(bytes.size()!=size||error.error!=QJsonParseError::NoError||!json.isObject())fail("恢复快照元数据损坏。");
     auto header=json.object();auto checksum=header.value("sha256").toString();
     if(header.value("version").toInt()!=1||!header.value("title").isString()||!header.value("originalPath").isString()
+       ||(header.contains("protectedSourcePaths")&&!header.value("protectedSourcePaths").isArray())
        ||!QDateTime::fromString(header.value("savedAt").toString(),Qt::ISODateWithMs).isValid()
        ||checksum.size()!=64||QByteArray::fromHex(checksum.toLatin1()).size()!=32)
         fail("恢复快照元数据不完整或版本不受支持。");
@@ -52,6 +54,7 @@ void writeSnapshot(const Document& document,const QString& path) {
     QJsonObject metadata{{"version",1},{"title",document.title},{"originalPath",document.path},
         {"currentLayer",document.currentLayer},{"savedAt",QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
         {"sha256",QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex())}};
+    metadata.insert("protectedSourcePaths",QJsonArray::fromStringList(document.protectedSourcePaths));
     auto header=QJsonDocument(metadata).toJson(QJsonDocument::Compact);
     if(header.size()>maxHeader)fail("恢复快照元数据超过限制。");
     QSaveFile file(path);file.setDirectWriteFallback(false);
@@ -187,7 +190,7 @@ Document RecoveryManager::restore(const RecoveryEntry& entry) const {
     auto document=io::DxfAdapter::parse(bytes);
     document.title=header.value("title").toString()+"（已恢复）";
     // Never turn Ctrl+S into an accidental overwrite of the original DWG/DXF.
-    document.path.clear();auto layer=header.value("currentLayer").toString();
+    document.path.clear();for(const auto& path:header.value("protectedSourcePaths").toArray())if(path.isString())document.protectedSourcePaths.append(path.toString());auto layer=header.value("currentLayer").toString();
     if(document.layers.contains(layer))document.currentLayer=layer;
     document.markUnsaved();return document;
 }

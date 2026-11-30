@@ -6,6 +6,7 @@ namespace cad::edit {
 static void fail(const char* message) {throw std::runtime_error(message);}
 Entity clone(const Entity& e) {auto result=e;result.id=0;result.sourceKey.clear();result.sourceAttributes.clear();return result;}
 Entity offset(const Entity& e,double amount) {
+    if(!e.sourceKey.isEmpty()||!e.sourceAttributes.isEmpty())fail("偏移源 DXF 对象可能丢失线型或扩展属性，请先在专业 CAD 中处理。");
     auto r=clone(e);
     if(e.kind==Kind::Circle) {r.radius+=amount;if(r.radius<=geo::epsilon)fail("偏移后的半径必须大于 0。");}
     else if(e.kind==Kind::Line) {
@@ -39,6 +40,8 @@ Entity offset(const Entity& e,double amount) {
 }
 QVector<Entity> explode(const Entity& e) {
     if(e.kind!=Kind::Polyline&&e.kind!=Kind::Rectangle)fail("请选择多段线或矩形进行分解。");
+    if(e.maximumWidth()>0)fail("带宽多段线分解会丢失实体宽度，已禁止操作。");
+    if(!e.sourceKey.isEmpty()||!e.sourceAttributes.isEmpty())fail("源 DXF 多段线分解可能丢失线型或扩展属性，请先在专业 CAD 中处理。");
     QVector<Entity> result;
     qsizetype count=e.closed?e.points.size():e.points.size()-1;
     for(qsizetype i=0;i<count;++i) {
@@ -51,7 +54,9 @@ QVector<Entity> explode(const Entity& e) {
 }
 Entity join(const QVector<Entity>& lines,double tolerance) {
     if(lines.size()<2)fail("至少选择两条端点连续的直线。");
-    for(const auto& e:lines)if(e.kind!=Kind::Line||e.layer!=lines[0].layer)fail("合并需要同图层直线。");
+    for(const auto& e:lines){if(e.kind!=Kind::Line||e.layer!=lines[0].layer)fail("合并需要同图层直线。");
+        if(!e.sourceKey.isEmpty()||!e.sourceAttributes.isEmpty())fail("合并源 DXF 直线可能丢失线型或扩展属性，请先在专业 CAD 中处理。");
+        if(e.color!=lines[0].color)fail("合并直线的颜色属性不同，请先统一属性。");}
     Entity result=clone(lines[0]);result.kind=Kind::Polyline;
     auto remaining=lines.mid(1);
     while(!remaining.isEmpty()) {

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <algorithm>
 #include <limits>
+#include <stdexcept>
 
 namespace cad::ui {
 namespace {
@@ -61,9 +62,13 @@ QPainterPath CadCanvas::pathFor(const Entity& e, const Document* document) {
     if(e.maximumWidth()>0) {
         QPainterPath filled;filled.setFillRule(Qt::WindingFill);
         qsizetype count=e.closed?e.points.size():e.points.size()-1;
+        qsizetype generatedPoints=0;
         for(qsizetype i=0;i<count;++i) {
             auto a=e.points[i],b=e.points[(i+1)%e.points.size()];
             auto arc=geo::bulgeArc(a,b,e.bulges.value(i));
+            if(arc){int segments=0;geo::tessellationStatus(arc->radius,arc->sweep*geo::pi/180,0.001,2,8192,segments);generatedPoints+=segments+1;}
+            else generatedPoints+=2;
+            if(generatedPoints>200000){QPainterPath fallback;fallback.addRect(e.bounds());return fallback;}
             auto pts=arc?geo::arcPoints(*arc,0.001):QVector<QPointF>{a,b};
             auto widths=e.constantWidth>0?qMakePair(e.constantWidth,e.constantWidth):e.widths.value(i);
             QPainterPath center;center.moveTo(a);for(qsizetype j=1;j<pts.size();++j)center.lineTo(pts[j]);
@@ -87,7 +92,9 @@ QPainterPath CadCanvas::pathFor(const Entity& e, const Document* document) {
         }
         return filled;
     }
-    auto points=e.outline(0.01);if(!points.isEmpty()){path.moveTo(points[0]);for(qsizetype i=1;i<points.size();++i)path.lineTo(points[i]);if(e.isClosed())path.closeSubpath();}return path;
+    geo::TessellationStatus status;auto points=e.outline(0.01,&status);
+    if(points.isEmpty()&&status.budgetExceeded){path.addRect(e.bounds());return path;}
+    if(!points.isEmpty()){path.moveTo(points[0]);for(qsizetype i=1;i<points.size();++i)path.lineTo(points[i]);if(e.isClosed())path.closeSubpath();}return path;
 }
 void CadCanvas::synchronize() {
     // Keep geometry snapshots, but defer path generation until an entity is visible,
@@ -115,8 +122,9 @@ const QPainterPath& CadCanvas::cachedPath(EntityId id) {
     return it->path;
 }
 void CadCanvas::fitDrawing() {
-    auto b=document->bounds();center_=b.center();scale_=std::clamp(std::min(width()/std::max(10.,b.width()),height()/std::max(10.,b.height()))*0.85,1e-5,1e5);update();
+    fitRegion(document->bounds());
 }
+void CadCanvas::fitRegion(QRectF b) {b=b.normalized();center_=b.center();scale_=std::clamp(std::min(width()/std::max(10.,b.width()),height()/std::max(10.,b.height()))*0.85,1e-5,1e5);update();}
 void CadCanvas::panByPixels(QPointF delta) {
     if(delta.isNull())return;
     // Screen Y is inverted, so moving the sheet down increases center_.y.
@@ -435,6 +443,12 @@ void CadCanvas::keyPressEvent(QKeyEvent* e) {
     else if(e->key()==Qt::Key_Delete)deleteSelection();else QWidget::keyPressEvent(e);
 }
 void CadCanvas::renderDocument(QPainter& painter,QRectF target,bool dark) {
+    for(const auto& e:document->entities)if(document->layers.value(e.layer).visible) {
+        auto check=[&](const Entity& contour,double tolerance){geo::TessellationStatus status;contour.outline(tolerance,&status);
+            if(status.budgetExceeded)throw std::runtime_error("PDF 包含超出离散精度或顶点预算的轮廓，不能使用简化外接范围输出。");};
+        if(e.kind==Kind::Polyline||e.kind==Kind::Rectangle)check(e,e.maximumWidth()>0?0.001:0.01);
+        else if(e.kind==Kind::Hatch)for(qsizetype i=0;i<e.hatchLoops.size();++i){auto begin=e.hatchLoops[i],end=i+1<e.hatchLoops.size()?e.hatchLoops[i+1]:e.points.size();if(begin<0||end<=begin||end>e.points.size())throw std::runtime_error("PDF 填充边界无效。");Entity loop;loop.kind=Kind::Polyline;loop.closed=true;loop.points=e.points.mid(begin,end-begin);loop.bulges=e.bulges.mid(begin,end-begin);check(loop,0.001);}
+    }
     auto box=document->bounds();double s=std::min(target.width()/std::max(box.width()+4,1.),target.height()/std::max(box.height()+4,1.));
     painter.save();if(dark)painter.fillRect(target,QColor("#101922"));painter.translate(target.center());painter.scale(s,-s);painter.translate(-box.center());painter.setRenderHint(QPainter::Antialiasing);
     for(const auto& e:document->entities)if(document->layers.value(e.layer).visible){QPen pen(dark?(e.color.isValid()?e.color:document->layers.value(e.layer).color):QColor("#172633"),0);pen.setCosmetic(true);painter.setPen(pen);painter.setBrush(e.kind==Kind::Text||e.kind==Kind::Hatch||e.maximumWidth()>0?QBrush(pen.color()):QBrush(Qt::NoBrush));painter.drawPath(cachedPath(e.id));}

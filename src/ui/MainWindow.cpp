@@ -3,11 +3,14 @@
 #include "MeasurePanel.h"
 #include "RecoveryManager.h"
 #include "PanelizationDialog.h"
+#include "StepViewer.h"
 #include "branding/AppBrand.h"
 #include "core/Editing.h"
 #include "core/TextLayout.h"
 #include "core/DimensionLayout.h"
 #include "io/DwgAdapter.h"
+#include "io/DrawingFormat.h"
+#include "io/FileSafety.h"
 #include <QtConcurrent>
 #include <QFutureWatcher>
 #include <QTabWidget>
@@ -51,15 +54,20 @@
 #include <cmath>
 #include <stdexcept>
 #include <QRegularExpression>
+#include <QCryptographicHash>
 #include <algorithm>
 #include <atomic>
 
 namespace cad::ui {
 QString applicationStyle() {return branding::AppBrand::styleSheet();}
 namespace {
-struct OpenResult {Document document;QString error;};
-struct SaveResult {QString error;};
+struct OpenResult {Document document;QString error;QByteArray sourceHash;};
+struct SaveResult {QString error;QByteArray fileHash;bool writtenButUnverified=false;};
 struct AnalysisResult {QVector<engineering::Finding> findings;QString error;double maxCurveError=0;bool precisionReported=false;};
+QByteArray fileHash(const QString& path) {
+    QFile file(path);if(!file.open(QIODevice::ReadOnly))return {};
+    QCryptographicHash hash(QCryptographicHash::Sha256);if(!hash.addData(&file))return {};return hash.result();
+}
 QString exceptionText(const std::exception& e){return QString::fromUtf8(e.what());}
 QDoubleSpinBox* number(double value,double min=-1e9,double max=1e9){auto* w=new QDoubleSpinBox;w->setRange(min,max);w->setDecimals(6);w->setValue(value);return w;}
 bool dialogButtons(QDialog& dialog,QFormLayout& layout) {
@@ -121,15 +129,20 @@ void MainWindow::buildUi() {
     tabs_=new QTabWidget;tabs_->setObjectName("documentTabs");tabs_->setTabsClosable(true);tabs_->setMovable(true);setCentralWidget(tabs_);
     auto* file=menuBar()->addMenu("文件");
     auto* newAction=action("新建",[this]{addDocument(Document{});},"Ctrl+N");file->addAction(newAction);
-    auto* open=action("打开 DXF / DWG",[this]{auto p=QFileDialog::getOpenFileName(this,"打开图纸",{},"CAD (*.dxf *.dwg)");if(!p.isEmpty())openPath(p);},"Ctrl+O");file->addAction(open);
+    auto* open=action("打开 DXF / DWG / STEP",[this]{auto p=QFileDialog::getOpenFileName(this,"打开图纸",{},"CAD (*.dxf *.dwg *.stp *.step)");if(!p.isEmpty())openPath(p);},"Ctrl+O");file->addAction(open);
     auto* save=action("保存",[this]{saveFile();},"Ctrl+S");file->addAction(save);file->addAction(action("另存为",[this]{saveFile(true);},"Ctrl+Shift+S"));
     file->addAction(action("导出 PDF",[this]{exportPdf();}));
     auto* recover=action("恢复未保存图纸…",[this]{showRecoveryDialog();});recover->setObjectName("recoverDocumentsAction");file->addAction(recover);
     auto* snapshot=action("立即创建恢复快照",[this]{recovery_->captureNow();log("已请求后台恢复快照，仅记录未保存修改，不替代手动保存。");});snapshot->setObjectName("captureRecoveryAction");file->addAction(snapshot);
-    file->addAction(action("设置单位",[this]{QStringList names{"图形单位","inch","mm","cm","m","mil","µm"};QVector<int> codes{0,1,4,5,6,9,13};bool ok=false;
+    file->addAction(action("设置单位",[this]{QStringList names{"图形单位","inch","ft","mm","cm","m","mil","µm"};QVector<int> codes{0,1,2,4,5,6,9,13};bool ok=false;
         auto name=QInputDialog::getItem(this,"设置单位","仅声明单位，不缩放坐标；测量 / 标注按该单位换算 mm 与 mil",names,std::max(0,int(codes.indexOf(canvas()->document->units))),false,&ok);
         if(ok){canvas()->document->setUnits(codes[names.indexOf(name)]);results_->clear();refresh();}}));
     file->addAction(action("配置 DWG 转换器",[this]{auto p=QFileDialog::getOpenFileName(this,"选择 ODAFileConverter.exe",io::DwgAdapter::findConverter(settings_.value("converter").toString()),"ODA 转换器 (ODAFileConverter.exe)");if(!p.isEmpty()){settings_.setValue("converter",p);log("已配置 DWG 转换器："+p);}}));
+    auto* inspectDwg=action("检查当前 DWG 文件及读取引擎",[this]{
+        auto path=canvas()->document->path;
+        try{auto report=io::DwgAdapter::inspect(path,settings_.value("converter").toString());log(report);QMessageBox::information(this,"DWG 文件检查",report);}
+        catch(const std::exception& e){error(exceptionText(e));}
+    });inspectDwg->setObjectName("inspectDwgAction");file->addAction(inspectDwg);
     file->addAction(action("打开演示板",[this]{addDocument(Document::demo());}));file->addSeparator();file->addAction(action("退出",[this]{close();},"Alt+F4"));
     auto* edit=menuBar()->addMenu("编辑");
     undo_=action("撤销",[this]{canvas()->setTool(Tool::Select);if(canvas()->document->undo()){results_->clear();canvas()->synchronize();refresh();}},"Ctrl+Z");
@@ -142,6 +155,11 @@ void MainWindow::buildUi() {
     editTextAction_->setToolTip("选择文字或尺寸标注后点击编辑；也可在画布上直接双击文字（Ctrl+E）");edit->addAction(editTextAction_);
     auto* draw=menuBar()->addMenu("绘图");auto* measure=menuBar()->addMenu("测量");auto* view=menuBar()->addMenu("视图");
     auto* fit=action("显示全部",[this]{canvas()->fitDrawing();},"Home");view->addAction(fit);
+    auto* showStep=action("显示已打开的 STEP 三维预览",[this]{
+        auto children=findChildren<QWidget*>(QString(),Qt::FindDirectChildrenOnly);int count=0;
+        for(auto* child:children)if(auto* viewer=dynamic_cast<StepViewer*>(child);viewer&&viewer->isWindow()&&viewer->isVisible()){if(viewer->isMinimized())viewer->showNormal();viewer->raise();viewer->activateWindow();++count;}
+        log(count?QString("已请求显示 %1 个 STEP 三维预览窗口；二维画布不会显示 STEP 模型。").arg(count):QString("没有已打开的 STEP 预览窗口，请重新打开 .stp / .step 文件。"));
+    });showStep->setObjectName("showStepPreviewsAction");view->addAction(showStep);
     view->addAction(action("居中选中对象",[this]{canvas()->centerOnSelection();canvas()->setFocus();}));
     view->addAction(action("框选缩放",[this]{canvas()->setTool(Tool::Zoom);}));
     auto* navigation=view->addMenu("平移与缩放");
@@ -159,7 +177,7 @@ void MainWindow::buildUi() {
     auto* engineering=menuBar()->addMenu("工程分析");for(auto op:QStringList{"板框","孔径","间距","焊盘","工艺边","重复"})engineering->addAction(action(op,[this,op]{runAnalysis(op);}));
     auto* panelAction=action("拼版",[this]{panelize();});panelAction->setObjectName("panelizationAction");engineering->addAction(panelAction);
     engineering->addAction(action("清理重复对象",[this]{editSelected("清理");}));
-    auto* help=menuBar()->addMenu("帮助");help->addAction(action("操作教程 / 快速上手",[this]{showStartupTutorial(false);}));help->addAction(action("关于 CAD / 支持范围",[this]{QMessageBox::information(this,branding::AppBrand::name()+" "+branding::AppBrand::version(),"Qiao · Qt 6 + C++20 / CMake\nASCII DXF 原生读写，DWG 通过内置 LibreDWG 或可选 ODA 读取。保存 DWG 需要 ODA。\n支持基础二维绘图、编辑、测量、图层和 PCB 分析。\n暂不显示的块、HATCH、复杂文字、布局和 3D 对象保留在转换后的 DXF 中，原 DWG 不保证无损转换。\nLibreDWG GPLv3 许可证及对应源码位于 tools/libredwg。\n圆角/倒角、填充、Gerber 对照、图纸空间后续实现。详见使用说明。");}));
+    auto* help=menuBar()->addMenu("帮助");help->addAction(action("操作教程 / 快速上手",[this]{showStartupTutorial(false);}));help->addAction(action("关于 CAD / 支持范围",[this]{QMessageBox::information(this,branding::AppBrand::name()+" "+branding::AppBrand::version(),"Qiao · Qt 6 + C++20 / CMake\n支持 ASCII / 二进制 DXF，DWG 通过 LibreDWG 或可选 ODA 读取；保存 DWG 需要 ODA。\nSTEP（.stp / .step）为只读三维网格预览；Z 高度为整体包围盒高度，不是局部板厚。\n支持基础二维绘图、编辑、测量、图层和 PCB 分析；工程结果不代表工艺合格。\n未支持对象和原 DWG 不保证完整显示或无损转换。\nLibreDWG GPLv3 许可证及对应源码位于 tools/libredwg。详见使用说明。");}));
     auto* toolbar=addToolBar("文件与视图");toolbar->setObjectName("mainToolbar");toolbar->setMovable(false);
     auto* brandIcon=new QLabel;brandIcon->setObjectName("brandIcon");brandIcon->setPixmap(branding::AppBrand::icon().pixmap(28,28));brandIcon->setToolTip("Qiao");toolbar->addWidget(brandIcon);
     auto* brand=new QLabel(branding::AppBrand::name()+" · "+branding::AppBrand::iconLabel());brand->setObjectName("brand");toolbar->addWidget(brand);toolbar->addActions({newAction,open,save,undo_,redo_,fit,snap_,ortho_,polar_,grid_});
@@ -207,6 +225,7 @@ void MainWindow::buildUi() {
 void MainWindow::addDocument(Document document,QString recoveredFrom) {
     auto* c=new CadCanvas(std::make_shared<Document>(std::move(document)));connect(c,&CadCanvas::documentChanged,this,[this]{results_->clear();refresh();});
     recoveryIds_.insert(c,recovery_->track(c->document,std::move(recoveredFrom)));
+    if(!c->document->path.isEmpty())fileHashes_.insert(c,fileHash(c->document->path));
     connect(c,&CadCanvas::selectionChanged,this,[this,c]{if(c!=canvas())return;refreshProperties();
         if(c->selection.size()==1&&c->document->textEditable(*c->selection.begin()))
             if(auto* propertiesDock=findChild<QDockWidget*>("对象属性"))propertiesDock->raise();
@@ -256,17 +275,45 @@ void MainWindow::error(QString text){log(text);QMessageBox::warning(this,"操作
 void MainWindow::beginJob(CadCanvas* c,QString text){++activeJobs_;if(c)++jobsByCanvas_[c];log(text);refresh();}
 void MainWindow::endJob(CadCanvas* c){--activeJobs_;if(c&&--jobsByCanvas_[c]<=0)jobsByCanvas_.remove(c);refresh();}
 void MainWindow::openPath(QString path) {
+    io::FormatInfo format;
+    try{format=io::detectDrawingFormat(path);}
+    catch(const std::exception& e){auto message=exceptionText(e);log(message);emit fileOpenFailed(message);if(!property("checkOpen").toBool())QMessageBox::warning(this,"图纸格式识别失败",message);return;}
+    log("已识别文件格式："+format.description+"；文件头识别不代表内容完整。 "+path);
+    if(format.format==io::DrawingFormat::Step){
+        auto openKey=QFileInfo(path).canonicalFilePath();if(openKey.isEmpty())openKey=QFileInfo(path).absoluteFilePath();
+#ifdef Q_OS_WIN
+        openKey=openKey.toCaseFolded();
+#endif
+        if(openingPaths_.contains(openKey)){log("该 STEP 模型正在读取，请等待完成。");return;}
+        openingPaths_.insert(openKey);
+        beginJob(nullptr,"后台读取 STEP 三维模型："+path);auto* watcher=new QFutureWatcher<QPair<io::StepModel,QString>>(this);auto cancelled=std::make_shared<std::atomic_bool>(false);
+        auto* progress=new QProgressDialog("正在读取 STEP 模型…","取消",0,0,this);progress->setWindowModality(Qt::NonModal);progress->setMinimumDuration(0);progress->show();connect(progress,&QProgressDialog::canceled,this,[cancelled]{cancelled->store(true);});
+        connect(watcher,&QFutureWatcher<QPair<io::StepModel,QString>>::finished,this,[this,watcher,progress,cancelled,path,openKey]{auto result=watcher->result();openingPaths_.remove(openKey);progress->deleteLater();endJob(nullptr);
+            if(cancelled->load()||!result.second.isEmpty()){auto message=cancelled->load()?QString("STEP 读取已取消。"):result.second;log(message);emit fileOpenFailed(message);if(!property("checkOpen").toBool()&&!cancelled->load())QMessageBox::warning(this,"STEP 打开失败",message);}
+            else{auto* viewer=new StepViewer(std::move(result.first),this);viewer->setWindowFlag(Qt::Window,true);viewer->setAttribute(Qt::WA_DeleteOnClose);viewer->show();viewer->raise();viewer->activateWindow();log("STEP 已打开独立三维预览窗口；若被遮挡，请选择“视图 → 显示已打开的 STEP 三维预览”。二维画布不会显示模型，模型只读。");emit fileOpened(path);}
+            watcher->deleteLater();});
+        watcher->setFuture(QtConcurrent::run([path,cancelled]{QPair<io::StepModel,QString> result;try{result.first=io::StepAdapter::read(path,[cancelled]{return cancelled->load();});}catch(const std::exception& e){result.second=exceptionText(e);}return result;}));return;
+    }
+    auto openKey=QFileInfo(path).canonicalFilePath();if(openKey.isEmpty())openKey=QFileInfo(path).absoluteFilePath();
+#ifdef Q_OS_WIN
+    openKey=openKey.toCaseFolded();
+#endif
+    if(openingPaths_.contains(openKey)){log("该图纸正在读取，请等待完成。");return;}
+    for(const auto& saving:savingPaths_)if(io::sameFile(saving,path)){auto message=QString("该文件正在保存，请等待完成后再打开。");log(message);emit fileOpenFailed(message);return;}
+    for(int i=0;i<tabs_->count();++i){auto* existing=qobject_cast<CadCanvas*>(tabs_->widget(i));if(existing&&io::sameFile(existing->document->path,path)){tabs_->setCurrentIndex(i);log("该图纸已在当前窗口打开；已切换到现有标签。");emit fileOpened(existing->document->path);return;}}
+    openingPaths_.insert(openKey);
     beginJob(nullptr,"后台读取："+path);auto converter=settings_.value("converter").toString();auto* watcher=new QFutureWatcher<OpenResult>(this);
     auto cancelled=std::make_shared<std::atomic_bool>(false);auto* progress=new QProgressDialog("正在读取图纸…","取消",0,0,this);progress->setWindowModality(Qt::NonModal);progress->setMinimumDuration(0);progress->setAutoClose(false);
     connect(progress,&QProgressDialog::canceled,this,[cancelled]{cancelled->store(true);});progress->show();
-    connect(watcher,&QFutureWatcher<OpenResult>::finished,this,[this,watcher,progress,cancelled]{
-        auto result=watcher->result();progress->deleteLater();endJob(nullptr);
+    connect(watcher,&QFutureWatcher<OpenResult>::finished,this,[this,watcher,progress,cancelled,openKey]{
+        auto result=watcher->result();openingPaths_.remove(openKey);progress->deleteLater();endJob(nullptr);
         if(cancelled->load()){log("图纸读取已取消。");emit fileOpenFailed("图纸读取已取消。");}
         else if(!result.error.isEmpty()){
             log(result.error);emit fileOpenFailed(result.error);
             if(!property("checkOpen").toBool())QMessageBox::warning(this,"操作未完成",result.error);
         } else {
-            addDocument(std::move(result.document));const auto& d=*canvas()->document;
+            for(int i=0;i<tabs_->count();++i){auto* existing=qobject_cast<CadCanvas*>(tabs_->widget(i));if(existing&&io::sameFile(existing->document->path,result.document.path)){tabs_->setCurrentIndex(i);log("该图纸已在当前窗口打开；已切换到现有标签。");emit fileOpened(existing->document->path);watcher->deleteLater();return;}}
+            addDocument(std::move(result.document));fileHashes_.insert(canvas(),result.sourceHash);const auto& d=*canvas()->document;
             for(const auto& warning:d.warnings)log(warning);
             bool visible=false;for(const auto& e:d.entities)visible|=d.layers.value(e.layer).visible;
             if(visible)log("图纸已载入："+d.path);
@@ -276,28 +323,44 @@ void MainWindow::openPath(QString path) {
         }
         watcher->deleteLater();
     });
-    watcher->setFuture(QtConcurrent::run([path,converter,cancelled]{OpenResult r;try{io::DxfReadOptions options;options.cancelled=[cancelled]{return cancelled->load();};r.document=io::DwgAdapter::open(path,converter,options);}catch(const std::exception& e){r.error=exceptionText(e);}return r;}));
+    watcher->setFuture(QtConcurrent::run([path,converter,cancelled]{OpenResult r;try{auto before=fileHash(path);io::DxfReadOptions options;options.cancelled=[cancelled]{return cancelled->load();};r.document=io::DwgAdapter::open(path,converter,options);r.sourceHash=fileHash(path);if(before.isEmpty()||before!=r.sourceHash)throw std::runtime_error("文件在读取期间发生变化，请重新打开。");}catch(const std::exception& e){r.error=exceptionText(e);}return r;}));
 }
 void MainWindow::saveFile(bool saveAs,std::function<void(bool)> completion) {
     auto* c=canvas();if(jobsByCanvas_.value(c)>0){log("当前文档仍有后台任务，请等待完成。");if(completion)completion(false);return;}
     QString path=c->document->path;
+    if(!saveAs&&!path.isEmpty())for(const auto& source:c->document->protectedSourcePaths)if(io::sameFile(path,source)){
+        auto info=QFileInfo(path);path=info.dir().filePath(info.completeBaseName()+"-转换副本.dxf");saveAs=true;
+        log("当前图纸来自受保护的源文件；请另存为新 DXF，原文件不会被覆盖。");break;
+    }
     if(QFileInfo(path).suffix().compare("dwg",Qt::CaseInsensitive)==0&&io::DwgAdapter::findConverter(settings_.value("converter").toString()).isEmpty()) {
         path=QFileInfo(path).dir().filePath(QFileInfo(path).completeBaseName()+".dxf");saveAs=true;
         log("内置引擎仅用于 DWG 读取；请选择 DXF 保存位置，原 DWG 不会被覆盖。");
     }
     if(saveAs||path.isEmpty()){QString filter;path=QFileDialog::getSaveFileName(this,"保存图纸",path.isEmpty()?c->document->title+".dxf":path,"DXF (*.dxf);;DWG (*.dwg)",&filter);if(path.isEmpty()){if(completion)completion(false);return;}if(QFileInfo(path).suffix().isEmpty())path+=filter.startsWith("DWG")?".dwg":".dxf";}
     auto suffix=QFileInfo(path).suffix().toLower();if(suffix!="dxf"&&suffix!="dwg"){error("请使用 .dxf 或 .dwg 扩展名。");if(completion)completion(false);return;}
+    try{io::protectSources(*c->document,path);}catch(const std::exception& e){error(exceptionText(e));if(completion)completion(false);return;}
+    for(int i=0;i<tabs_->count();++i){auto* other=qobject_cast<CadCanvas*>(tabs_->widget(i));if(other&&other!=c&&io::sameFile(other->document->path,path)){error("该文件已在另一个标签打开，禁止覆盖；请选择新文件名。");if(completion)completion(false);return;}}
+    for(const auto& saving:savingPaths_)if(io::sameFile(saving,path)){error("该文件正在由另一个标签保存，请等待完成。");if(completion)completion(false);return;}
+    QByteArray expectedSourceHash;
+    if(io::sameFile(c->document->path,path)&&QFileInfo::exists(path)){
+        auto expected=fileHashes_.value(c),actual=fileHash(path);
+        if(expected.isEmpty()||actual.isEmpty()||expected!=actual){error("磁盘文件已变化、不可读取或缺少原始校验值；为保护外部修改，请另存为新文件。");if(completion)completion(false);return;}
+        expectedSourceHash=expected;
+    }
     // Value snapshot is implicitly shared by Qt; GUI remains editable during save.
-    Document snapshot=*c->document;auto converter=settings_.value("converter").toString();QPointer<CadCanvas> guarded(c);beginJob(c,"后台保存："+path);
+    Document snapshot=*c->document;auto converter=settings_.value("converter").toString();QPointer<CadCanvas> guarded(c);savingPaths_.insert(c,path);beginJob(c,"后台保存："+path);
     // Compare revisions instead of deep-comparing every entity after the write.
     // The snapshot is a cheap value copy; revision() is O(1) and changes on any
     // documented edit, so it reliably detects concurrent modification.
     quint64 savedRevision=snapshot.revision();
     auto* watcher=new QFutureWatcher<SaveResult>(this);connect(watcher,&QFutureWatcher<SaveResult>::finished,this,[this,watcher,guarded,path,snapshot,savedRevision,completion]{
-        auto r=watcher->result();endJob(guarded);bool ok=r.error.isEmpty();if(!ok)error(r.error);else if(guarded){guarded->document->path=path;guarded->document->title=QFileInfo(path).completeBaseName();
-            if(guarded->document->revision()==savedRevision)guarded->document->markSaved();
+        auto r=watcher->result();savingPaths_.remove(guarded);endJob(guarded);bool ok=r.error.isEmpty();if(!ok){if(r.writtenButUnverified&&guarded){guarded->document->path=path;fileHashes_.insert(guarded,{});refresh();}error(r.error);}else if(guarded){guarded->document->path=path;guarded->document->title=QFileInfo(path).completeBaseName();
+            fileHashes_.insert(guarded,r.fileHash);const auto& current=*guarded->document;
+            // Public model fields can change outside commit(); do not mark a
+            // newer in-memory state saved solely because its revision matches.
+            if(current.revision()==savedRevision&&current.entities==snapshot.entities&&current.layers==snapshot.layers&&current.units==snapshot.units&&current.deletedSources==snapshot.deletedSources&&current.sourceDxf==snapshot.sourceDxf&&current.sourceLayers==snapshot.sourceLayers&&current.baseline==snapshot.baseline&&current.importedKeys==snapshot.importedKeys)guarded->document->markSaved();
             refresh();log("已保存："+path);}if(completion)completion(ok);watcher->deleteLater();});
-    watcher->setFuture(QtConcurrent::run([snapshot,path,converter]{SaveResult r;try{io::DwgAdapter::save(snapshot,path,converter);}catch(const std::exception& e){r.error=exceptionText(e);}return r;}));
+    watcher->setFuture(QtConcurrent::run([snapshot,path,converter,expectedSourceHash]{SaveResult r;try{auto check=[&]{if(!expectedSourceHash.isEmpty()&&fileHash(path)!=expectedSourceHash)throw std::runtime_error("磁盘文件在保存期间发生变化，请另存为新文件。");};check();io::DwgAdapter::save(snapshot,path,converter,check);r.fileHash=fileHash(path);if(r.fileHash.isEmpty()){r.writtenButUnverified=true;r.error="文件已写入，但无法读取保存后的校验值；文档保持未保存，请核对后另存。";}}catch(const std::exception& e){r.error=exceptionText(e);}return r;}));
 }
 bool MainWindow::confirmDiscard(CadCanvas* c,bool closingWindow) {
     if(!c->document->modified())return true;
@@ -307,7 +370,7 @@ bool MainWindow::confirmDiscard(CadCanvas* c,bool closingWindow) {
         if(saved&&guarded&&!guarded->document->modified()){if(closingWindow)QTimer::singleShot(0,this,&QWidget::close);else closeTab(tabs_->indexOf(guarded));}
         });return false;}return answer==QMessageBox::Discard;
 }
-void MainWindow::closeTab(int index){auto* c=qobject_cast<CadCanvas*>(tabs_->widget(index));if(!c)return;if(jobsByCanvas_.value(c)>0){log("请等待该文档的后台任务完成再关闭。");return;}if(!confirmDiscard(c))return;recovery_->forget(recoveryIds_.take(c));tabs_->removeTab(index);c->deleteLater();if(tabs_->count()==0)addDocument(Document{});}
+void MainWindow::closeTab(int index){auto* c=qobject_cast<CadCanvas*>(tabs_->widget(index));if(!c)return;if(jobsByCanvas_.value(c)>0){log("请等待该文档的后台任务完成再关闭。");return;}if(!confirmDiscard(c))return;recovery_->forget(recoveryIds_.take(c));fileHashes_.remove(c);tabs_->removeTab(index);c->deleteLater();if(tabs_->count()==0)addDocument(Document{});}
 void MainWindow::closeEvent(QCloseEvent* e){if(activeJobs_){log("请等待后台任务完成再退出。");e->ignore();return;}for(int i=0;i<tabs_->count();++i)if(!confirmDiscard(qobject_cast<CadCanvas*>(tabs_->widget(i)),true)){e->ignore();return;}for(const auto& id:recoveryIds_)recovery_->forget(id);recoveryIds_.clear();
     if(!QStandardPaths::isTestModeEnabled())settings_.setValue("ui/windowGeometry",saveGeometry());
     e->accept();}
@@ -328,18 +391,21 @@ void MainWindow::deleteLayer(){int row=layers_->currentRow();if(row<0)return;aut
     if(io::DxfAdapter::sourceLayerInUse(*canvas()->document,name)){error("源文件块、布局或未支持对象仍引用此图层。");return;}
     auto next=canvas()->document->layers;next.remove(name);canvas()->document->changeLayers("删除图层",next);refresh();}
 void MainWindow::exportPdf(){auto path=QFileDialog::getSaveFileName(this,"导出 PDF",canvas()->document->title+".pdf","PDF (*.pdf)");if(path.isEmpty())return;if(!path.endsWith(".pdf",Qt::CaseInsensitive))path+=".pdf";
-    QSaveFile file(path);if(!file.open(QIODevice::WriteOnly)){error("无法创建 PDF："+file.errorString());return;}
-    {
+    try{for(int i=0;i<tabs_->count();++i){auto* open=qobject_cast<CadCanvas*>(tabs_->widget(i));if(!open)continue;io::protectSources(*open->document,path);if(io::sameFile(open->document->path,path))throw std::runtime_error("禁止将 PDF 覆盖已打开的源图纸。");}}catch(const std::exception& e){error(exceptionText(e));return;}
+    QSaveFile file(path);file.setDirectWriteFallback(false);if(!file.open(QIODevice::WriteOnly)){error("无法创建 PDF："+file.errorString());return;}
+    try {
         QPdfWriter writer(&file);writer.setPageSize(QPageSize(QPageSize::A4));writer.setResolution(300);QPainter painter(&writer);
         if(!painter.isActive()){file.cancelWriting();error("无法创建 PDF。");return;}
         canvas()->renderDocument(painter,QRectF(0,0,writer.width(),writer.height()));painter.end();
-    }
+    }catch(const std::exception& e){file.cancelWriting();error(exceptionText(e));return;}
     if(!file.commit()){error("PDF 原子保存失败："+file.errorString());return;}
     log("已导出 PDF（适合页面，非指定工程比例）："+path);}
 void MainWindow::panelize() {
     auto* c=canvas();
     if(jobsByCanvas_.value(c)>0){log("当前文档有后台任务，请稍后拼版。");return;}
+    if(c->document->units==0&&QMessageBox::question(this,"确认未声明的图纸单位","该图纸未声明单位。拼版将按 1 图形单位 = 1 mm 计算；请先核对原图。确认按毫米继续？\n选择“否”可先在文件菜单设置单位。",QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
     PanelizationDialog dialog(*c->document,c->selection,settings_.value("converter").toString(),this);
+    dialog.setWindowState(dialog.windowState()|Qt::WindowMaximized);
     dialog.onDrawing=[this](Document d){addDocument(std::move(d));canvas()->fitDrawing();canvas()->setFocus();log("材料排布图已在新标签打开；不自动保存，请 Ctrl+S。");};
     if(dialog.exec()==QDialog::Accepted){addDocument(dialog.outputDocument());canvas()->fitDrawing();canvas()->setFocus();log("拼版完成：结果已在新标签“PCB-FPC 拼版”打开。原图未修改，请 Ctrl+S 保存；尺寸来自实际外形。");}
 }
@@ -501,6 +567,7 @@ QVector<Entity> MainWindow::scopeEntities() const {
 void MainWindow::runAnalysis(QString op) {
     if(auto* dock=findChild<QDockWidget*>("PCB / FPC 工程分析")){dock->show();dock->raise();}
     auto* c=canvas();if(jobsByCanvas_.value(c)>0){log("当前文档的后台任务尚未完成。");return;}auto scope=scopeEntities();if(scope.isEmpty()){log("范围内没有对象。");return;}
+    if(c->document->units==0&&QMessageBox::question(this,"确认未声明的图纸单位","该图纸未声明单位，分析数值按图形单位计算；mm / mil 换算假设 1 单位 = 1 mm。确认继续？",QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
     double first=0,second=0;bool ok=false;std::optional<Entity> board;
     if(op=="板框"||op=="工艺边"){QVector<Entity> closed;for(const auto& e:scope)if(e.isClosed()&&e.kind!=Kind::SplinePreview)closed.append(e);if(closed.size()!=1){error("请只选择一个闭合板框，或选择只包含一个板框的图层。");return;}board=closed[0];}
     if(op=="间距"||op=="工艺边"){first=QInputDialog::getDouble(this,op,"最小要求 ("+c->document->unitName()+")",op=="间距"?0.2:3,0.000001,1e6,4,&ok);if(!ok)return;}

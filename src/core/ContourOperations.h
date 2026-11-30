@@ -13,6 +13,13 @@ QVector<Entity> assemble(const QVector<Entity>& edges, double joinTolerance=0.00
 QVector<Entity> detect(const QVector<Entity>& entities,double joinTolerance=0.001);
 void validate(const Entity& loop, double tolerance=0.001);
 QPainterPath region(const Entity& loop, double tolerance=0.001);
+// Explicit preview geometry only. Offset is tessellated and may fail for
+// collapsed, split, self-intersecting or overly complex profiles.
+QVector<Entity> previewOuterOffset(const Entity& loop,double distance,double tolerance=0.001);
+// Non-manufacturing display guides: pairs of normal markers from sufficiently
+// long straight edges to an approximate outer offset. No slots or PCB layers
+// are consulted; marker position and count require engineering review.
+QVector<Entity> previewOffsetMarkers(const Entity& loop,const Entity& offset,double distance,double tolerance=0.001);
 // Polygon boolean output is an approximation; input templates retain their arcs.
 QVector<Entity> boundaries(const QPainterPath& region, double tolerance=0.001);
 }

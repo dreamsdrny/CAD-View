@@ -3,6 +3,7 @@ param(
     [string]$CompilerRoot = '',
     [string]$NsisRoot = '',
     [string]$BuildDirectory = '',
+    [string]$OutputDirectory = '',
     [switch]$SkipBuild,
     [switch]$PortableOnly,
     [switch]$SingleExe
@@ -41,20 +42,57 @@ if ($LASTEXITCODE -ne 0) { throw 'CMake install failed.' }
 & "$QtRoot\bin\windeployqt.exe" --release --compiler-runtime --no-translations --no-opengl-sw "$stageRoot\CAD.exe"
 if ($LASTEXITCODE -ne 0) { throw 'Runtime deployment failed.' }
 & "$PSScriptRoot\prepare-dwg-reader.ps1" -Destination (Join-Path $stageRoot 'tools\libredwg')
+$stepSource=Join-Path $root 'tools\step\StepReader.py';$stepStamp=Join-Path $build 'bin\tools\step-v2\source.sha256'
+if(-not (Test-Path -LiteralPath "$build\bin\tools\step-v2\cad-step-reader.exe") -or -not (Test-Path -LiteralPath $stepStamp)){throw 'STEP helper missing: run scripts/prepare-step-reader.ps1 for this build first.'}
+if((Get-Content -LiteralPath $stepStamp -Raw).Trim() -ne (Get-FileHash -LiteralPath $stepSource -Algorithm SHA256).Hash){throw 'STEP helper is stale; rebuild it before packaging.'}
+New-Item -ItemType Directory -Path "$stageRoot\tools\step-v2" -Force | Out-Null
+Copy-Item -Path "$build\bin\tools\step-v2\*" -Destination "$stageRoot\tools\step-v2" -Recurse -Force
+# Content-address the complete payload, not just the public version, so rebuilt
+# releases cannot silently run an earlier extraction of the same version.
+$payloadFiles = @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File | Sort-Object FullName)
+$fingerprints = foreach ($file in $payloadFiles) {
+    $relative = $file.FullName.Substring($stageRoot.Length + 1).Replace('\','/')
+    "$relative $((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash)"
+}
+$hasher = [System.Security.Cryptography.SHA256]::Create()
+try { $payloadHash = ([BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes(($fingerprints -join "`n"))))).Replace('-','').ToLowerInvariant() } finally { $hasher.Dispose() }
+# Generate exact-file uninstall instructions. Never recursively remove a folder
+# that may contain user drawings or other files.
+$manifest = Join-Path $stage 'uninstall-files.nsh'
+$uninstall = foreach ($file in $payloadFiles) {
+    $relative = $file.FullName.Substring($stageRoot.Length + 1)
+    if ($relative.Contains('"') -or $relative.Contains('$')) { throw "Unsupported installed filename: $relative" }
+    '    Delete "$INSTDIR\' + $relative + '"'
+}
+$dirs = @(Get-ChildItem -LiteralPath $stageRoot -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending)
+foreach ($dir in $dirs) { $relative=$dir.FullName.Substring($stageRoot.Length + 1); if($relative.Contains('"') -or $relative.Contains('$')) { throw "Unsupported installed directory: $relative" }; $uninstall += '    RMDir "$INSTDIR\' + $relative + '"' }
+[System.IO.File]::WriteAllLines($manifest,[string[]]$uninstall,(New-Object System.Text.UTF8Encoding($false)))
 if (-not (Test-Path -LiteralPath $root)) { throw 'Invalid project root.' }
-$dist = Join-Path $root 'dist'
+$dist = if ($OutputDirectory) { [System.IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $root 'dist' }
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 $archive = Join-Path $dist "CAD-$version-Windows-x64.zip"
-Compress-Archive -LiteralPath $stageRoot -DestinationPath $archive -Force
+if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
+# Prefer Windows tar: it reads deployed DLLs without taking an exclusive handle.
+# Compress-Archive can intermittently fail with "file in use" while antivirus or
+# windeployqt is still releasing a freshly copied Qt DLL.
+$tar = Get-Command tar.exe -ErrorAction SilentlyContinue
+if ($tar) {
+    & $tar.Source -a -c -f $archive -C (Split-Path -Parent $stageRoot) (Split-Path -Leaf $stageRoot)
+}
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $archive)) {
+    if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
+    Compress-Archive -LiteralPath $stageRoot -DestinationPath $archive -Force
+}
+if (-not (Test-Path -LiteralPath $archive)) { throw 'Portable archive creation failed.' }
 $single = $null
 if ($needsNsis) {
     $single = Join-Path $dist "CAD-$version.exe"
-    & "$NsisRoot\makensis.exe" /V3 /WX /INPUTCHARSET UTF8 "/DINPUT_DIR=$stageRoot" "/DOUTPUT_FILE=$single" "/DVERSION=$version" "/DICON_FILE=$build\generated\branding\qiao.ico" "$root\resources\windows\portable.nsi"
+    & "$NsisRoot\makensis.exe" /V3 /WX /INPUTCHARSET UTF8 "/DINPUT_DIR=$stageRoot" "/DOUTPUT_FILE=$single" "/DVERSION=$version" "/DPAYLOAD_HASH=$payloadHash" "/DICON_FILE=$build\generated\branding\qiao.ico" "$root\resources\windows\portable.nsi"
     if ($LASTEXITCODE -ne 0) { throw 'Single-file portable compilation failed.' }
 }
 if ($needsNsis -and -not $SingleExe) {
     $setup = Join-Path $dist "CAD-$version-Setup.exe"
-    & "$NsisRoot\makensis.exe" /V3 /WX /INPUTCHARSET UTF8 "/DINPUT_DIR=$stageRoot" "/DOUTPUT_FILE=$setup" "/DVERSION=$version" "/DICON_FILE=$build\generated\branding\qiao.ico" "$root\resources\windows\installer.nsi"
+    & "$NsisRoot\makensis.exe" /V3 /WX /INPUTCHARSET UTF8 "/DINPUT_DIR=$stageRoot" "/DOUTPUT_FILE=$setup" "/DVERSION=$version" "/DUNINSTALL_MANIFEST=$manifest" "/DICON_FILE=$build\generated\branding\qiao.ico" "$root\resources\windows\installer.nsi"
     if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed.' }
 }
 

@@ -23,6 +23,7 @@ struct Change {
 class Document {
 public:
     QString title="未命名",path,currentLayer="0";
+    QStringList protectedSourcePaths; // Derived drawings must never overwrite their source files.
     int units=4;
     QHash<EntityId,Entity> entities;
     QMap<QString,Layer> layers{{"0",Layer{}}};

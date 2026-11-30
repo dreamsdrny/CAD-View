@@ -43,6 +43,9 @@ private:
     bool refreshing_=false;
     int activeJobs_=0;
     QHash<CadCanvas*,int> jobsByCanvas_;
+    QHash<CadCanvas*,QByteArray> fileHashes_;
+    QHash<CadCanvas*,QString> savingPaths_;
+    QSet<QString> openingPaths_;
     RecoveryManager* recovery_=nullptr;
     QHash<CadCanvas*,QString> recoveryIds_;
     QAction* action(QString text,std::function<void()> callback,QString shortcut={});

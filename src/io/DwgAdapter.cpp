@@ -1,4 +1,6 @@
 #include "DwgAdapter.h"
+#include "FileSafety.h"
+#include "DrawingFormat.h"
 #include <QFile>
 #include <QFileInfo>
 #include <QDir>
@@ -65,6 +67,13 @@ QString DwgAdapter::version(const QString& path) {
     if(!versions.contains(header))fail("不是受支持的 DWG 文件头（"+QString::fromLatin1(header.toHex())+"）。文件可能损坏、加密或仅修改了扩展名。");
     return "DWG "+versions.value(header)+" / "+QString::fromLatin1(header);
 }
+QString DwgAdapter::inspect(const QString& path,const QString& converter) {
+    QFileInfo file(path);if(file.suffix().compare("dwg",Qt::CaseInsensitive)!=0)fail("请选择 .dwg 文件进行 DWG 检查。");
+    if(!file.isFile())fail("DWG 文件不存在："+path);
+    QString format=version(path),oda=findConverter(converter),reader=findReader();
+    return QString("%1\n文件大小：%2 字节\nODA 转换器：%3\nLibreDWG 读取器：%4\n文件头识别不等于图纸完整性或全部对象可显示；建议另存副本并检查加载警告。")
+        .arg(format).arg(file.size()).arg(oda.isEmpty()?"未找到":oda,reader.isEmpty()?"未找到":reader);
+}
 static Document readWithLibreDwg(const QString& path,const QString& reader,const DxfReadOptions& options,QString& diagnosticsText) {
     QTemporaryDir temp;if(!temp.isValid())fail("无法创建 DWG 读取临时目录。");
     QFile source(path),copied(temp.filePath("drawing.dwg"));
@@ -96,10 +105,15 @@ static Document readWithLibreDwg(const QString& path,const QString& reader,const
     diagnosticsText=QString::fromUtf8(diagnostics).trimmed();
     return d;
 }
-void DwgAdapter::convert(const QString& input,const QString& output,const QString& exe,const std::function<bool()>& cancelled) {
+void DwgAdapter::convert(const QString& input,const QString& output,const QString& exe,const std::function<bool()>& cancelled,qint64 maxOutputBytes,const std::function<void()>& beforeCommit) {
     auto converter=findConverter(exe);
     if(converter.isEmpty())fail("DWG 保存需要 ODA File Converter。请通过“文件 → 配置 DWG 转换器”选择程序，或另存为 DXF。内置 LibreDWG 仅用于读取。");
     if(!QFileInfo(input).isFile())fail("待转换文件不存在："+input);
+    if(maxOutputBytes<=0)fail("转换结果大小限制无效。");
+    if(io::sameFile(input,output))fail("禁止将转换结果覆盖输入文件，请选择新路径。");
+    auto inputSuffix=QFileInfo(input).suffix().toLower(),outputSuffix=QFileInfo(output).suffix().toLower();
+    if((inputSuffix!="dwg"&&inputSuffix!="dxf")||(outputSuffix!="dwg"&&outputSuffix!="dxf"))fail("转换仅支持 DXF / DWG 文件。 ");
+    if(cancelled&&cancelled())fail("DWG 转换已取消。");
     QTemporaryDir temp;if(!temp.isValid())fail("无法创建转换临时目录。");
     auto in=temp.path()+"/input",out=temp.path()+"/output";if(!QDir().mkpath(in)||!QDir().mkpath(out))fail("无法创建转换输入/输出目录。");
     // ODA's last argument is a wildcard filter. Never pass user filenames containing [ or ].
@@ -110,40 +124,65 @@ void DwgAdapter::convert(const QString& input,const QString& output,const QStrin
     copied.close();source.close();
     QProcess process;process.start(converter,{in,out,"ACAD2018",QFileInfo(output).suffix().toUpper(),"0","1",stagedName});
     if(!process.waitForStarted(10000))fail("无法启动 ODA 转换器："+process.errorString());
-    QElapsedTimer timer;timer.start();
+    QElapsedTimer timer;timer.start();QByteArray diagnostics;const QString outputPath=out+"/drawing."+outputSuffix,upperOutputPath=out+"/drawing."+outputSuffix.toUpper();
+    auto drain=[&]{diagnostics+=process.readAllStandardError();diagnostics+=process.readAllStandardOutput();if(diagnostics.size()>65536)diagnostics=diagnostics.right(65536);};
     while(process.state()!=QProcess::NotRunning&&!process.waitForFinished(100)) {
-        if((cancelled&&cancelled())||timer.elapsed()>120000){process.kill();process.waitForFinished();fail(cancelled&&cancelled()?"DWG 转换已取消。":"DWG 转换超时。");}
+        drain();bool cancelledNow=cancelled&&cancelled();
+        if(cancelledNow||timer.elapsed()>120000||QFileInfo(outputPath).size()>maxOutputBytes||QFileInfo(upperOutputPath).size()>maxOutputBytes){process.kill();process.waitForFinished();fail(cancelledNow?"DWG 转换已取消。":timer.elapsed()>120000?"DWG 转换超时。":"ODA 转换结果超过大小限制。");}
     }
-    QFile file(out+"/drawing."+QFileInfo(output).suffix().toLower());
+    drain();if(cancelled&&cancelled())fail("DWG 转换已取消。");
+    QFile file(outputPath);
     if(!file.exists())file.setFileName(out+"/drawing."+QFileInfo(output).suffix().toUpper());
-    if(process.exitStatus()!=QProcess::NormalExit||process.exitCode()!=0||!file.open(QIODevice::ReadOnly))fail("ODA 转换失败（退出码 "+QString::number(process.exitCode())+"）："+QString::fromLocal8Bit(process.readAllStandardError())+QString::fromLocal8Bit(process.readAllStandardOutput()));
+    if(process.exitStatus()!=QProcess::NormalExit||process.exitCode()!=0||!file.open(QIODevice::ReadOnly))fail("ODA 转换失败（退出码 "+QString::number(process.exitCode())+"）："+QString::fromLocal8Bit(diagnostics));
     if(file.size()==0)fail("ODA 转换结果为空，未保存目标文件。");
-    QSaveFile target(output);if(!target.open(QIODevice::WriteOnly))fail("无法保存转换结果："+target.errorString());
+    if(file.size()>maxOutputBytes)fail("ODA 转换结果超过大小限制。");
+    file.close();
+    if(outputSuffix=="dwg"){
+        // A converter can exit successfully yet create a non-DWG file. Header
+        // validation is a basic safeguard only, not a full CAD integrity audit.
+        version(file.fileName());
+    }else{
+        DxfReadOptions check;check.maxBytes=maxOutputBytes;check.cancelled=cancelled;
+        DxfAdapter::read(file.fileName(),check);
+    }
+    if(!file.open(QIODevice::ReadOnly)||file.size()<=0||file.size()>maxOutputBytes)fail("无法重新读取已验证的转换结果，或转换结果大小无效。");
+    QSaveFile target(output);target.setDirectWriteFallback(false);if(!target.open(QIODevice::WriteOnly))fail("无法保存转换结果："+target.errorString());
     while(!file.atEnd()){if(cancelled&&cancelled())fail("DWG 转换已取消。");auto data=file.read(1024*1024);if(data.isEmpty()&&file.error()!=QFileDevice::NoError)fail("读取转换结果失败："+file.errorString());if(target.write(data)!=data.size())fail("无法保存转换结果："+target.errorString());}
+    if(io::sameFile(input,output))fail("禁止将转换结果覆盖输入文件，请选择新路径。");
+    if(beforeCommit)beforeCommit();
     if(!target.commit())fail("无法保存转换结果："+target.errorString());
 }
 Document DwgAdapter::open(const QString& path,const QString& converter,const DxfReadOptions& options) {
-    if(QFileInfo(path).suffix().compare("dwg",Qt::CaseInsensitive)!=0)return DxfAdapter::read(path,options);
+    if(options.cancelled&&options.cancelled())fail("图纸读取已取消。");
+    auto detected=detectDrawingFormat(path).format;
+    if(detected==DrawingFormat::AsciiDxf||detected==DrawingFormat::BinaryDxf)return DxfAdapter::read(path,options);
+    if(detected!=DrawingFormat::Dwg)fail("STEP 三维模型不能作为二维图纸打开。");
     if(!QFileInfo(path).isFile())fail("DWG 文件不存在："+path);
     if(options.cancelled&&options.cancelled())fail("DWG 读取已取消。");
     if(QFileInfo(path).size()>options.maxBytes)fail("DWG 文件超过大小限制。");
     auto format=version(path);
     auto executable=findConverter(converter);
     QTemporaryDir temp;if(!temp.isValid())fail("无法创建转换临时目录。");auto intermediate=temp.path()+"/converted.dxf";
-    QString diagnostics,engine;Document d;
-    if(!executable.isEmpty()){convert(path,intermediate,executable,options.cancelled);d=DxfAdapter::read(intermediate,options);engine="ODA File Converter";}
-    else {
-        auto reader=findReader();if(reader.isEmpty())fail("未找到 DWG 读取引擎。请使用含 tools/libredwg 的完整程序包，或配置 ODA File Converter。不会自动改读同名 DXF。");
-        d=readWithLibreDwg(path,reader,options,diagnostics);engine="LibreDWG";
+    QString diagnostics,engine,odaError;Document d;bool loaded=false;
+    if(!executable.isEmpty()){
+        try{convert(path,intermediate,executable,options.cancelled,options.maxBytes);d=DxfAdapter::read(intermediate,options);engine="ODA File Converter";loaded=true;}
+        catch(const std::exception& e){if(options.cancelled&&options.cancelled())throw;odaError=QString::fromUtf8(e.what());}
+    }
+    if(!loaded){
+        auto reader=findReader();if(reader.isEmpty())fail(odaError.isEmpty()?"未找到 DWG 读取引擎。请使用含 tools/libredwg 的完整程序包，或配置 ODA File Converter。不会自动改读同名 DXF。":"ODA 读取失败："+odaError+"；未找到备用 LibreDWG 读取引擎。不会自动改读同名 DXF。");
+        try{d=readWithLibreDwg(path,reader,options,diagnostics);engine="LibreDWG";}
+        catch(const std::exception& e){if(options.cancelled&&options.cancelled())throw;if(odaError.isEmpty())throw;fail("ODA 读取失败："+odaError+"\n备用 LibreDWG 也失败："+QString::fromUtf8(e.what()));}
     }
     d.path=path;d.title=QFileInfo(path).completeBaseName();
     d.warnings.prepend("已从原始 DWG 读取："+format+"；引擎："+engine+"。专有代理对象、3D 和布局可能不完整；转换后的 DXF 不保证无损保留原 DWG。建议另存为 DXF，保留原图备份。");
+    if(!odaError.isEmpty())d.warnings.append("ODA 读取失败，已使用 LibreDWG 从原始 DWG 重试："+odaError);
     if(!diagnostics.isEmpty())d.warnings.append("DWG 引擎诊断："+diagnostics);
     if(d.entities.isEmpty())d.warnings.append("此 DWG 已解析，但没有可显示的二维模型对象；可能为空图、仅含布局/3D/不支持对象，或转换引擎未导出图形。不能将空白画布视为完整打开。");
     return d;
 }
-void DwgAdapter::save(const Document& d,const QString& path,const QString& converter) {
-    if(QFileInfo(path).suffix().compare("dwg",Qt::CaseInsensitive)!=0){DxfAdapter::write(d,path);return;}
-    QTemporaryDir temp;if(!temp.isValid())fail("无法创建转换临时目录。");auto intermediate=temp.path()+"/converted.dxf";DxfAdapter::write(d,intermediate);convert(intermediate,path,converter);
+void DwgAdapter::save(const Document& d,const QString& path,const QString& converter,const std::function<void()>& beforeCommit) {
+    protectSources(d,path);
+    if(QFileInfo(path).suffix().compare("dwg",Qt::CaseInsensitive)!=0){DxfAdapter::write(d,path,beforeCommit);return;}
+    QTemporaryDir temp;if(!temp.isValid())fail("无法创建转换临时目录。");auto intermediate=temp.path()+"/converted.dxf";DxfAdapter::write(d,intermediate);convert(intermediate,path,converter,{},256LL*1024*1024,[&]{protectSources(d,path);if(beforeCommit)beforeCommit();});
 }
 }

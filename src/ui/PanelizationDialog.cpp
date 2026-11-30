@@ -2,10 +2,12 @@
 #include "CadCanvas.h"
 #include "core/ContourOperations.h"
 #include "io/DwgAdapter.h"
+#include "io/FileSafety.h"
 #include <QtConcurrent>
 #include <QFutureWatcher>
 #include <QSignalBlocker>
 #include <QTextDocument>
+#include <QShortcut>
 #include <QPageLayout>
 #include <QCheckBox>
 #include <QComboBox>
@@ -22,6 +24,7 @@
 #include <QScrollArea>
 #include <QTabWidget>
 #include <QMouseEvent>
+#include <QWheelEvent>
 #include <QKeyEvent>
 #include <QTimer>
 #include <QFileDialog>
@@ -30,6 +33,9 @@
 #include <QDir>
 #include <QTemporaryDir>
 #include <QSaveFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
 #include <QPdfWriter>
 #include <QPainter>
 #include <QScreen>
@@ -49,17 +55,25 @@ class PanelCanvas : public CadCanvas {
 public:
     using CadCanvas::CadCanvas;
     std::function<void(QPointF)> point;
+    std::function<int(QPointF)> pickPlacement;
+    std::function<void(int,QPointF)> movedPlacement;
+    int dragPlacement=-1;QPointF placementStart;
     bool previewOnly=false;
+    bool autoFit=true;
+    bool fitOnNextShow=false;
 protected:
     void mousePressEvent(QMouseEvent* e) override {
+        if(e->button()==Qt::MiddleButton)autoFit=false;
         if(point&&e->button()==Qt::LeftButton){point(modelAt(e->position()));return;}
+        if(previewOnly&&e->button()==Qt::LeftButton&&pickPlacement){auto p=modelAt(e->position());dragPlacement=pickPlacement(p);placementStart=p;if(dragPlacement>=0){autoFit=false;setFocus();return;}}
         if(!previewOnly||e->button()==Qt::MiddleButton)CadCanvas::mousePressEvent(e);
     }
     void mouseDoubleClickEvent(QMouseEvent*) override {}
-    void mouseReleaseEvent(QMouseEvent* e) override {if(!previewOnly||e->button()==Qt::MiddleButton)CadCanvas::mouseReleaseEvent(e);}
-    void resizeEvent(QResizeEvent* e) override {CadCanvas::resizeEvent(e);if(previewOnly)fitDrawing();}
-    void showEvent(QShowEvent* e) override {CadCanvas::showEvent(e);if(previewOnly)fitDrawing();}
-    void keyPressEvent(QKeyEvent* e) override {if(!previewOnly||e->key()!=Qt::Key_Delete)CadCanvas::keyPressEvent(e);}
+    void wheelEvent(QWheelEvent* e) override {autoFit=false;CadCanvas::wheelEvent(e);}
+    void mouseReleaseEvent(QMouseEvent* e) override {if(e->button()==Qt::LeftButton&&dragPlacement>=0){int index=dragPlacement;dragPlacement=-1;if(movedPlacement)movedPlacement(index,modelAt(e->position())-placementStart);return;}if(!previewOnly||e->button()==Qt::MiddleButton)CadCanvas::mouseReleaseEvent(e);}
+    void resizeEvent(QResizeEvent* e) override {CadCanvas::resizeEvent(e);if(previewOnly&&autoFit)fitDrawing();}
+    void showEvent(QShowEvent* e) override {CadCanvas::showEvent(e);if(fitOnNextShow){fitOnNextShow=false;fitDrawing();}else if(previewOnly&&autoFit)fitDrawing();}
+    void keyPressEvent(QKeyEvent* e) override {if(e->key()==Qt::Key_Plus||e->key()==Qt::Key_Equal||e->key()==Qt::Key_Minus||e->key()==Qt::Key_Left||e->key()==Qt::Key_Right||e->key()==Qt::Key_Up||e->key()==Qt::Key_Down)autoFit=false;if(!previewOnly||e->key()!=Qt::Key_Delete)CadCanvas::keyPressEvent(e);}
 };
 QDoubleSpinBox* number(QString name,double initial,double minimum=0) {
     auto* box=new QDoubleSpinBox;box->setObjectName(name);box->setDecimals(6);box->setRange(minimum,1e6);box->setValue(initial);return box;
@@ -76,43 +90,86 @@ QSpinBox* materialCount(QString name,int initial,int maximum) {
 }
 QString percentage(double n){return cad::value(n,2)+"%";}
 QString signedNumber(qint64 n){return (n>0?"+":"")+QString::number(n);}
+// Factory WPNL examples are specified in inches, the same unit the supplier
+// drawings use. Selection only fills WPNL width / height; manual edits return
+// the picker to “自定义”.
+struct WpnlExample { double widthInch,heightInch; };
+const QVector<WpnlExample>& wpnlExamples() {
+    static const QVector<WpnlExample> values{{18.42,24.42},{20.42,24.42},{21.42,24.42},{24.42,28.42},{248.42,32.42}};
+    return values;
+}
+QString wpnlExampleLabel(const WpnlExample& example) {
+    return QString("%1″ × %2″（%3 × %4 mm）").arg(value(example.widthInch,2),value(example.heightInch,2),
+        value(example.widthInch*25.4,3),value(example.heightInch*25.4,3));
+}
 }
 namespace fpc=engineering::fpc;
 class MaterialPreviewCanvas : public CadCanvas {
 public:
     using CadCanvas::CadCanvas;
+    bool autoFit=true;
+    std::function<QVector<QRectF>()> editableBoxes;
+    std::function<void(int,QPointF)> moved;
+    int dragIndex=-1;QPointF dragStart;
 protected:
-    void mousePressEvent(QMouseEvent* e) override {if(e->button()==Qt::MiddleButton)CadCanvas::mousePressEvent(e);}
-    void mouseReleaseEvent(QMouseEvent* e) override {if(e->button()==Qt::MiddleButton)CadCanvas::mouseReleaseEvent(e);}
+    void mousePressEvent(QMouseEvent* e) override {if(e->button()==Qt::LeftButton&&editableBoxes){auto boxes=editableBoxes();auto p=modelAt(e->position());for(int i=boxes.size()-1;i>=0;--i)if(boxes[i].contains(p)){dragIndex=i;dragStart=p;autoFit=false;setFocus();return;}}if(e->button()==Qt::MiddleButton){autoFit=false;CadCanvas::mousePressEvent(e);}}
+    void mouseReleaseEvent(QMouseEvent* e) override {if(e->button()==Qt::LeftButton&&dragIndex>=0){int index=dragIndex;dragIndex=-1;if(moved)moved(index,modelAt(e->position())-dragStart);return;}if(e->button()==Qt::MiddleButton)CadCanvas::mouseReleaseEvent(e);}
     void mouseDoubleClickEvent(QMouseEvent*) override {}
-    void keyPressEvent(QKeyEvent* e) override {if(e->key()!=Qt::Key_Delete)CadCanvas::keyPressEvent(e);}
-    void resizeEvent(QResizeEvent* e) override {CadCanvas::resizeEvent(e);fitDrawing();}
-    void showEvent(QShowEvent* e) override {CadCanvas::showEvent(e);fitDrawing();}
+    void wheelEvent(QWheelEvent* e) override {autoFit=false;CadCanvas::wheelEvent(e);}
+    void keyPressEvent(QKeyEvent* e) override {if(e->key()==Qt::Key_Plus||e->key()==Qt::Key_Equal||e->key()==Qt::Key_Minus||e->key()==Qt::Key_Left||e->key()==Qt::Key_Right||e->key()==Qt::Key_Up||e->key()==Qt::Key_Down)autoFit=false;if(e->key()!=Qt::Key_Delete)CadCanvas::keyPressEvent(e);}
+    void resizeEvent(QResizeEvent* e) override {CadCanvas::resizeEvent(e);if(autoFit)fitDrawing();}
+    void showEvent(QShowEvent* e) override {CadCanvas::showEvent(e);if(autoFit)fitDrawing();}
 };
 // The material planner is intentionally a section of the one "拼版" dialog.
 // It has no independent window/entry; the SET currently being edited is always
 // the first comparison row and the source of automatic PCS->SET search.
 class MaterialPlanSection : public QWidget {
 public:
-    explicit MaterialPlanSection(QString converter,QWidget* parent=nullptr);
+    explicit MaterialPlanSection(QString converter,QStringList protectedSources,QWidget* parent=nullptr);
     ~MaterialPlanSection() override;
     std::function<void(const fpc::SetSpec&)> onApply;
     std::function<void(Document)> onDrawing;
+    std::function<void()> onInputsChanged;
+    fpc::Material snapshot() const {return material();}
     void setCurrentSet(std::optional<fpc::SetSpec> set);
     void activate();
     bool busy() const {return busy_;}
     void cancelAndWait();
+    void protectSource(const QString& path){if(!protectedSources_.contains(path))protectedSources_.append(path);}
     void saveReport(QString path,bool pdf=false);
+    CadCanvas* canvas() const {return materialTabs_->currentIndex()==2?cuttingPreview_:preview_;}
+    void saveTemplate(QString path={});
+    void loadTemplate(QString path={});
+    // The dialog owns SET-page tables, so template state is exchanged through
+    // these hooks instead of duplicating widget traversal in two classes.
+    std::function<QJsonArray()> templateExtra;
+    std::function<void(const QJsonArray&,bool)> applyTemplateExtra;
 private:
     struct Job {fpc::SearchResult result;QString error;quint64 generation=0;};
     QString converter_;
+    QStringList protectedSources_;
     std::optional<fpc::SetSpec> current_;
     QDoubleSpinBox *width_,*height_,*left_,*right_,*bottom_,*top_,*gapX_,*gapY_,*yield_,*minSetWidth_,*minSetHeight_,*maxSetWidth_,*maxSetHeight_;
     QSpinBox *order_,*available_,*maxRows_,*maxCols_,*minPcs_,*maxPcs_;
-    QCheckBox *rotate_,*mixed_,*nested_,*detail_,*pcsRotate_;
+    QCheckBox *rotate_,*mixed_,*nested_,*detail_,*pcsRotate_,*couponEnabled_,*couponRotate_,*whiteOil_;
+    QDoubleSpinBox *couponWidth_,*couponHeight_,*couponClearance_,*stockWidth_,*stockHeight_,*stockKerf_;
+    QSpinBox* couponCount_;
+    QCheckBox *staggered_,*alternateSetRows_;
+    QCheckBox *autoCounts_,*exchangeMargins_;
+    QCheckBox *breakEnabled_=nullptr;
+    QDoubleSpinBox *breakWidth_=nullptr;
+    QSpinBox *breakHorizontal_=nullptr,*breakVertical_=nullptr;
+    QTableWidget *wpnlSpecs_,*layoutTable_;
+    CadCanvas* cuttingPreview_;
+    CadCanvas *linkedSet_,*linkedWpnl_,*linkedCut_;
+    QTabWidget* materialTabs_;
+    std::optional<fpc::SetSpec> setA_,setB_;
+    QPushButton *captureA_,*captureB_,*compareAB_;
     QComboBox *delivery_,*displayUnits_,*sort_,*format_;
+    QComboBox *example_=nullptr;
+    bool applyingExample_=false;
     QTableWidget *manual_,*results_;
-    QLabel *currentLabel_,*searchHint_,*summary_,*status_;
+    QLabel *currentLabel_,*summary_,*status_;
     QPushButton *search_,*compare_,*cancel_,*apply_,*generate_;
     CadCanvas* preview_;
     fpc::Material calculatedMaterial_;
@@ -137,84 +194,229 @@ private:
     void writePdf(const QString& path,bool report);
     void unitsChanged();
     void setBusy(bool busy);
+    void rebuildLayoutEditor();
+    void editLayout();
+    void moveLayout(int index,QPointF delta);
+    void syncWpnlExample();
+    void compareSizes();
+    fpc::Stock stock() const;
 };
-MaterialPlanSection::MaterialPlanSection(QString converter,QWidget* parent)
-    :QWidget(parent),converter_(std::move(converter)) {
+MaterialPlanSection::MaterialPlanSection(QString converter,QStringList protectedSources,QWidget* parent)
+    :QWidget(parent),converter_(std::move(converter)),protectedSources_(std::move(protectedSources)) {
     setObjectName("panelMaterialSection");
     auto* layout=new QVBoxLayout(this);layout->setContentsMargins(0,0,0,0);
-    auto* hint=new QLabel("材料方案是拼版的一部分：当前 SET 会自动作为第一个比较方案。大料工作区严格扣除四边预留，SET 不重叠且满足材料净距。SET 占料率≠PCS 实际面积利用率；硬板规则尚未纳入。");
-    hint->setWordWrap(true);layout->addWidget(hint);
     auto* splitter=new QSplitter;splitter->setChildrenCollapsible(false);layout->addWidget(splitter,1);
     auto* scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setMinimumWidth(285);scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);auto* inputs=new QWidget;scroll->setWidget(inputs);splitter->addWidget(scroll);
     auto* form=new QFormLayout(inputs);form->setRowWrapPolicy(QFormLayout::WrapLongRows);form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    displayUnits_=new QComboBox;displayUnits_->setObjectName("panelMaterialUnits");displayUnits_->addItems({"mm","inch（1 in = 25.4 mm）"});form->addRow("大料输入单位",displayUnits_);
-    width_=materialNumber("panelMaterialWidth",467.868);height_=materialNumber("panelMaterialHeight",620.268);form->addRow("大料 X 宽",width_);form->addRow("大料 Y 高",height_);
-    auto* example=new QPushButton("附件示例 18.42″ × 24.42″");form->addRow(example);connect(example,&QPushButton::clicked,this,[this]{if(busy_)return;width_->setValue(467.868/previousScale_);height_->setValue(620.268/previousScale_);});
+    displayUnits_=new QComboBox;displayUnits_->setObjectName("panelMaterialUnits");displayUnits_->addItems({"mm","inch（1 in = 25.4 mm）"});form->addRow("WPNL 输入单位",displayUnits_);
+    width_=materialNumber("panelMaterialWidth",467.868);height_=materialNumber("panelMaterialHeight",620.268);form->addRow("WPNL X 宽",width_);form->addRow("WPNL Y 高",height_);
+    example_=new QComboBox;example_->setObjectName("panelMaterialExample");example_->addItem("自定义（手动尺寸）");
+    for(const auto& preset:wpnlExamples())example_->addItem(wpnlExampleLabel(preset));
+    example_->setToolTip("选择工厂 WPNL 示例尺寸；宽 / 高按当前输入单位填入。手动修改后自动回到“自定义”。");
+    form->addRow("WPNL 示例尺寸",example_);
+    connect(example_,&QComboBox::currentIndexChanged,this,[this](int index){
+        if(applyingExample_||busy_||index<=0)return;
+        const auto& preset=wpnlExamples()[index-1];
+        applyingExample_=true;
+        width_->setValue(preset.widthInch*25.4/previousScale_);
+        height_->setValue(preset.heightInch*25.4/previousScale_);
+        applyingExample_=false;
+        syncWpnlExample();
+    });
+    connect(width_,&QDoubleSpinBox::valueChanged,this,[this]{syncWpnlExample();});
+    connect(height_,&QDoubleSpinBox::valueChanged,this,[this]{syncWpnlExample();});
+    syncWpnlExample();
     left_=materialNumber("panelMaterialMarginLeft",10);right_=materialNumber("panelMaterialMarginRight",10);bottom_=materialNumber("panelMaterialMarginBottom",10);top_=materialNumber("panelMaterialMarginTop",10);
     form->addRow("左预留",left_);form->addRow("右预留",right_);form->addRow("下预留",bottom_);form->addRow("上预留",top_);
-    gapX_=materialNumber("panelMaterialGapX",2);gapY_=materialNumber("panelMaterialGapY",2);form->addRow("材料上 SET X 净距",gapX_);form->addRow("材料上 SET Y 净距",gapY_);
+    gapX_=materialNumber("panelMaterialGapX",2);gapY_=materialNumber("panelMaterialGapY",2);form->addRow("WPNL 上 SET X 净距",gapX_);form->addRow("WPNL 上 SET Y 净距",gapY_);
     rotate_=new QCheckBox("允许 SET 旋转 90°（无方向限制）");rotate_->setObjectName("panelMaterialAllowRotate");rotate_->setChecked(true);mixed_=new QCheckBox("比较 0°/90° 分区混排");mixed_->setObjectName("panelMaterialMixed");mixed_->setChecked(true);form->addRow(rotate_);form->addRow(mixed_);
-    order_=materialCount("panelMaterialOrder",1000,1000000000);available_=materialCount("panelMaterialAvailable",100,1000000000);form->addRow("订单 PCS 数量",order_);form->addRow("已有大料张数",available_);
+    staggered_=check("比较 SET 半步错位行排","wpnlStaggered");alternateSetRows_=check("比较 SET 横直交替行排","wpnlAlternateRows");form->addRow(staggered_);form->addRow(alternateSetRows_);
+    order_=materialCount("panelMaterialOrder",1000,1000000000);available_=materialCount("panelMaterialAvailable",100,1000000000);form->addRow("订单 PCS 数量",order_);form->addRow("已有 WPNL 张数",available_);
+    couponEnabled_=check("启用阻抗条占位（不生成电气结构）","wpnlCouponEnabled");couponRotate_=check("阻抗条可横直互换","wpnlCouponRotate",true);form->addRow(couponEnabled_);
+    couponWidth_=materialNumber("wpnlCouponWidth",80);couponHeight_=materialNumber("wpnlCouponHeight",8);couponClearance_=materialNumber("wpnlCouponClearance",2);couponCount_=materialCount("wpnlCouponCount",1,100);couponCount_->setMinimum(1);
+    form->addRow("阻抗条长 mm",couponWidth_);form->addRow("阻抗条宽 mm",couponHeight_);form->addRow("阻抗条数量",couponCount_);form->addRow("阻抗条净距 mm",couponClearance_);form->addRow(couponRotate_);
+    breakEnabled_=check("启用 WPNL 中裁（贯通直线槽）","wpnlBreakEnabled");breakEnabled_->setToolTip("中裁线只走 SET / 阻抗条之间的间隙；槽宽大于 SET 间距时自动加宽该间隙。槽宽计入裁切损耗，不证明裁切顺序可行。");form->addRow(breakEnabled_);
+    breakWidth_=materialNumber("wpnlBreakWidth",2);breakWidth_->setMinimum(0.000001);breakHorizontal_=materialCount("wpnlBreakHorizontal",0,8);breakVertical_=materialCount("wpnlBreakVertical",0,8);
+    form->addRow("中裁槽宽 mm",breakWidth_);form->addRow("水平中裁线数",breakHorizontal_);form->addRow("垂直中裁线数",breakVertical_);
+    whiteOil_=check("SET 工艺边白油块 4.5×4.5 mm","wpnlWhiteOil");whiteOil_->setToolTip("仅几何标识，不是光绘数据；SET 实际工艺边宽须至少 4.5 mm。");form->addRow(whiteOil_);
+    wpnlSpecs_=new QTableWidget(2,2);wpnlSpecs_->setObjectName("wpnlSizeTable");wpnlSpecs_->setHorizontalHeaderLabels({"WPNL宽 mm","WPNL高 mm"});wpnlSpecs_->setMaximumHeight(100);wpnlSpecs_->setItem(0,0,new QTableWidgetItem("406"));wpnlSpecs_->setItem(0,1,new QTableWidgetItem("457"));wpnlSpecs_->setItem(1,0,new QTableWidgetItem("304"));wpnlSpecs_->setItem(1,1,new QTableWidgetItem("406"));form->addRow("工厂 WPNL 规格表",wpnlSpecs_);
+    auto* sizeButtons=new QHBoxLayout;auto* addSize=new QPushButton("加规格");auto* removeSize=new QPushButton("删规格");auto* sizes=new QPushButton("比较规格表");sizes->setObjectName("wpnlCompareSizes");sizeButtons->addWidget(addSize);sizeButtons->addWidget(removeSize);sizeButtons->addWidget(sizes);form->addRow(sizeButtons);
+    connect(addSize,&QPushButton::clicked,this,[this]{if(wpnlSpecs_->rowCount()<32){int row=wpnlSpecs_->rowCount();wpnlSpecs_->insertRow(row);wpnlSpecs_->setItem(row,0,new QTableWidgetItem("406"));wpnlSpecs_->setItem(row,1,new QTableWidgetItem("457"));}});connect(removeSize,&QPushButton::clicked,this,[this]{if(wpnlSpecs_->currentRow()>=0)wpnlSpecs_->removeRow(wpnlSpecs_->currentRow());});connect(sizes,&QPushButton::clicked,this,[this]{compareSizes();});
+    stockWidth_=materialNumber("cutStockWidth",1220);stockHeight_=materialNumber("cutStockHeight",1020);stockKerf_=materialNumber("cutStockKerf",2);form->addRow("开料大料宽 mm",stockWidth_);form->addRow("开料大料高 mm",stockHeight_);form->addRow("裁切槽宽 mm",stockKerf_);
+    auto* templateButtons=new QHBoxLayout;auto* saveTemplate=new QPushButton("保存参数模板");saveTemplate->setObjectName("panelTemplateSave");auto* loadTemplate=new QPushButton("载入参数模板");loadTemplate->setObjectName("panelTemplateLoad");templateButtons->addWidget(saveTemplate);templateButtons->addWidget(loadTemplate);form->addRow(templateButtons);connect(saveTemplate,&QPushButton::clicked,this,[this]{this->saveTemplate();});connect(loadTemplate,&QPushButton::clicked,this,[this]{this->loadTemplate();});
     yield_=materialNumber("panelMaterialYield",100);yield_->setMinimum(0.000001);form->addRow("预计良率 (%)",yield_);
     delivery_=new QComboBox;delivery_->setObjectName("panelMaterialDelivery");delivery_->addItems({"按 PCS 良率（零散 PCS 可出货）","按整 SET 良率（完整 SET 交货）"});form->addRow("出货规则",delivery_);
-    maxRows_=materialCount("panelMaterialSearchRows",4,8);maxRows_->setMinimum(1);maxCols_=materialCount("panelMaterialSearchColumns",4,8);maxCols_->setMinimum(1);minPcs_=materialCount("panelMaterialSearchMinPcs",1,64);minPcs_->setMinimum(1);maxPcs_=materialCount("panelMaterialSearchMaxPcs",16,64);maxPcs_->setMinimum(1);
+    maxRows_=materialCount("panelMaterialSearchRows",4,400);maxRows_->setMinimum(1);maxCols_=materialCount("panelMaterialSearchColumns",4,400);maxCols_->setMinimum(1);minPcs_=materialCount("panelMaterialSearchMinPcs",1,400);minPcs_->setMinimum(1);maxPcs_=materialCount("panelMaterialSearchMaxPcs",16,400);maxPcs_->setMinimum(1);
+    autoCounts_=check("自动枚举行列（不使用手动行列上限）","wpnlAutoCounts");exchangeMargins_=check("比较横纵工艺边交换","wpnlExchangeMargins");form->addRow(autoCounts_);form->addRow(exchangeMargins_);connect(autoCounts_,&QCheckBox::toggled,this,[this](bool on){maxRows_->setEnabled(!on);maxCols_->setEnabled(!on);});
     form->addRow("搜索最大行数",maxRows_);form->addRow("搜索最大列数",maxCols_);form->addRow("每 SET 最少 PCS",minPcs_);form->addRow("每 SET 最多 PCS",maxPcs_);
     minSetWidth_=materialNumber("panelMaterialMinSetWidth",0);minSetHeight_=materialNumber("panelMaterialMinSetHeight",0);maxSetWidth_=materialNumber("panelMaterialMaxSetWidth",1000);maxSetHeight_=materialNumber("panelMaterialMaxSetHeight",1000);
     form->addRow("SET 最小 X (mm)",minSetWidth_);form->addRow("SET 最小 Y (mm)",minSetHeight_);form->addRow("SET 最大 X (mm)",maxSetWidth_);form->addRow("SET 最大 Y (mm)",maxSetHeight_);
     pcsRotate_=new QCheckBox("允许 PCS 在 SET 内转 90°");pcsRotate_->setObjectName("panelMaterialPcsRotate");pcsRotate_->setChecked(true);form->addRow(pcsRotate_);
     nested_=new QCheckBox("搜索行/列/棋盘交替 180° 紧排");nested_->setChecked(true);nested_->setObjectName("panelMaterialNested");form->addRow(nested_);
     search_=new QPushButton("搜索不同 PCS→SET 拼法（后台）");search_->setObjectName("panelMaterialSearch");form->addRow(search_);search_->setEnabled(false);
-    searchHint_=new QLabel("自动搜索需要当前拼版 SET 的真实 PCS 外形；请先在“拼版预览 / 连接筋”页确认外轮廓。");searchHint_->setWordWrap(true);form->addRow(searchHint_);
+    search_->setToolTip("基于当前 SET 的真实 PCS 外形搜索不同行列、旋转与紧排；逐候选校验几何。");
     cancel_=new QPushButton("取消搜索");cancel_->setEnabled(false);cancel_->setObjectName("panelMaterialCancel");form->addRow(cancel_);
-    sort_=new QComboBox;sort_->setObjectName("panelMaterialSort");sort_->addItems({"每大料 PCS 产出优先","所需材料张数优先","SET 占料率优先","PCS 实际面积利用率优先"});form->addRow("结果排序",sort_);
-    auto* tabs=new QTabWidget;tabs->setObjectName("panelMaterialTabs");splitter->addWidget(tabs);auto* comparison=new QWidget;auto* right=new QVBoxLayout(comparison);tabs->addTab(comparison,"方案与产出比较");
+    sort_=new QComboBox;sort_->setObjectName("panelMaterialSort");sort_->addItems({"每大料 PCS 产出优先","所需材料张数优先","PCS 占大料% 优先","SET 占料率优先"});form->addRow("结果排序",sort_);
+    auto* tabs=new QTabWidget;materialTabs_=tabs;tabs->setObjectName("panelMaterialTabs");splitter->addWidget(tabs);auto* comparison=new QWidget;auto* right=new QVBoxLayout(comparison);tabs->addTab(comparison,"方案与产出比较");
     currentLabel_=new QLabel;currentLabel_->setObjectName("panelMaterialCurrent");currentLabel_->setWordWrap(true);right->addWidget(currentLabel_);
-    auto* manualHint=new QLabel("额外比较 SET（长度 mm，面积 mm²）：当前拼版始终自动参与比较，无需重复填写。PCS 面积未知填 0；边距是 SET 工艺边，不是大料预留。");manualHint->setWordWrap(true);right->addWidget(manualHint);
-    manual_=new QTableWidget(0,9);manual_->setObjectName("panelMaterialManualSets");manual_->setHorizontalHeaderLabels({"方案","SET X mm","SET Y mm","PCS/SET","PCS面积mm²","左边mm","右边mm","下边mm","上边mm"});manual_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);manual_->setMaximumHeight(160);right->addWidget(manual_);
+    manual_=new QTableWidget(0,9);manual_->setObjectName("panelMaterialManualSets");manual_->setHorizontalHeaderLabels({"方案","SET X mm","SET Y mm","PCS/SET","PCS面积mm²","左边mm","右边mm","下边mm","上边mm"});manual_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);manual_->setMaximumHeight(160);manual_->setToolTip("当前拼版 SET 自动参与，无需重复填写。PCS 面积未知填 0；边距是 SET 工艺边，不是大料预留。");right->addWidget(manual_);
     auto* buttons=new QHBoxLayout;right->addLayout(buttons);auto* add=new QPushButton("增加比较 SET");auto* remove=new QPushButton("删除选中 SET");compare_=new QPushButton("计算 / 比较 SET 方案");compare_->setObjectName("panelMaterialCompare");buttons->addWidget(add);buttons->addWidget(remove);buttons->addWidget(compare_);
-    results_=new QTableWidget(0,15);results_->setObjectName("panelMaterialSchemes");results_->setHorizontalHeaderLabels({"方案","SET尺寸mm","PCS/SET","大料排法","SET/Panel","PCS/Panel","SET占大料%","SET占工作区%","PCS实际占SET%","PCS实际占大料%","所需材料张","预计出货PCS","超交PCS","已有材料预计PCS","相对基准PCS/Panel"});results_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);results_->setSelectionBehavior(QAbstractItemView::SelectRows);results_->setSelectionMode(QAbstractItemView::SingleSelection);results_->setEditTriggers(QAbstractItemView::NoEditTriggers);right->addWidget(results_,1);
+    results_=new QTableWidget(0,17);results_->setObjectName("panelMaterialSchemes");results_->setHorizontalHeaderLabels({"方案","SET尺寸mm","PCS/SET","WPNL排法","SET/WPNL","PCS/WPNL","SET占WPNL%","SET占工作区%","PCS占SET%","PCS占去边SET%","PCS占WPNL%","PCS占工作区%","订单需WPNL","订单出货","超交","现有张可出","相对基准PCS/WPNL"});results_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);results_->setSelectionBehavior(QAbstractItemView::SelectRows);results_->setSelectionMode(QAbstractItemView::SingleSelection);results_->setEditTriggers(QAbstractItemView::NoEditTriggers);right->addWidget(results_,1);
+    auto* abButtons=new QHBoxLayout;captureA_=new QPushButton("当前 SET 存为 A");captureB_=new QPushButton("当前 SET 存为 B");compareAB_=new QPushButton("同料号 A/B 大小拼");captureA_->setObjectName("wpnlCaptureA");captureB_->setObjectName("wpnlCaptureB");compareAB_->setObjectName("wpnlCompareAB");abButtons->addWidget(captureA_);abButtons->addWidget(captureB_);abButtons->addWidget(compareAB_);right->addLayout(abButtons);
+    auto* abEdit=new QHBoxLayout;auto* editA=new QPushButton("回到 SET 编辑 A");auto* editB=new QPushButton("回到 SET 编辑 B");editA->setObjectName("wpnlEditA");editB->setObjectName("wpnlEditB");abEdit->addWidget(editA);abEdit->addWidget(editB);right->addLayout(abEdit);
+    connect(editA,&QPushButton::clicked,this,[this]{if(!busy_&&setA_&&onApply){auto set=*setA_;onApply(set);}});connect(editB,&QPushButton::clicked,this,[this]{if(!busy_&&setB_&&onApply){auto set=*setB_;onApply(set);}});
+    connect(captureA_,&QPushButton::clicked,this,[this]{if(current_&&current_->hasGeometry){setA_=current_;captureA_->setText("A: "+value(current_->width,1)+"×"+value(current_->height,1));invalidate("A 已更新，请重新比较。");}});connect(captureB_,&QPushButton::clicked,this,[this]{if(current_&&current_->hasGeometry){setB_=current_;captureB_->setText("B: "+value(current_->width,1)+"×"+value(current_->height,1));invalidate("B 已更新，请重新比较。");}});
+    connect(compareAB_,&QPushButton::clicked,this,[this]{if(busy_)return;try{if(!setA_||!setB_)throw std::runtime_error("请先将两个同料号真实 SET 存为 A 和 B。");auto m=material();fpc::workArea(m);auto a=*setA_,b=*setB_;invalidate();calculatedMaterial_=m;quint64 generation=generation_;cancelled_=std::make_shared<std::atomic_bool>(false);auto token=cancelled_;setBusy(true);status_->setText("后台比较同料号 A/B SET…（有限分区切分，目标10秒；取消后不发布）");
+        watcher_.setFuture(QtConcurrent::run([m,a,b,generation,token]{Job job;job.generation=generation;try{job.result.schemes=fpc::compare(m,{a,b});if(!token->load()){auto mixed=fpc::compareAB(m,a,b,[token]{return token->load();});job.result.schemes+=mixed;job.result.considered=job.result.schemes.size();}if(token->load())throw std::runtime_error("A/B 搜索已取消，未发布结果。");job.result.notes<<"同料号 A/B 有限分区组合，非全局最优。";}catch(const std::exception& e){job.error=errorText(e);}return job;}));
+    }catch(const std::exception& e){invalidate(errorText(e));}});
+    results_->horizontalHeaderItem(6)->setToolTip("SET 外框面积 / 整张大料面积");
+    results_->horizontalHeaderItem(7)->setToolTip("SET 外框面积 / 扣除四边预留后的工作区面积");
+    results_->horizontalHeaderItem(8)->setToolTip("PCS 外轮廓包围面积 / SET 外框面积；不扣孔槽");
+    results_->horizontalHeaderItem(9)->setToolTip("PCS 外轮廓包围面积 / 去 SET 工艺边后的内区面积；不扣孔槽");
+    results_->horizontalHeaderItem(10)->setToolTip("PCS 外轮廓包围面积 / 整张大料面积；不扣孔槽");
+    results_->horizontalHeaderItem(11)->setToolTip("PCS 外轮廓包围面积 / 扣除四边预留后的工作区面积；不扣孔槽");
+    results_->horizontalHeaderItem(12)->setToolTip("满足订单且按出货规则取整后所需的最少大料张数");
+    results_->horizontalHeaderItem(13)->setToolTip("按最少大料张数、良率和出货规则预计可出的 PCS");
+    results_->horizontalHeaderItem(14)->setToolTip("订单出货 − 订单数量");
+    results_->horizontalHeaderItem(15)->setToolTip("已有大料张数按良率预计可出的 PCS");
     auto* baselineButton=new QPushButton("当前选中方案设为比较基准");baselineButton->setObjectName("panelMaterialBaseline");right->addWidget(baselineButton);
     auto* summaryScroll=new QScrollArea;summaryScroll->setWidgetResizable(true);summaryScroll->setMinimumHeight(105);summaryScroll->setMaximumHeight(185);summaryScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     summary_=new QLabel;summary_->setObjectName("panelMaterialMetrics");summary_->setTextFormat(Qt::PlainText);summary_->setWordWrap(true);summary_->setAlignment(Qt::AlignTop|Qt::AlignLeft);summaryScroll->setWidget(summary_);right->addWidget(summaryScroll);
-    auto* previewWidget=new QWidget;auto* previewLayout=new QVBoxLayout(previewWidget);preview_=new MaterialPreviewCanvas(std::make_shared<Document>());preview_->setObjectName("panelMaterialPreview");preview_->grid=false;previewLayout->addWidget(preview_,1);detail_=new QCheckBox("显示真实 PCS 外形（仅几何来源方案，最多 2000 PCS）");detail_->setObjectName("panelMaterialDetailed");previewLayout->addWidget(detail_);tabs->addTab(previewWidget,"大料排布预览");
+    auto* previewWidget=new QWidget;auto* previewLayout=new QVBoxLayout(previewWidget);preview_=new MaterialPreviewCanvas(std::make_shared<Document>());preview_->setObjectName("panelMaterialPreview");preview_->grid=false;previewLayout->addWidget(preview_,1);detail_=new QCheckBox("显示真实 PCS 外形（仅几何来源方案，最多 2000 PCS）");detail_->setObjectName("panelMaterialDetailed");previewLayout->addWidget(detail_);tabs->addTab(previewWidget,"WPNL 拼版 / 阻抗条");
+    layoutTable_=new QTableWidget(0,6);layoutTable_->setObjectName("wpnlLayoutEditor");layoutTable_->setHorizontalHeaderLabels({"单元","X mm","Y mm","宽 mm","高 mm","旋转°"});layoutTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);layoutTable_->setMaximumHeight(160);previewLayout->addWidget(layoutTable_);connect(layoutTable_,&QTableWidget::itemChanged,this,[this]{editLayout();});
+    auto* editable=static_cast<MaterialPreviewCanvas*>(preview_);editable->editableBoxes=[this]{QVector<QRectF> boxes;int i=selectedIndex();if(!valid_||busy_||i<0)return boxes;for(const auto& p:schemes_[i].layout.placements)boxes.append(p.box);boxes+=schemes_[i].layout.coupons;return boxes;};editable->moved=[this](int i,QPointF delta){layoutTable_->selectRow(i);if(!delta.isNull())moveLayout(i,delta);};
+    auto* rotateUnit=new QPushButton("选中 SET / 阻抗条转 90°");rotateUnit->setObjectName("wpnlRotateUnit");previewLayout->addWidget(rotateUnit);connect(rotateUnit,&QPushButton::clicked,this,[this]{if(!valid_||busy_)return;int row=layoutTable_->currentRow();if(row>=0)layoutTable_->item(row,5)->setText(QString::number((layoutTable_->item(row,5)->text().toInt()+90)%360));});
+    auto* cuttingWidget=new QWidget;auto* cuttingLayout=new QVBoxLayout(cuttingWidget);cuttingPreview_=new MaterialPreviewCanvas(std::make_shared<Document>());cuttingPreview_->setObjectName("wpnlCuttingPreview");cuttingPreview_->grid=false;cuttingLayout->addWidget(cuttingPreview_,1);auto* cuttingButton=new QPushButton("生成大料开料图（WPNL→大料）");cuttingButton->setObjectName("wpnlGenerateCutting");cuttingLayout->addWidget(cuttingButton);tabs->addTab(cuttingWidget,"大料开料图");connect(cuttingButton,&QPushButton::clicked,this,[this]{try{int i=selectedIndex();if(!valid_||busy_||i<0)throw std::runtime_error("请先计算有效 WPNL 方案。");auto d=fpc::cuttingDrawing(stock(),calculatedMaterial_,schemes_[i]);d.protectedSourcePaths=protectedSources_;if(onDrawing)onDrawing(std::move(d));}catch(const std::exception& e){status_->setText(errorText(e));}});
+    auto* linked=new QSplitter;linked->setChildrenCollapsible(false);linked->setObjectName("panelThreeViews");auto linkedCanvas=[&](QString caption,std::shared_ptr<Document> doc,QString name){auto* page=new QWidget;auto* v=new QVBoxLayout(page);v->addWidget(new QLabel(caption));auto* c=new MaterialPreviewCanvas(std::move(doc));c->setObjectName(name);c->grid=false;v->addWidget(c,1);linked->addWidget(page);return c;};
+    linkedSet_=linkedCanvas("PCS → SET（A；B 可分别回到 SET 编辑）",std::make_shared<Document>(),"linkedSetPreview");linkedWpnl_=linkedCanvas("SET → WPNL",preview_->document,"linkedWpnlPreview");linkedCut_=linkedCanvas("WPNL → 大料",cuttingPreview_->document,"linkedCutPreview");tabs->addTab(linked,"三级联动预览");connect(tabs,&QTabWidget::currentChanged,this,[this](int i){if(i==3){linkedSet_->synchronize();linkedWpnl_->synchronize();linkedCut_->synchronize();linkedSet_->fitDrawing();linkedWpnl_->fitDrawing();linkedCut_->fitDrawing();}});
     status_=new QLabel;status_->setObjectName("panelMaterialStatus");status_->setWordWrap(true);layout->addWidget(status_);
-    auto* actions=new QHBoxLayout;layout->addLayout(actions);apply_=new QPushButton("应用到 SET 拼版");apply_->setToolTip("将已验证的行列、旋转及步距回填到拼版页，然后重新生成工艺边/连接筋。");apply_->setObjectName("panelMaterialApply");generate_=new QPushButton("生成大料排布图");generate_->setObjectName("panelMaterialGenerate");format_=new QComboBox;format_->setObjectName("panelMaterialFormat");format_->addItems({"CSV 方案计算表","PDF 方案对比报告","DXF 大料排布图","PDF 大料排布图","DWG 大料排布图（需ODA）"});auto* exportButton=new QPushButton("导出");exportButton->setObjectName("panelMaterialExport");actions->addWidget(apply_);actions->addWidget(generate_);actions->addWidget(format_);actions->addWidget(exportButton);
+    status_->setTextFormat(Qt::PlainText);
+    auto* actions=new QHBoxLayout;layout->addLayout(actions);apply_=new QPushButton("应用到 SET 拼版");apply_->setToolTip("将已验证的行列、旋转及步距回填到拼版页，然后重新生成工艺边/连接筋。");apply_->setObjectName("panelMaterialApply");generate_=new QPushButton("生成 WPNL 拼版图");generate_->setObjectName("panelMaterialGenerate");format_=new QComboBox;format_->setObjectName("panelMaterialFormat");format_->addItems({"CSV WPNL 计算表","PDF WPNL 对比报告","DXF WPNL 拼版图","PDF WPNL 拼版图","DWG WPNL 拼版图（需ODA）"});auto* exportButton=new QPushButton("导出");exportButton->setObjectName("panelMaterialExport");actions->addWidget(apply_);actions->addWidget(generate_);actions->addWidget(format_);actions->addWidget(exportButton);
     for(auto* button:findChildren<QPushButton*>())button->setAutoDefault(false);
     connect(compare_,&QPushButton::clicked,this,[this]{compare();});connect(search_,&QPushButton::clicked,this,[this]{search();});connect(cancel_,&QPushButton::clicked,this,[this]{if(cancelled_)cancelled_->store(true);status_->setText("正在取消，等待当前候选校验结束…");});
     connect(add,&QPushButton::clicked,this,[this]{if(busy_)return;fpc::SetSpec s;s.name="比较 SET";s.width=100;s.height=150;s.units=1;addManual(s);invalidate();});
     connect(remove,&QPushButton::clicked,this,[this]{if(busy_)return;if(manual_->currentRow()>=0){manual_->removeRow(manual_->currentRow());invalidate();}});
     connect(baselineButton,&QPushButton::clicked,this,[this]{int index=selectedIndex();if(index>=0){baseline_=index;rebuildTable();}});
-    connect(apply_,&QPushButton::clicked,this,[this]{int index=selectedIndex();if(!valid_||index<0||!schemes_[index].set.hasGeometry)return;if(onApply)onApply(schemes_[index].set);status_->setText("已应用到 SET 拼版；请回到拼版页核对行列、旋转和工艺筋后重新生成。");});
-    connect(generate_,&QPushButton::clicked,this,[this]{try{int index=selectedIndex();if(!valid_||index<0)return;auto d=fpc::drawing(calculatedMaterial_,schemes_[index],detail_->isChecked());if(onDrawing)onDrawing(std::move(d));status_->setText("大料排布图已在主窗口新标签打开；该图不含电路/钻孔生产数据，请另存并工程复核。");}catch(const std::exception& e){QMessageBox::warning(this,"生成失败",errorText(e));}});
+    connect(apply_,&QPushButton::clicked,this,[this]{int index=selectedIndex();if(!valid_||index<0||!schemes_[index].set.hasGeometry)return;auto selected=schemes_[index].set;if(onApply)onApply(selected);status_->setText("已应用；回到拼版页重新生成并核对工艺筋。");});
+    connect(generate_,&QPushButton::clicked,this,[this]{try{int index=selectedIndex();if(!valid_||index<0)return;auto d=fpc::drawing(calculatedMaterial_,schemes_[index],detail_->isChecked());d.protectedSourcePaths=protectedSources_;if(onDrawing)onDrawing(std::move(d));status_->setText("大料图已在新标签打开，请另存。");}catch(const std::exception& e){QMessageBox::warning(this,"生成失败",errorText(e));}});
     connect(exportButton,&QPushButton::clicked,this,[this]{exportResults();});connect(results_,&QTableWidget::itemSelectionChanged,this,[this]{if(!updating_)selectScheme();});connect(sort_,&QComboBox::currentIndexChanged,this,[this]{rebuildTable();});connect(detail_,&QCheckBox::toggled,this,[this]{selectScheme();});
     connect(displayUnits_,&QComboBox::currentIndexChanged,this,[this]{unitsChanged();});
-    for(auto* box:{width_,height_,left_,right_,bottom_,top_,gapX_,gapY_,yield_,minSetWidth_,minSetHeight_,maxSetWidth_,maxSetHeight_})connect(box,&QDoubleSpinBox::valueChanged,this,[this]{invalidate();});
-    for(auto* box:{order_,available_,maxRows_,maxCols_,minPcs_,maxPcs_})connect(box,&QSpinBox::valueChanged,this,[this]{invalidate();});
-    for(auto* box:{rotate_,mixed_,nested_,pcsRotate_})connect(box,&QCheckBox::toggled,this,[this]{invalidate();});
+    for(auto* box:{width_,height_,left_,right_,bottom_,top_,gapX_,gapY_,yield_,minSetWidth_,minSetHeight_,maxSetWidth_,maxSetHeight_,couponWidth_,couponHeight_,couponClearance_,breakWidth_})connect(box,&QDoubleSpinBox::valueChanged,this,[this]{invalidate();});
+    for(auto* box:{stockWidth_,stockHeight_,stockKerf_})connect(box,&QDoubleSpinBox::valueChanged,this,[this]{if(!updating_)selectScheme();});
+    for(auto* box:{order_,available_,maxRows_,maxCols_,minPcs_,maxPcs_,couponCount_,breakHorizontal_,breakVertical_})connect(box,&QSpinBox::valueChanged,this,[this]{invalidate();});
+    for(auto* box:{rotate_,mixed_,nested_,pcsRotate_,couponEnabled_,couponRotate_,whiteOil_,staggered_,alternateSetRows_,autoCounts_,exchangeMargins_,breakEnabled_})connect(box,&QCheckBox::toggled,this,[this]{invalidate();});
     connect(delivery_,&QComboBox::currentIndexChanged,this,[this]{invalidate();});connect(manual_,&QTableWidget::itemChanged,this,[this]{invalidate();});
-    connect(&watcher_,&QFutureWatcher<Job>::finished,this,[this]{auto job=watcher_.result();setBusy(false);if(job.generation!=generation_){status_->setText("拼版 SET 已变化，旧搜索结果已丢弃；请重新搜索。");return;}if(!job.error.isEmpty()){status_->setText(job.error);return;}publish(std::move(job.result.schemes));status_->setText(QString("校验 %1 个候选，拒绝 %2 个几何不可行方案。%3").arg(job.result.considered).arg(job.result.rejectedGeometry).arg(job.result.notes.join(" ")));});
+    connect(&watcher_,&QFutureWatcher<Job>::finished,this,[this]{auto job=watcher_.result();setBusy(false);if(job.generation!=generation_){status_->setText("输入已变化，旧结果已丢弃。");return;}if(!job.error.isEmpty()){status_->setText(job.error);return;}publish(std::move(job.result.schemes));status_->setText(QString("校验 %1 个候选，拒绝 %2 个。%3").arg(job.result.considered).arg(job.result.rejectedGeometry).arg(job.result.truncated?" 已达到搜索预算，结果未穷举。":" 有限候选搜索，非全局最优。"));});
     calculatedMaterial_=material();apply_->setEnabled(false);generate_->setEnabled(false);
     splitter->setStretchFactor(0,1);splitter->setStretchFactor(1,4);splitter->setSizes({300,900});setCurrentSet(std::nullopt);
 }
 MaterialPlanSection::~MaterialPlanSection(){cancelAndWait();}
+fpc::Stock MaterialPlanSection::stock() const {fpc::Stock s;s.width=stockWidth_->value();s.height=stockHeight_->value();s.kerf=stockKerf_->value();return s;}
+void MaterialPlanSection::rebuildLayoutEditor(){
+    bool was=updating_;updating_=true;layoutTable_->setRowCount(0);int index=selectedIndex();if(index>=0&&valid_){const auto& scheme=schemes_[index];
+        auto add=[&](QString kind,QRectF box,int rotation){int row=layoutTable_->rowCount();layoutTable_->insertRow(row);QStringList cells{kind,value(box.x(),6),value(box.y(),6),value(box.width(),6),value(box.height(),6),QString::number(rotation)};for(int c=0;c<6;++c){auto* item=new QTableWidgetItem(cells[c]);if(c==0||c==3||c==4)item->setFlags(item->flags()&~Qt::ItemIsEditable);layoutTable_->setItem(row,c,item);}};
+        for(const auto& p:scheme.layout.placements)add(p.variant?"SET B":"SET A",p.box,p.rotation);
+        for(const auto& box:scheme.layout.coupons)add("阻抗条",box,box.width()==calculatedMaterial_.coupon.width?0:90);
+    }updating_=was;
+}
+void MaterialPlanSection::editLayout(){
+    if(updating_||busy_||!valid_)return;
+    int index=selectedIndex();if(index<0)return;
+    try{auto changed=schemes_[index];int sets=changed.layout.placements.size();
+        for(int row=0;row<layoutTable_->rowCount();++row){double values[3];for(int c=0;c<3;++c){bool ok=false;values[c]=layoutTable_->item(row,c==2?5:c+1)->text().toDouble(&ok);if(!ok||!std::isfinite(values[c]))throw std::runtime_error("位置表请输入有效数值。");}if(values[2]!=std::floor(values[2])||values[2]<0||values[2]>270||int(values[2])%90)throw std::runtime_error("旋转只允许 0/90/180/270°，不镜像。");
+            if(row<sets){auto& p=changed.layout.placements[row];const auto& set=p.variant?*changed.alternative:changed.set;p.rotation=int(values[2]);p.box={values[0],values[1],p.rotation%180?set.height:set.width,p.rotation%180?set.width:set.height};}
+            else{int rotation=int(values[2]);auto& box=changed.layout.coupons[row-sets];box={values[0],values[1],rotation%180?calculatedMaterial_.coupon.height:calculatedMaterial_.coupon.width,rotation%180?calculatedMaterial_.coupon.width:calculatedMaterial_.coupon.height};}
+        }changed.metrics=fpc::calculateScheme(calculatedMaterial_,changed);changed.layout.method="手动 WPNL 排布（已校验）";schemes_[index]=std::move(changed);rebuildTable();status_->setText("位置已更新：SET / 阻抗条均通过边界与净距检查。");
+    }catch(const std::exception& e){status_->setText(errorText(e));rebuildLayoutEditor();}
+}
+void MaterialPlanSection::moveLayout(int row,QPointF delta){
+    if(!valid_||busy_||row<0||row>=layoutTable_->rowCount())return;
+    bool was=updating_;updating_=true;layoutTable_->item(row,1)->setText(value(layoutTable_->item(row,1)->text().toDouble()+delta.x(),6));layoutTable_->item(row,2)->setText(value(layoutTable_->item(row,2)->text().toDouble()+delta.y(),6));updating_=was;editLayout();
+}
+void MaterialPlanSection::compareSizes(){
+    if(busy_||!current_)return;
+    try{if(wpnlSpecs_->rowCount()==0)throw std::runtime_error("请增加 WPNL 规格。");fpc::Material bestMaterial;QVector<fpc::Scheme> best;QStringList report;
+        for(int row=0;row<wpnlSpecs_->rowCount();++row){bool okW=false,okH=false;auto* w=wpnlSpecs_->item(row,0);auto* h=wpnlSpecs_->item(row,1);double width=w?w->text().toDouble(&okW):0,height=h?h->text().toDouble(&okH):0;if(!okW||!okH||!std::isfinite(width)||!std::isfinite(height)||width<=0||height<=0)throw std::runtime_error("WPNL 规格表包含无效尺寸。");try{fpc::cutStock(stock(),width,height);}catch(const std::exception& e){report<<QString("%1×%2: 大料放不下：%3").arg(width).arg(height).arg(errorText(e));continue;}auto m=material();m.width=width;m.height=height;auto candidates=fpc::compare(m,{*current_});if(candidates.isEmpty()){report<<QString("%1×%2: 无可行 SET").arg(width).arg(height);continue;}const auto& first=candidates.first();report<<QString("%1×%2: %3 SET / %4 PCS / 利用率 %5").arg(width).arg(height).arg(first.metrics.setsPerPanel).arg(first.metrics.piecesPerPanel).arg(percentage(first.metrics.pcsPanelUtilization));
+            double ratio=first.metrics.trueAreaKnown?first.metrics.pcsPanelUtilization:first.metrics.setPanelUtilization;double old=best.isEmpty()?-1:(best.first().metrics.trueAreaKnown?best.first().metrics.pcsPanelUtilization:best.first().metrics.setPanelUtilization);if(ratio>old){best=std::move(candidates);bestMaterial=m;}
+        }if(best.isEmpty())throw std::runtime_error("规格表中没有可行 WPNL。");updating_=true;width_->setValue(bestMaterial.width/previousScale_);height_->setValue(bestMaterial.height/previousScale_);updating_=false;calculatedMaterial_=bestMaterial;publish(std::move(best));status_->setText("按面积利用率选取已验证规格（仅比较当前 SET，不改变其 PCS 布局）：\n"+report.join("\n"));
+    }catch(const std::exception& e){invalidate(errorText(e));}
+}
+namespace {
+// Templates cover both dialog pages: the material section owns WPNL / cutting
+// fields, while the panel page owns SET array, rail and break-edge fields.
+QWidget* templateScope(QWidget* widget) {
+    auto* owner=widget->window()?widget->window():widget->parentWidget();
+    return owner?owner:widget;
+}
+template<typename Type>
+QList<Type*> scopedChildren(QWidget* scope) {return scope->findChildren<Type*>();}
+}
+void MaterialPlanSection::saveTemplate(QString path){
+    if(busy_)return;
+    bool automation=!path.isEmpty();if(path.isEmpty())path=QFileDialog::getSaveFileName(this,"保存拼版参数模板","panel-template.json","模板 (*.json)");if(path.isEmpty())return;
+    try{
+        Document protection;protection.protectedSourcePaths=protectedSources_;io::protectSources(protection,path);
+        auto* scope=templateScope(this);QJsonObject fields;
+        for(auto* box:scopedChildren<QDoubleSpinBox>(scope))if(!box->objectName().isEmpty())fields[box->objectName()]=box->value();
+        for(auto* box:scopedChildren<QSpinBox>(scope))if(!box->objectName().isEmpty())fields[box->objectName()]=box->value();
+        for(auto* box:scopedChildren<QCheckBox>(scope))if(!box->objectName().isEmpty())fields[box->objectName()]=box->isChecked();
+        for(auto* box:scopedChildren<QComboBox>(scope))if(!box->objectName().isEmpty())fields[box->objectName()]=box->currentIndex();
+        QJsonArray sizes;for(int row=0;row<wpnlSpecs_->rowCount();++row){sizes.append(QJsonArray{wpnlSpecs_->item(row,0)?wpnlSpecs_->item(row,0)->text():"",wpnlSpecs_->item(row,1)?wpnlSpecs_->item(row,1)->text():""});}
+        QJsonObject state{{"schema",2},{"scope","parameters, break edges and WPNL sizes; PCS geometry is not stored"},{"fields",fields},{"sizes",sizes}};
+        if(templateExtra)state["extra"]=templateExtra();
+        auto bytes=QJsonDocument(state).toJson();QSaveFile file(path);file.setDirectWriteFallback(false);
+        if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit())throw std::runtime_error("模板原子保存失败。");
+        status_->setText("已保存参数模板（SET / WPNL / 开料 / 折断边 / 规格表）；不保存 PCS 几何。");
+    }catch(const std::exception& e){status_->setText(errorText(e));if(automation)throw;}
+}
+void MaterialPlanSection::loadTemplate(QString path){
+    if(busy_)return;
+    bool automation=!path.isEmpty();if(path.isEmpty())path=QFileDialog::getOpenFileName(this,"载入拼版参数模板",{},"模板 (*.json)");if(path.isEmpty())return;
+    try{
+        QFile file(path);if(!file.open(QIODevice::ReadOnly)||file.size()>1024*1024)throw std::runtime_error("模板不可读取或超过 1 MiB。");
+        QJsonParseError error;auto json=QJsonDocument::fromJson(file.readAll(),&error);auto root=json.object();
+        int schema=root.value("schema").toInt();
+        if(error.error!=QJsonParseError::NoError||(schema!=1&&schema!=2)||!root.value("fields").isObject()||root.value("sizes").toArray().size()>32)throw std::runtime_error("模板格式无效。");
+        auto fields=root.value("fields").toObject();auto* scope=templateScope(this);
+        // Validate every value before mutating any widget, so a bad template is atomic.
+        for(auto* box:scopedChildren<QDoubleSpinBox>(scope))if(fields.contains(box->objectName())){auto v=fields.value(box->objectName());if(!v.isDouble()||!std::isfinite(v.toDouble())||v.toDouble()<box->minimum()||v.toDouble()>box->maximum())throw std::runtime_error("模板数字超过参数范围。");}
+        for(auto* box:scopedChildren<QSpinBox>(scope))if(fields.contains(box->objectName())){auto v=fields.value(box->objectName());if(!v.isDouble()||v.toDouble()!=std::floor(v.toDouble())||v.toDouble()<box->minimum()||v.toDouble()>box->maximum())throw std::runtime_error("模板整数超过参数范围。");}
+        for(auto* box:scopedChildren<QComboBox>(scope))if(fields.contains(box->objectName())){auto v=fields.value(box->objectName());if(!v.isDouble()||v.toDouble()!=std::floor(v.toDouble())||v.toDouble()<0||v.toDouble()>=box->count())throw std::runtime_error("模板选项无效。");}
+        for(auto* box:scopedChildren<QCheckBox>(scope))if(fields.contains(box->objectName())&&!fields.value(box->objectName()).isBool())throw std::runtime_error("模板开关无效。");
+        for(const auto& entry:root.value("sizes").toArray()){if(!entry.isArray()||entry.toArray().size()!=2)throw std::runtime_error("模板规格表无效。");for(const auto& cell:entry.toArray()){bool ok=false;double size=cell.toString().toDouble(&ok);if(!ok||!std::isfinite(size)||size<=0||size>100000)throw std::runtime_error("模板规格尺寸无效。");}}
+        if(schema==2&&templateExtra&&root.contains("extra")&&!root.value("extra").isArray())throw std::runtime_error("模板折断边数据无效。");
+        if(schema==2&&applyTemplateExtra)applyTemplateExtra(root.value("extra").toArray(),true);
+        updating_=true;
+        for(auto* box:scopedChildren<QComboBox>(scope))if(fields.contains(box->objectName())){QSignalBlocker blocker(box);box->setCurrentIndex(fields.value(box->objectName()).toInt());}
+        previousScale_=displayUnits_->currentIndex()?25.4:1;
+        for(auto* box:scopedChildren<QDoubleSpinBox>(scope))if(fields.contains(box->objectName())){QSignalBlocker blocker(box);box->setValue(fields.value(box->objectName()).toDouble());}
+        for(auto* box:scopedChildren<QSpinBox>(scope))if(fields.contains(box->objectName())){QSignalBlocker blocker(box);box->setValue(fields.value(box->objectName()).toInt());}
+        for(auto* box:scopedChildren<QCheckBox>(scope))if(fields.contains(box->objectName())){QSignalBlocker blocker(box);box->setChecked(fields.value(box->objectName()).toBool());}
+        auto sizes=root.value("sizes").toArray();wpnlSpecs_->setRowCount(sizes.size());
+        for(int row=0;row<sizes.size();++row){auto pair=sizes[row].toArray();for(int c=0;c<2;++c)wpnlSpecs_->setItem(row,c,new QTableWidgetItem(pair[c].toString()));}
+        updating_=false;
+        // Tables belong to the panel page; the hook validates before mutating.
+        if(schema==2&&applyTemplateExtra)applyTemplateExtra(root.value("extra").toArray(),false);
+        invalidate("模板已载入，请重新计算 WPNL。");
+    }catch(const std::exception& e){updating_=false;status_->setText(errorText(e));if(automation)throw;}
+}
 void MaterialPlanSection::setCurrentSet(std::optional<fpc::SetSpec> set) {
     auto same=[](const std::optional<fpc::SetSpec>& a,const std::optional<fpc::SetSpec>& b){
         if(a.has_value()!=b.has_value())return false;
         if(!a)return true;
-        auto near=[](double x,double y){return std::abs(x-y)<1e-6;};
-        return near(a->width,b->width)&&near(a->height,b->height)&&a->units==b->units&&near(a->left,b->left)&&near(a->right,b->right)&&near(a->bottom,b->bottom)&&near(a->top,b->top)&&a->hasGeometry==b->hasGeometry;
+        return a->name==b->name&&a->width==b->width&&a->height==b->height&&a->units==b->units&&a->unitArea==b->unitArea&&a->left==b->left&&a->right==b->right&&a->bottom==b->bottom&&a->top==b->top&&a->hasGeometry==b->hasGeometry&&a->source==b->source&&a->options==b->options;
     };
     bool changed=!same(current_,set);
     if(changed&&busy_&&cancelled_)cancelled_->store(true);
     if(changed)++generation_;
     current_=std::move(set);
-    if(current_)currentLabel_->setText(QString("当前拼版 SET：%1 × %2 mm，%3 PCS/SET，单 PCS 面积 %4 mm²，SET 工艺边 左/右/下/上 %5/%6/%7/%8 mm。%9")
-        .arg(value(current_->width,3),value(current_->height,3)).arg(current_->units).arg(value(current_->unitArea,3)).arg(value(current_->left,3),value(current_->right,3),value(current_->bottom,3),value(current_->top,3)).arg(current_->hasGeometry?"将自动参与比较，并可搜索不同 PCS→SET 拼法。":"当前 SET 没有真实 PCS 几何，只能比较已有尺寸。"));
+    if(current_)currentLabel_->setText(QString("当前 SET：%1 × %2 mm ｜ %3 PCS/SET ｜ 单 PCS %4 mm² ｜ 工艺边 左/右/下/上 %5/%6/%7/%8 mm%9")
+        .arg(value(current_->width,3),value(current_->height,3)).arg(current_->units).arg(value(current_->unitArea,3)).arg(value(current_->left,3),value(current_->right,3),value(current_->bottom,3),value(current_->top,3)).arg(current_->hasGeometry?"":"（无真实 PCS 几何）"));
     else currentLabel_->setText("当前拼版尚未确认 SET。");
     bool canSearch=current_&&current_->hasGeometry;
-    search_->setEnabled(!busy_&&canSearch);searchHint_->setVisible(!canSearch);
-    if(canSearch)searchHint_->setText("自动搜索会基于当前 PCS 外形生成不同 SET；当前 SET 仍会保留为比较基准。");
-    if(changed)invalidate("拼版 SET 已变化，请重新计算材料方案。");
+    search_->setEnabled(!busy_&&canSearch);
+    search_->setToolTip(canSearch?"基于当前 PCS 外形搜索不同 SET；当前 SET 保留为比较基准。":"需要先在“拼版 SET”页确认真实 PCS 外形。");
+    if(changed)invalidate("SET 已变化，请重新计算。");
 }
 void MaterialPlanSection::activate(){if(!busy_&&!valid_&&(current_||manual_->rowCount()>0))compare();}
 void MaterialPlanSection::cancelAndWait(){if(!busy_)return;if(cancelled_)cancelled_->store(true);watcher_.waitForFinished();busy_=false;}
@@ -226,16 +428,31 @@ void MaterialPlanSection::addManual(fpc::SetSpec s) {
 }
 void MaterialPlanSection::invalidate(QString reason){
     if(updating_)return;
+    if(onInputsChanged)onInputsChanged();
+    ++generation_;if(busy_&&cancelled_)cancelled_->store(true);
     valid_=false;apply_->setEnabled(false);generate_->setEnabled(false);
-    status_->setText(reason.isEmpty()?"材料输入已变化，原结果失效，请重新计算/搜索。":reason);
+    updating_=true;results_->setRowCount(0);visibleOrder_.clear();schemes_.clear();baseline_=-1;updating_=false;
+    summary_->setText("结果已失效，请重新计算。");*preview_->document=Document{};preview_->synchronize();*cuttingPreview_->document=Document{};cuttingPreview_->synchronize();*linkedSet_->document=Document{};linkedSet_->synchronize();linkedWpnl_->synchronize();linkedCut_->synchronize();layoutTable_->setRowCount(0);detail_->setEnabled(false);
+    status_->setText(reason.isEmpty()?"输入已变化，请重新计算。":reason);
 }
 fpc::Material MaterialPlanSection::material() const {
-    fpc::Material m;double scale=previousScale_;m.width=width_->value()*scale;m.height=height_->value()*scale;m.left=left_->value()*scale;m.right=right_->value()*scale;m.bottom=bottom_->value()*scale;m.top=top_->value()*scale;m.gapX=gapX_->value()*scale;m.gapY=gapY_->value()*scale;m.allowRotate=rotate_->isChecked();m.mixedOrientations=mixed_->isChecked();m.order=order_->value();m.availablePanels=available_->value();m.yieldPercent=yield_->value();m.delivery=delivery_->currentIndex()?fpc::Delivery::CompleteSets:fpc::Delivery::Pieces;return m;
+    fpc::Material m;double scale=previousScale_;m.width=width_->value()*scale;m.height=height_->value()*scale;m.left=left_->value()*scale;m.right=right_->value()*scale;m.bottom=bottom_->value()*scale;m.top=top_->value()*scale;m.gapX=gapX_->value()*scale;m.gapY=gapY_->value()*scale;m.allowRotate=rotate_->isChecked();m.mixedOrientations=mixed_->isChecked();m.order=order_->value();m.availablePanels=available_->value();m.yieldPercent=yield_->value();m.delivery=delivery_->currentIndex()?fpc::Delivery::CompleteSets:fpc::Delivery::Pieces;
+    m.coupon={couponEnabled_->isChecked(),couponRotate_->isChecked(),couponWidth_->value(),couponHeight_->value(),couponClearance_->value(),couponCount_->value()};m.whiteOil=whiteOil_->isChecked();m.staggered=staggered_->isChecked();m.alternateRows=alternateSetRows_->isChecked();
+    m.breaks={breakEnabled_->isChecked(),breakWidth_->value(),breakHorizontal_->value(),breakVertical_->value()};return m;
 }
 void MaterialPlanSection::unitsChanged() {
     double next=displayUnits_->currentIndex()?25.4:1;updating_=true;
+    // Suppress example matching while the scale itself is being swapped.
+    applyingExample_=true;
     for(auto* box:{width_,height_,left_,right_,bottom_,top_,gapX_,gapY_})box->setValue(box->value()*previousScale_/next);
-    previousScale_=next;updating_=false;invalidate();
+    previousScale_=next;applyingExample_=false;updating_=false;syncWpnlExample();invalidate();
+}
+void MaterialPlanSection::syncWpnlExample(){
+    if(applyingExample_||!example_)return;
+    double w=width_->value()*previousScale_,h=height_->value()*previousScale_;
+    int matched=0;const auto& presets=wpnlExamples();
+    for(int i=0;i<presets.size();++i)if(std::abs(presets[i].widthInch*25.4-w)<5e-6&&std::abs(presets[i].heightInch*25.4-h)<5e-6){matched=i+1;break;}
+    applyingExample_=true;example_->setCurrentIndex(matched);applyingExample_=false;
 }
 void MaterialPlanSection::compare() {
     if(busy_)return;
@@ -250,14 +467,14 @@ void MaterialPlanSection::compare() {
             list.append(s);
         }
         if(list.isEmpty())throw std::runtime_error("请先确认当前拼版 SET，或增加一个比较 SET。");
-        calculatedMaterial_=m;publish(fpc::compare(m,list));status_->setText(QString("已计算 %1 个可行排布（当前拼版 + %2 个比较 SET）。0°/90°混排不允许 SET 重叠；空面积显示未知。").arg(schemes_.size()).arg(manual_->rowCount()));
+        calculatedMaterial_=m;publish(fpc::compare(m,list));status_->setText(QString("已计算 %1 个可行排布。").arg(schemes_.size()));
     }catch(const std::exception& e){valid_=false;apply_->setEnabled(false);generate_->setEnabled(false);status_->setText(errorText(e));}
 }
 void MaterialPlanSection::search() {
     if(busy_||!current_||!current_->hasGeometry)return;
     try {
-        auto m=material();fpc::workArea(m);calculatedMaterial_=m;fpc::SearchOptions o;o.maxRows=maxRows_->value();o.maxColumns=maxCols_->value();o.minPieces=minPcs_->value();o.maxPieces=maxPcs_->value();o.nested=nested_->isChecked();o.allowPcsQuarterTurn=pcsRotate_->isChecked();o.minSetWidth=minSetWidth_->value();o.minSetHeight=minSetHeight_->value();o.maxSetWidth=maxSetWidth_->value();o.maxSetHeight=maxSetHeight_->value();auto source=current_->source;auto process=current_->options;auto baseline=*current_;quint64 generation=generation_;
-        valid_=false;cancelled_=std::make_shared<std::atomic_bool>(false);auto token=cancelled_;setBusy(true);status_->setText("后台搜索中：生成不同 PCS/SET、旋转及紧排候选，逐一校验真实外形与材料容量（45秒/512候选预算）…");
+        auto m=material();fpc::workArea(m);calculatedMaterial_=m;fpc::SearchOptions o;o.automaticCounts=autoCounts_->isChecked();o.exchangeMargins=exchangeMargins_->isChecked();o.maxRows=maxRows_->value();o.maxColumns=maxCols_->value();o.minPieces=minPcs_->value();o.maxPieces=maxPcs_->value();o.nested=nested_->isChecked();o.allowPcsQuarterTurn=pcsRotate_->isChecked();o.minSetWidth=minSetWidth_->value();o.minSetHeight=minSetHeight_->value();o.maxSetWidth=maxSetWidth_->value();o.maxSetHeight=maxSetHeight_->value();auto source=current_->source;auto process=current_->options;auto baseline=*current_;quint64 generation=generation_;
+        valid_=false;cancelled_=std::make_shared<std::atomic_bool>(false);auto token=cancelled_;setBusy(true);status_->setText("后台搜索中…（45 秒 / 512 候选预算）");
         watcher_.setFuture(QtConcurrent::run([m,source,process,o,token,baseline,generation]{Job job;job.generation=generation;try{
             job.result=fpc::search(m,source,process,o,[token]{return token->load();});
             try{auto original=fpc::compare(m,{baseline});for(auto& s:original)job.result.schemes.append(std::move(s));}catch(const std::exception&){}
@@ -268,13 +485,13 @@ void MaterialPlanSection::setBusy(bool busy) {
     busy_=busy;search_->setEnabled(!busy&&current_&&current_->hasGeometry);compare_->setEnabled(!busy);cancel_->setEnabled(busy);manual_->setEnabled(!busy);
     for(auto* box:findChildren<QDoubleSpinBox*>())box->setEnabled(!busy);
     for(auto* box:findChildren<QSpinBox*>())box->setEnabled(!busy);
-    for(QWidget* box:QVector<QWidget*>{rotate_,mixed_,nested_,pcsRotate_,delivery_,displayUnits_})box->setEnabled(!busy);
+    for(QWidget* box:QVector<QWidget*>{rotate_,mixed_,nested_,pcsRotate_,delivery_,displayUnits_,example_,couponEnabled_,couponRotate_,whiteOil_,staggered_,alternateSetRows_,autoCounts_,exchangeMargins_,breakEnabled_,breakHorizontal_,breakVertical_,captureA_,captureB_,compareAB_,wpnlSpecs_,layoutTable_})box->setEnabled(!busy);
+    for(auto* button:findChildren<QPushButton*>())if(button->objectName()=="panelTemplateSave"||button->objectName()=="panelTemplateLoad"||button->objectName()=="wpnlCompareSizes")button->setEnabled(!busy);
+    maxRows_->setEnabled(!busy&&!autoCounts_->isChecked());maxCols_->setEnabled(!busy&&!autoCounts_->isChecked());
     apply_->setEnabled(!busy&&valid_);generate_->setEnabled(!busy&&valid_);
 }
 void MaterialPlanSection::publish(QVector<fpc::Scheme> schemes){
-    QVector<fpc::Scheme> unique;QSet<QString> seen;
-    for(auto& s:schemes){QString key=value(s.set.width,6)+":"+value(s.set.height,6)+":"+QString::number(s.set.units)+":"+s.layout.method;if(seen.contains(key))continue;seen.insert(key);unique.append(std::move(s));}
-    schemes_=std::move(unique);
+    schemes_=std::move(schemes);
     std::stable_sort(schemes_.begin(),schemes_.end(),[](const fpc::Scheme& a,const fpc::Scheme& b){if(a.metrics.piecesPerPanel!=b.metrics.piecesPerPanel)return a.metrics.piecesPerPanel>b.metrics.piecesPerPanel;return a.metrics.setPanelUtilization>b.metrics.setPanelUtilization;});
     valid_=!schemes_.isEmpty();baseline_=valid_?0:-1;
     if(current_)for(int i=0;i<schemes_.size();++i)if(schemes_[i].set.name==current_->name&&schemes_[i].set.hasGeometry){baseline_=i;break;}
@@ -285,32 +502,47 @@ void MaterialPlanSection::rebuildTable() {
     int selected=selectedIndex();updating_=true;visibleOrder_.clear();for(int i=0;i<schemes_.size();++i)visibleOrder_.append(i);
     std::stable_sort(visibleOrder_.begin(),visibleOrder_.end(),[this](int a,int b){const auto& x=schemes_[a].metrics;const auto& y=schemes_[b].metrics;
         if(sort_->currentIndex()==1&&x.panelsRequired!=y.panelsRequired)return x.panelsRequired<y.panelsRequired;
-        if(sort_->currentIndex()==2&&x.setPanelUtilization!=y.setPanelUtilization)return x.setPanelUtilization>y.setPanelUtilization;
-        if(sort_->currentIndex()==3&&x.pcsPanelUtilization!=y.pcsPanelUtilization)return x.pcsPanelUtilization>y.pcsPanelUtilization;
+        if(sort_->currentIndex()==2&&x.trueAreaKnown!=y.trueAreaKnown)return x.trueAreaKnown;
+        if(sort_->currentIndex()==2&&x.pcsPanelUtilization!=y.pcsPanelUtilization)return x.pcsPanelUtilization>y.pcsPanelUtilization;
+        if(sort_->currentIndex()==3&&x.setPanelUtilization!=y.setPanelUtilization)return x.setPanelUtilization>y.setPanelUtilization;
         return x.piecesPerPanel>y.piecesPerPanel;});
     results_->setRowCount(schemes_.size());
     for(int row=0;row<visibleOrder_.size();++row){int index=visibleOrder_[row];const auto& s=schemes_[index];const auto& x=s.metrics;
-        QStringList values{(index==baseline_?"[基准] ":"")+s.set.name,value(s.set.width,3)+" × "+value(s.set.height,3),QString::number(s.set.units),s.layout.method,QString::number(x.setsPerPanel),QString::number(x.piecesPerPanel),percentage(x.setPanelUtilization),percentage(x.setWorkUtilization),x.trueAreaKnown?percentage(x.pcsSetUtilization):"未知",x.trueAreaKnown?percentage(x.pcsPanelUtilization):"未知",QString::number(x.panelsRequired),QString::number(x.expectedShipment),QString::number(x.excess),QString::number(x.availableShipment),baseline_>=0?signedNumber(x.piecesPerPanel-schemes_[baseline_].metrics.piecesPerPanel):"—"};
+        QStringList values{(index==baseline_?"[基准] ":"")+s.set.name,value(s.set.width,3)+" × "+value(s.set.height,3)+(s.alternative?" + B "+value(s.alternative->width,3)+"×"+value(s.alternative->height,3):""),QString::number(s.set.units)+(s.alternative?" / "+QString::number(s.alternative->units):""),s.layout.method,QString::number(x.setsPerPanel),QString::number(x.piecesPerPanel),percentage(x.setPanelUtilization),percentage(x.setWorkUtilization),x.trueAreaKnown?percentage(x.pcsSetUtilization):"未知",x.trueAreaKnown?percentage(x.pcsSetInnerUtilization):"未知",x.trueAreaKnown?percentage(x.pcsPanelUtilization):"未知",x.trueAreaKnown?percentage(x.pcsWorkUtilization):"未知",QString::number(x.panelsRequired),QString::number(x.expectedShipment),QString::number(x.excess),QString::number(x.availableShipment),baseline_>=0?signedNumber(x.piecesPerPanel-schemes_[baseline_].metrics.piecesPerPanel):"—"};
         for(int col=0;col<values.size();++col)results_->setItem(row,col,new QTableWidgetItem(values[col]));
     }
     if(valid_){int row=visibleOrder_.indexOf(selected);results_->selectRow(row>=0?row:0);}updating_=false;selectScheme();
 }
 void MaterialPlanSection::selectScheme() {
-    int index=selectedIndex();apply_->setEnabled(valid_&&!busy_&&index>=0&&schemes_[index].set.hasGeometry);generate_->setEnabled(valid_&&!busy_&&index>=0);
-    if(index<0){summary_->setText("没有可放入材料的方案，请检查尺寸/边距/方向限制。");*preview_->document=Document{};preview_->synchronize();detail_->setEnabled(false);return;}
+    int index=selectedIndex();apply_->setEnabled(valid_&&!busy_&&index>=0&&schemes_[index].set.hasGeometry&&!schemes_[index].alternative);generate_->setEnabled(valid_&&!busy_&&index>=0);
+    if(index<0){summary_->setText("没有可放入 WPNL 的方案，请检查尺寸/边距/方向限制。");*preview_->document=Document{};preview_->synchronize();*cuttingPreview_->document=Document{};cuttingPreview_->synchronize();*linkedSet_->document=Document{};linkedSet_->synchronize();linkedWpnl_->synchronize();linkedCut_->synchronize();layoutTable_->setRowCount(0);detail_->setEnabled(false);return;}
     const auto& s=schemes_[index];const auto& x=s.metrics;
-    detail_->setEnabled(s.set.hasGeometry);if(!s.set.hasGeometry){QSignalBlocker blocker(detail_);detail_->setChecked(false);}
+    summary_->setToolTip("CAD 来源按单 PCS 外轮廓包围面积计算，不扣内部孔槽；手动输入面积未经几何验证。预计出货不是保证。");
+    detail_->setEnabled(s.set.hasGeometry&&(!s.alternative||s.alternative->hasGeometry));if(!detail_->isEnabled()){QSignalBlocker blocker(detail_);detail_->setChecked(false);}
     QString delta;if(baseline_>=0){const auto& b=schemes_[baseline_];delta=QString("相对基准：PCS/Panel %1；SET面积变化 %2%；SET占料率变化 %3 个百分点；所需大料 %4 张。")
         .arg(signedNumber(x.piecesPerPanel-b.metrics.piecesPerPanel),value(100*(x.setArea/b.metrics.setArea-1),2),value(x.setPanelUtilization-b.metrics.setPanelUtilization,2),signedNumber(x.panelsRequired-b.metrics.panelsRequired));}
-    summary_->setText(QString("大料面积 %1 mm²；工作区面积 %2 mm²；SET面积 %3 mm²；去工艺边SET区域 %4 mm²。\n%5 SET/Panel × %6 PCS/SET = %7 PCS/Panel；SET占大料 %8，去边SET占大料 %9。\n订单 %10 PCS，预计良率 %11%；需 %12 张大料，预计出货 %13 PCS，预计超交 %14 PCS；现有 %15 张预计可出 %16 PCS。\n%17\n预计出货为按所选 PCS/完整SET 规则取整的数量估算，不是保交数量；同层数/工艺未在算法中推断。")
-        .arg(value(x.panelArea,3),value(x.workArea,3),value(x.setArea,3),value(x.setInnerArea,3)).arg(x.setsPerPanel).arg(s.set.units).arg(x.piecesPerPanel).arg(percentage(x.setPanelUtilization),percentage(x.setInnerPanelUtilization)).arg(calculatedMaterial_.order).arg(value(calculatedMaterial_.yieldPercent,2)).arg(x.panelsRequired).arg(x.expectedShipment).arg(x.excess).arg(calculatedMaterial_.availablePanels).arg(x.availableShipment).arg(delta));
-    try{*preview_->document=fpc::drawing(calculatedMaterial_,s,detail_->isChecked());preview_->synchronize();preview_->fitDrawing();}catch(const std::exception& e){*preview_->document=Document{};preview_->synchronize();status_->setText(errorText(e));}
+    QString utilization=x.trueAreaKnown?QString("%5：PCS/WPNL %1 ｜ /工作区 %2 ｜ /SET %3 ｜ /去边SET %4")
+        .arg(percentage(x.pcsPanelUtilization),percentage(x.pcsWorkUtilization),percentage(x.pcsSetUtilization),percentage(x.pcsSetInnerUtilization)):QString("利用率：未知（无真实 PCS 闭合面积）");
+    if(x.trueAreaKnown)utilization=utilization.arg(s.set.hasGeometry?"外轮廓面积利用率（不扣孔槽）":"手动面积利用率（未经几何验证）");
+    QString delivery=calculatedMaterial_.delivery==fpc::Delivery::Pieces?"按 PCS 良率":"按整 SET 良率";
+    QString breakNote;
+    try{auto lines=fpc::findBreaks(calculatedMaterial_,s.layout);if(!lines.isEmpty()){int h=0,v=0;for(const auto& line:lines)line.horizontal?++h:++v;
+        breakNote=QString("\n中裁：%1 横 + %2 纵，槽宽 %3 mm → %4 块；槽位已避开 SET / 阻抗条，裁切顺序未验证。").arg(h).arg(v).arg(value(calculatedMaterial_.breaks.width,2)).arg(fpc::breakPieceCount(calculatedMaterial_,s.layout));}}catch(const std::exception&){}
+    summary_->setText(QString("%1\nSET 外框占料：/WPNL %2 ｜ /工作区 %3；%4 SET/WPNL × %5 PCS/SET = %6 PCS/WPNL\n订单 %7 PCS，良率 %8%，%9 → 需 %10 WPNL，预计出货 %11（超交 %12）；现有 %13 WPNL 可出 %14。\n%15")
+        .arg(utilization,percentage(x.setPanelUtilization),percentage(x.setWorkUtilization)).arg(x.setsPerPanel).arg(s.set.units).arg(x.piecesPerPanel)
+        .arg(calculatedMaterial_.order).arg(value(calculatedMaterial_.yieldPercent,2),delivery).arg(x.panelsRequired).arg(x.expectedShipment).arg(x.excess).arg(calculatedMaterial_.availablePanels).arg(x.availableShipment).arg(delta+breakNote));
+    try{*preview_->document=fpc::drawing(calculatedMaterial_,s,detail_->isChecked());preview_->synchronize();if(static_cast<MaterialPreviewCanvas*>(preview_)->autoFit)preview_->fitDrawing();}catch(const std::exception& e){*preview_->document=Document{};preview_->synchronize();status_->setText(errorText(e));}
+    if(s.alternative){qint64 a=0,b=0;for(const auto& p:s.layout.placements)(p.variant?b:a)++;summary_->setText(QString("同料号 A/B：%1 A SET × %2 PCS + %3 B SET × %4 PCS = %5 PCS/WPNL；需 %6 WPNL，预计出货 %7 PCS。\n阻抗条 %8 条；不含电气结构；非全局最优。").arg(a).arg(s.set.units).arg(b).arg(s.alternative->units).arg(x.piecesPerPanel).arg(x.panelsRequired).arg(x.expectedShipment).arg(s.layout.coupons.size()));}
+    rebuildLayoutEditor();
+    try{if(s.set.hasGeometry){auto result=engineering::panel::generate(s.set.source,s.set.options);*linkedSet_->document=engineering::panel::drawing(result,s.set.options);}else *linkedSet_->document=Document{};linkedSet_->synchronize();linkedSet_->fitDrawing();}catch(const std::exception& e){*linkedSet_->document=Document{};linkedSet_->synchronize();status_->setText(errorText(e));}
+    try{*cuttingPreview_->document=fpc::cuttingDrawing(stock(),calculatedMaterial_,s);cuttingPreview_->synchronize();cuttingPreview_->fitDrawing();auto cut=fpc::cutStock(stock(),calculatedMaterial_.width,calculatedMaterial_.height);summary_->setText(summary_->text()+QString("\n开料：%1 WPNL/大料，%2 SET/大料，%3 PCS/大料；WPNL占料 %4。").arg(cut.panels.size()).arg(cut.panels.size()*x.setsPerPanel).arg(cut.panels.size()*x.piecesPerPanel).arg(percentage(cut.utilization)));}catch(const std::exception& e){*cuttingPreview_->document=Document{};cuttingPreview_->synchronize();summary_->setText(summary_->text()+"\n开料不可用："+errorText(e));}
+    linkedWpnl_->synchronize();linkedCut_->synchronize();if(materialTabs_->currentIndex()==3){linkedWpnl_->fitDrawing();linkedCut_->fitDrawing();}
 }
 void MaterialPlanSection::writePdf(const QString& path,bool report) {
     QTemporaryDir temp;if(!temp.isValid())throw std::runtime_error("无法创建 PDF 临时目录。");auto temporary=temp.filePath("fpc.pdf");
     {QPdfWriter writer(temporary);writer.setPageSize(QPageSize(QPageSize::A4));writer.setPageOrientation(QPageLayout::Landscape);writer.setResolution(150);
-        if(report){QString html="<h1>拼版材料方案比较</h1><p>材料 "+value(calculatedMaterial_.width,3)+" × "+value(calculatedMaterial_.height,3)+" mm；订单 "+QString::number(calculatedMaterial_.order)+" PCS；预计良率 "+value(calculatedMaterial_.yieldPercent,2)+"%。</p><p>大料预留 左/右/下/上："+value(calculatedMaterial_.left,3)+" / "+value(calculatedMaterial_.right,3)+" / "+value(calculatedMaterial_.bottom,3)+" / "+value(calculatedMaterial_.top,3)+" mm；SET间距 X/Y："+value(calculatedMaterial_.gapX,3)+" / "+value(calculatedMaterial_.gapY,3)+" mm；SET旋转："+(calculatedMaterial_.allowRotate?"允许":"禁止")+"；出货规则："+(calculatedMaterial_.delivery==fpc::Delivery::Pieces?"按PCS良率":"按完整SET良率")+"。</p><p>SET占料率以整张大料面积为分母。PCS面积未知时不计算真实面积利用率。预计出货非保证，非全局最优排料；硬板规则未纳入。手动尺寸方案不代表已验证PCS内部轮廓。</p><table border='1' cellspacing='0' cellpadding='4'><tr><th>方案</th><th>SET mm</th><th>PCS/SET</th><th>排法</th><th>SET/Panel</th><th>PCS/Panel</th><th>SET占料%</th><th>PCS占料%</th><th>材料张数</th><th>预计出货PCS</th></tr>";
-            for(int i:visibleOrder_){const auto& s=schemes_[i];const auto& x=s.metrics;html+=QString("<tr><td>")+(i==baseline_?"[基准] ":"")+s.set.name.toHtmlEscaped()+"</td><td>"+value(s.set.width,3)+"×"+value(s.set.height,3)+"</td><td>"+QString::number(s.set.units)+"</td><td>"+s.layout.method.toHtmlEscaped()+"</td><td>"+QString::number(x.setsPerPanel)+"</td><td>"+QString::number(x.piecesPerPanel)+"</td><td>"+percentage(x.setPanelUtilization)+"</td><td>"+(x.trueAreaKnown?percentage(x.pcsPanelUtilization):"未知")+"</td><td>"+QString::number(x.panelsRequired)+"</td><td>"+QString::number(x.expectedShipment)+"</td></tr>";}
+        if(report){QString html="<h1>SET → WPNL 方案比较</h1><p>WPNL "+value(calculatedMaterial_.width,3)+" × "+value(calculatedMaterial_.height,3)+" mm；订单 "+QString::number(calculatedMaterial_.order)+" PCS；预计良率 "+value(calculatedMaterial_.yieldPercent,2)+"%。</p><p>WPNL预留 左/右/下/上："+value(calculatedMaterial_.left,3)+" / "+value(calculatedMaterial_.right,3)+" / "+value(calculatedMaterial_.bottom,3)+" / "+value(calculatedMaterial_.top,3)+" mm；SET间距 X/Y："+value(calculatedMaterial_.gapX,3)+" / "+value(calculatedMaterial_.gapY,3)+" mm；SET旋转："+(calculatedMaterial_.allowRotate?"允许":"禁止")+"；出货规则："+(calculatedMaterial_.delivery==fpc::Delivery::Pieces?"按PCS良率":"按完整SET良率")+"。</p><p>SET占料=SET外框面积总和/WPNL；PCS利用率使用外轮廓包围面积，不扣孔槽；A/B 按各自 PCS 数求和，完整 SET 良率按 A/B 分别取整。阻抗条仅尺寸占位，不生成电气结构。预计出货非保证。</p><table border='1' cellspacing='0' cellpadding='4'><tr><th>方案</th><th>SET mm (A/B)</th><th>PCS/SET (A/B)</th><th>排法</th><th>SET/WPNL</th><th>PCS/WPNL</th><th>SET占WPNL%</th><th>PCS占WPNL%</th><th>PCS占工作区%</th><th>需WPNL张数</th><th>预计出货PCS</th></tr>";
+            for(int i:visibleOrder_){const auto& s=schemes_[i];const auto& x=s.metrics;html+=QString("<tr><td>")+(i==baseline_?"[基准] ":"")+s.set.name.toHtmlEscaped()+"</td><td>"+value(s.set.width,3)+"×"+value(s.set.height,3)+(s.alternative?" / "+value(s.alternative->width,3)+"×"+value(s.alternative->height,3):QString())+"</td><td>"+QString::number(s.set.units)+(s.alternative?" / "+QString::number(s.alternative->units):QString())+"</td><td>"+s.layout.method.toHtmlEscaped()+"</td><td>"+QString::number(x.setsPerPanel)+"</td><td>"+QString::number(x.piecesPerPanel)+"</td><td>"+percentage(x.setPanelUtilization)+"</td><td>"+(x.trueAreaKnown?percentage(x.pcsPanelUtilization):"未知")+"</td><td>"+(x.trueAreaKnown?percentage(x.pcsWorkUtilization):"未知")+"</td><td>"+QString::number(x.panelsRequired)+"</td><td>"+QString::number(x.expectedShipment)+"</td></tr>";}
             html+="</table><h2>变化量（相对选定基准）</h2><table border='1' cellspacing='0' cellpadding='4'><tr><th>方案</th><th>SET面积变化%</th><th>PCS/Panel变化</th><th>SET占料率百分点</th><th>材料张数变化</th></tr>";
             if(baseline_>=0)for(int i:visibleOrder_){const auto& s=schemes_[i];const auto& b=schemes_[baseline_];html+="<tr><td>"+s.set.name.toHtmlEscaped()+"</td><td>"+value(100*(s.metrics.setArea/b.metrics.setArea-1),2)+"</td><td>"+signedNumber(s.metrics.piecesPerPanel-b.metrics.piecesPerPanel)+"</td><td>"+value(s.metrics.setPanelUtilization-b.metrics.setPanelUtilization,2)+"</td><td>"+signedNumber(s.metrics.panelsRequired-b.metrics.panelsRequired)+"</td></tr>";}
             html+="</table>";QTextDocument document;document.setHtml(html);document.print(&writer);
@@ -324,26 +556,32 @@ void MaterialPlanSection::exportResults() {
     if(format==4&&io::DwgAdapter::findConverter(converter_).isEmpty()){QMessageBox::warning(this,"DWG 需要 ODA","请先配置 ODA，或输出 DXF / PDF。");return;}
     QString path=QFileDialog::getSaveFileName(this,"导出拼版材料方案","FPC-material."+extension,extension.toUpper()+" (*."+extension+")");if(path.isEmpty())return;if(!path.endsWith("."+extension,Qt::CaseInsensitive))path+="."+extension;
     try {
+        Document protection;protection.protectedSourcePaths=protectedSources_;io::protectSources(protection,path);
         if(format==0||format==1)saveReport(path,format==1);
         else if(format==3)writePdf(path,false);
         else io::DwgAdapter::save(fpc::drawing(calculatedMaterial_,schemes_[selectedIndex()],detail_->isChecked()),path,converter_);
-        status_->setText("已导出："+path+"；PDF 图纸适合页面，非 1:1；报告数量为预计值。");
+        status_->setText("已导出："+path);
     }catch(const std::exception& e){QMessageBox::warning(this,"导出失败",errorText(e));}
 }
 void MaterialPlanSection::saveReport(QString path,bool pdf) {
     if(!valid_||busy_)throw std::runtime_error("结果无效或搜索未完成，请重新计算后导出。");
+    Document protection;protection.protectedSourcePaths=protectedSources_;io::protectSources(protection,path);
     if(pdf){writePdf(path,true);return;}
     QSaveFile file(path);file.setDirectWriteFallback(false);auto bytes=fpc::csv(calculatedMaterial_,schemes_,baseline_).toUtf8();
     if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit())throw std::runtime_error("CSV 保存失败。");
 }
 PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityId>& selection,QString converter,QWidget* parent)
     :QDialog(parent),original_(source),converter_(std::move(converter)) {
-    setWindowTitle("拼版 · 单 PCS → ARRAY → SET");setObjectName("panelizationDialog");resize(1160,740);
+    setWindowTitle("拼版 · PCS → SET / ARRAY → WPNL → 大料");setObjectName("panelizationDialog");resize(1160,740);
     if(auto* screen=QGuiApplication::primaryScreen())resize(size().boundedTo(screen->availableGeometry().size()*0.92));
-    auto* layout=new QVBoxLayout(this);
-    auto* hint=new QLabel("框选单 PCS 区域后点击“自动拼版”：自动排除文字/标注并识别闭合外形。也可手动选择准确外形线并确认。多版本轮廓请核对候选。\n设置排布后点击“生成新拼版图纸”，结果在主窗口新标签打开；不是仅预览。仅平移/旋转，不镜像，尺寸均为 mm，原图不修改。\n“材料方案 / 利用率”页已并入本窗口：当前 SET 自动作为第一个比较方案，无需另开窗口。");
-    hint->setWordWrap(true);layout->addWidget(hint);
-    auto* modes=new QTabWidget;modes->setObjectName("panelModeTabs");layout->addWidget(modes,1);
+    auto* layout=new QVBoxLayout(this);layout->setContentsMargins(8,6,8,6);layout->setSpacing(6);
+    auto* viewBar=new QHBoxLayout;layout->addLayout(viewBar);
+    zoomOut_=new QPushButton("缩小");zoomOut_->setObjectName("panelZoomOut");zoomOut_->setAutoDefault(false);zoomOut_->setToolTip("缩小当前预览（滚轮也可缩放）");viewBar->addWidget(zoomOut_);
+    zoomIn_=new QPushButton("放大");zoomIn_->setObjectName("panelZoomIn");zoomIn_->setAutoDefault(false);zoomIn_->setToolTip("放大当前预览（滚轮也可缩放）");viewBar->addWidget(zoomIn_);
+    zoomFit_=new QPushButton("适应窗口");zoomFit_->setObjectName("panelZoomFit");zoomFit_->setAutoDefault(false);zoomFit_->setToolTip("恢复自动适应");viewBar->addWidget(zoomFit_);
+    auto* stretch=new QWidget;stretch->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);viewBar->addWidget(stretch);
+    fullscreen_=new QPushButton("全屏 (F11)");fullscreen_->setObjectName("panelFullscreen");fullscreen_->setCheckable(true);fullscreen_->setAutoDefault(false);viewBar->addWidget(fullscreen_);
+    auto* modes=new QTabWidget;modes->setObjectName("panelModeTabs");modes_=modes;layout->addWidget(modes,1);
     auto* panelPage=new QWidget;auto* panelPageLayout=new QVBoxLayout(panelPage);panelPageLayout->setContentsMargins(0,0,0,0);modes->addTab(panelPage,"拼版 SET");
     auto* splitter=new QSplitter;splitter->setChildrenCollapsible(false);panelPageLayout->addWidget(splitter,1);
     auto* tabs=new QTabWidget;tabs->setObjectName("panelTabs");tabs_=tabs;splitter->addWidget(tabs);
@@ -353,10 +591,55 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     auto* cleanup=new QHBoxLayout;sourceLayout->addLayout(cleanup);
     auto* erase=new QPushButton("删除选中内容（仅此副本）");erase->setObjectName("panelDeleteSource");cleanup->addWidget(erase);connect(erase,&QPushButton::clicked,this,[this]{sourceCanvas_->deleteSelection();});
     auto* undo=new QPushButton("撤销清理");cleanup->addWidget(undo);connect(undo,&QPushButton::clicked,this,[this]{if(sourceCanvas_->document->undo())sourceCanvas_->synchronize();});
-    auto* automatic=new QPushButton("自动拼版（识别所选区域 / 当前图）");automatic->setObjectName("panelAutomatic");sourceLayout->addWidget(automatic);connect(automatic,&QPushButton::clicked,this,[this]{automaticPanel();});
+    auto* automatic=new QPushButton("识别所选区域 / 当前图轮廓");automatic->setObjectName("panelAutomatic");sourceLayout->addWidget(automatic);connect(automatic,&QPushButton::clicked,this,[this]{automaticPanel();});
     tabs->addTab(sourceWidget,"原图外轮廓选择");
     auto* panelWidget=new QWidget;auto* panelLayout=new QVBoxLayout(panelWidget);
+    auto* quickActions=new QHBoxLayout;panelLayout->addLayout(quickActions);
+    auto* modeSelect=new QComboBox;modeSelect->setObjectName("panelAutoMode");modeSelect->addItems({"正反双块对拼（默认）","整张 SET 自动排版","手动阵列 / 已有方案"});quickActions->addWidget(modeSelect,1);
+    auto* pairClearance=number("panelPrimaryGap",2.9);pairClearance->setSuffix(" mm");pairClearance->setToolTip("正反对拼时的真实最小净距；整张 SET 使用高级参数中的净距。");quickActions->addWidget(new QLabel("对拼净距"));quickActions->addWidget(pairClearance);
+    auto* alternating=new QPushButton("自动交错异形排版");alternating->setObjectName("panelAlternatingRows");alternating->hide();connect(alternating,&QPushButton::clicked,this,[this]{startAlternatingRows();});
+    auto* pairPage=new QWidget;auto* pairLayout=new QVBoxLayout(pairPage);auto* pairHint=new QLabel("选择一块 PCS，设置与另一块的间距，点击“生成正反对拼”；仅使用当前外形，双线和短线只做预览。");pairHint->setWordWrap(true);pairLayout->addWidget(pairHint);
+    auto* pairControls=new QHBoxLayout;pairLayout->addLayout(pairControls);pairControls->addWidget(new QLabel("最小净距"));auto* pairGap=number("panelPairGap",2.9);pairGap->setSuffix(" mm");pairControls->addWidget(pairGap);
+    auto* pairBuild=new QPushButton("生成正反对拼");pairBuild->setObjectName("panelPairBuild");pairControls->addWidget(pairBuild);auto* pairStatus=new QLabel("尚未生成对拼。");pairStatus->setObjectName("panelPairStatus");pairStatus->setWordWrap(true);pairLayout->addWidget(pairStatus);
+    auto* pairCanvas=new PanelCanvas(std::make_shared<Document>());pairCanvas->previewOnly=true;pairCanvas->grid=false;pairCanvas->setObjectName("panelPairCanvas");pairLayout->addWidget(pairCanvas,1);
+    auto* pairDisplay=new QHBoxLayout;pairLayout->addLayout(pairDisplay);auto* pairOffset=check("双轮廓（仅预览）","panelPairOffsetEnabled",true);auto* pairMarks=check("短线标记（仅预览）","panelPairMarkerEnabled",true);auto* pairOffsetDistance=number("panelPairOffsetDistance",1,0.001);pairOffsetDistance->setMaximum(10);pairOffsetDistance->setSuffix(" mm");pairDisplay->addWidget(pairOffset);pairDisplay->addWidget(pairMarks);pairDisplay->addWidget(pairOffsetDistance);pairDisplay->addStretch(1);
+    struct PairState{QVector<Entity> pcs,inners;};auto pairState=std::make_shared<PairState>();
+    auto clearPair=[this,pairCanvas,pairStatus,pairState]{pairState->pcs.clear();pairState->inners.clear();*pairCanvas->document=Document{};pairCanvas->synchronize();pairStatus->setText("单板或净距已变化，请重新生成对拼。");};
+    connect(pairGap,&QDoubleSpinBox::valueChanged,this,[clearPair]{clearPair();});
+    auto renderPair=[this,pairCanvas,pairOffset,pairMarks,pairOffsetDistance,pairStatus,pairState]{
+        if(pairState->pcs.size()!=2)return;
+        Document doc;doc.units=4;doc.layers.insert("PAIR_PCS",Layer{"PAIR_PCS",QColor("#56d9bd")});doc.layers.insert("PAIR_SLOT",Layer{"PAIR_SLOT",QColor("#8196a6")});doc.layers.insert("PAIR_OFFSET_PREVIEW",Layer{"PAIR_OFFSET_PREVIEW",QColor("#ff9b52")});doc.layers.insert("PAIR_MARKER_PREVIEW",Layer{"PAIR_MARKER_PREVIEW",QColor("#ffce73")});
+        for(auto e:pairState->pcs){e.id=0;e.layer="PAIR_PCS";doc.load(e);}for(auto e:pairState->inners){e.id=0;e.layer="PAIR_SLOT";doc.load(e);}
+        if(pairOffset->isChecked())try{auto base=contour::previewOuterOffset(pairState->pcs.first(),pairOffsetDistance->value(),tolerance_->value()).first();auto markers=pairMarks->isChecked()?contour::previewOffsetMarkers(pairState->pcs.first(),base,pairOffsetDistance->value(),tolerance_->value()):QVector<Entity>{};
+            for(int i=0;i<2;++i){auto transform=[&](Entity e){if(i){e.rotate({},180);auto anchor=pairState->pcs.first();anchor.rotate({},180);e.translate(contour::bounds(pairState->pcs[i]).topLeft()-contour::bounds(anchor).topLeft());}e.id=0;e.readOnly=true;return e;};
+                auto outline=transform(base);outline.layer="PAIR_OFFSET_PREVIEW";doc.load(outline);for(auto mark:markers){mark=transform(mark);mark.layer="PAIR_MARKER_PREVIEW";doc.load(mark);}}
+        }catch(const std::exception& e){pairStatus->setText("双轮廓预览失败："+errorText(e));}
+        *pairCanvas->document=std::move(doc);pairCanvas->synchronize();pairCanvas->fitOnNextShow=true;if(pairCanvas->isVisible())pairCanvas->fitDrawing();
+    };
+    connect(pairOffset,&QCheckBox::toggled,this,[renderPair]{renderPair();});connect(pairMarks,&QCheckBox::toggled,this,[renderPair]{renderPair();});connect(pairOffsetDistance,&QDoubleSpinBox::valueChanged,this,[renderPair]{renderPair();});
+    connect(pairBuild,&QPushButton::clicked,this,[this,pairGap,pairCanvas,pairStatus,pairState,renderPair]{
+        if(optimizing_||(material_&&material_->busy())){pairStatus->setText("请等待当前后台任务完成。");return;}int index=contours_->currentIndex();if(index<0||index>=candidates_.size()){pairStatus->setText("请先确认单 PCS 闭合外轮廓。");return;}
+        try{auto source=candidates_[index];auto current=options();auto box=contour::bounds(source);double width=std::max(10.,(box.width()+box.height()+pairGap->value()*2+10)*2),height=width;
+            engineering::panel::Options o;o.fixedPanel=true;o.panelWidth=width;o.panelHeight=height;o.left=o.right=o.bottom=o.top=2;o.minimumGap=pairGap->value();o.gapX=o.minimumGap;o.gapY=o.minimumGap;o.rails=false;o.automaticBridges=false;o.innerContours=current.innerContours;o.rotation=90;o.tolerance=current.tolerance;
+            engineering::panel::NestSettings s;s.quarterTurn=false;s.maxPieces=2;s.maxChecks=10000;s.maxMilliseconds=5000;auto found=engineering::panel::alternatingRows(source,o,s);if(found.pieces!=2)throw std::runtime_error(found.message.toUtf8().constData());auto generated=engineering::panel::generate(source,found.options,true);
+            pairState->pcs=generated.pcs;pairState->inners.clear();for(const auto& group:generated.inners)pairState->inners+=group;pairStatus->setText(QString("已生成 2 PCS、%1 条内部槽；实际最小净距 %2 mm。双轮廓和短线仅预览，不是连接筋或刀路。").arg(pairState->inners.size()).arg(value(generated.minimumGap,4)));renderPair();if(pairCanvas->isVisible())pairCanvas->fitDrawing();
+        }catch(const std::exception& e){pairState->pcs.clear();pairState->inners.clear();*pairCanvas->document=Document{};pairCanvas->synchronize();pairStatus->setText("对拼未生成："+errorText(e));}
+    });
+    connect(sourceCanvas_,&CadCanvas::documentChanged,this,[clearPair]{clearPair();});
+    auto* quickNest=new QPushButton("一键密集套排（固定 SET）");quickNest->setObjectName("panelQuickNest");quickNest->hide();
+    auto* autoPanel=new QPushButton("生成拼版图");autoPanel->setObjectName("panelAutoSearch");autoPanel->setToolTip("默认生成两块正反对拼；也可选择整张 SET 自动排版。只使用当前单板，不读取参考图。");quickActions->addWidget(autoPanel,1);
+    connect(quickNest,&QPushButton::clicked,this,[this]{startNest();});
+    connect(autoPanel,&QPushButton::clicked,this,[this]{startAutoPanel();});
+    auto* modeHint=new QLabel("默认按当前单板生成两块正反对拼。输入对拼净距后点击“生成拼版图”；选择整张 SET 时还需输入固定尺寸。双轮廓和短线仅供预览。");modeHint->setObjectName("panelAutoHint");modeHint->setWordWrap(true);panelLayout->addWidget(modeHint);
     auto* panelCanvas=new PanelCanvas(std::make_shared<Document>());panelCanvas->previewOnly=true;preview_=panelCanvas;preview_->grid=false;preview_->setObjectName("panelPreviewCanvas");panelLayout->addWidget(preview_,1);
+    auto* displayOptions=new QHBoxLayout;panelLayout->addLayout(displayOptions);
+    auto* showOffset=check("显示双轮廓（仅预览）","panelPreviewOffsetEnabled",false);displayOptions->addWidget(showOffset);
+    auto* offsetDistance=number("panelPreviewOffsetDistance",1,0.001);offsetDistance->setMaximum(10);offsetDistance->setSuffix(" mm");offsetDistance->setToolTip("对真实 PCS 外形生成近似外偏置线，仅用于观察通道，不导出或生成刀路。");displayOptions->addWidget(offsetDistance);
+    auto* marker=check("显示短线标记（仅预览）","panelPreviewMarkerEnabled",false);marker->setToolTip("按较长直线段自动生成跨双轮廓短线，仅供视觉参考；不是连接筋或刀路，不检查铜层、内部槽或工艺，不导出。");displayOptions->addWidget(marker);
+    auto* details=new QPushButton("对拼细节");details->setObjectName("panelPairDetail");details->setToolTip("放大当前拼版的前两块并显示双轮廓与短线；仅查看，不改变排版或输出。");displayOptions->addWidget(details);displayOptions->addStretch(1);
+    connect(showOffset,&QCheckBox::toggled,this,[this]{updatePreview();});connect(marker,&QCheckBox::toggled,this,[this]{updatePreview();});connect(offsetDistance,&QDoubleSpinBox::valueChanged,this,[this]{updatePreview();});
+    connect(details,&QPushButton::clicked,this,[this,showOffset,marker,panelCanvas]{if(!result_||result_->pcs.size()<2){status_->setText("至少需要两个有效 PCS，才能查看对拼细节。");return;}showOffset->setChecked(true);marker->setChecked(true);updatePreview();
+        auto box=contour::bounds(result_->pcs[0]).united(contour::bounds(result_->pcs[1]));panelCanvas->autoFit=false;preview_->fitRegion(box.adjusted(-3,-3,3,3));});
     auto* bridgeButtons=new QHBoxLayout;panelLayout->addLayout(bridgeButtons);
     auto* pick=new QPushButton("手动筋：点两端");pick->setToolTip("在实际 PCS / 工艺边内点起点和终点，表格可精确调整。");pick->setCheckable(true);pick->setObjectName("panelPickBridge");bridgeButtons->addWidget(pick);
     auto start=std::make_shared<std::optional<QPointF>>();
@@ -369,17 +652,80 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
         for(const auto& e:list)if(e.points.size()==4)addBridge({(e.points[0]+e.points[3])/2,(e.points[1]+e.points[2])/2,geo::length(e.points[0],e.points[3])});
         autoBridges_->setChecked(false);refreshing_=false;regenerate();});
     tabs->addTab(panelWidget,"拼版预览 / 连接筋");
+    auto* comparePage=new QWidget;auto* compareLayout=new QVBoxLayout(comparePage);
+    auto* compareHint=new QLabel("固定 SET 的四种排版独立搜索；材料尺寸、四边预留、SET 间距、良率及订单数量使用“WPNL / 材料方案 / 开料”页当前输入。点击行预览，确认后应用。");compareHint->setWordWrap(true);compareLayout->addWidget(compareHint);
+    auto* materialBar=new QHBoxLayout;compareLayout->addLayout(materialBar);auto* materialSummary=new QLabel;materialSummary->setObjectName("panelModeMaterialSummary");materialSummary->setWordWrap(true);materialBar->addWidget(materialSummary,1);
+    auto* materialSettings=new QPushButton("设置材料尺寸 / 出货");materialSettings->setObjectName("panelModeMaterialSettings");materialSettings->setToolTip("切换到 WPNL 材料页，修改尺寸、边距、间距、订单、已有张数及良率后回到 SET 页重新搜索。");materialBar->addWidget(materialSettings);connect(materialSettings,&QPushButton::clicked,this,[this]{modes_->setCurrentIndex(1);});
+    modeResults_=new QTableWidget(0,12);modeResults_->setObjectName("panelModeResults");modeResults_->setHorizontalHeaderLabels({"排版方式","SET 尺寸 mm","PCS/SET","最小净距 mm","PCS占SET%","SET/WPNL","SET占WPNL%","PCS占WPNL%","毛PCS/WPNL","已有材料预计出货","订单所需WPNL","订单预计出货"});
+    modeResults_->setSelectionBehavior(QAbstractItemView::SelectRows);modeResults_->setSelectionMode(QAbstractItemView::SingleSelection);modeResults_->setEditTriggers(QAbstractItemView::NoEditTriggers);modeResults_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);compareLayout->addWidget(modeResults_);
+    modeResults_->setToolTip("PCS面积利用率按单板外轮廓包围面积计算，不扣内部孔槽；WPNL 是工作板，不是原材料大料。出货按材料页良率和出货规则估算。");
+    modeResults_->horizontalHeaderItem(4)->setToolTip("PCS 外轮廓面积 × PCS/SET ÷ SET 外框面积，不扣内部孔槽。");
+    modeResults_->horizontalHeaderItem(6)->setToolTip("SET 数量 × SET 外框面积 ÷ WPNL 整张面积。");
+    modeResults_->horizontalHeaderItem(7)->setToolTip("PCS 外轮廓面积 × PCS/WPNL ÷ WPNL 整张面积，不扣内部孔槽。");
+    modeResults_->horizontalHeaderItem(9)->setToolTip("按材料页已有 WPNL 张数、预计良率和出货规则估算。");
+    auto* modePreview=new PanelCanvas(std::make_shared<Document>());modePreview->previewOnly=true;modePreview->grid=false;modePreview->setObjectName("panelModePreview");compareLayout->addWidget(modePreview,1);
+    auto* compareActions=new QHBoxLayout;compareLayout->addLayout(compareActions);applyMode_=new QPushButton("应用选中方案到 SET");applyMode_->setObjectName("panelApplyMode");applyMode_->setEnabled(false);compareActions->addWidget(applyMode_);
+    compareActions->addWidget(new QLabel("预览为 SET 图；应用后可继续在材料页查看 WPNL 与出货明细。"));
+    tabs->addTab(comparePage,"排版方案比较");
+    tabs->addTab(pairPage,"单板对拼预览");
+    connect(modeResults_,&QTableWidget::itemSelectionChanged,this,[this]{previewModeCandidate();});
+    connect(applyMode_,&QPushButton::clicked,this,[this]{applyModeCandidate();});
     auto* scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setMinimumWidth(285);scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);splitter->addWidget(scroll);
     auto* parameters=new QWidget;scroll->setWidget(parameters);auto* form=new QFormLayout(parameters);form->setRowWrapPolicy(QFormLayout::WrapLongRows);form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     contours_=new QComboBox;contours_->setObjectName("panelContourCandidates");form->addRow("已确认外轮廓",contours_);
+    innerSlots_=check("同选区内部闭合槽 / 窗口随 PCS 重复","panelInnerSlots",true);
+    innerSlots_->setToolTip("把候选列表中完全位于所选外轮廓内的小闭合轮廓（例如 BG_OUTLINE 的内部槽）作为同一 PCS 的组成部分，随每个 PCS 位置重复，并在融合图中扣除。重叠与净距仍只按外轮廓计算。");
+    form->addRow(innerSlots_);
+    connect(innerSlots_,&QCheckBox::toggled,this,[this]{regenerate();});
+    layoutMode_=new QComboBox;layoutMode_->setObjectName("panelLayoutMode");layoutMode_->addItems({"规则阵列","独立异形排布"});form->addRow("排布模式",layoutMode_);
     rotation_=new QComboBox;rotation_->setObjectName("panelRotation");rotation_->addItems({"0°（原图方向）","90°","180°","270°"});form->addRow("整体旋转",rotation_);
-    rows_=new QSpinBox;rows_->setObjectName("panelRows");rows_->setRange(1,100);rows_->setValue(2);columns_=new QSpinBox;columns_->setObjectName("panelColumns");columns_->setRange(1,100);columns_->setValue(2);
+    rows_=new QSpinBox;rows_->setObjectName("panelRows");rows_->setRange(1,400);rows_->setValue(2);columns_=new QSpinBox;columns_->setObjectName("panelColumns");columns_->setRange(1,400);columns_->setValue(2);
     form->addRow("行数",rows_);form->addRow("列数",columns_);
     fixed_=check("固定 SET / 大板尺寸","panelFixed");fit_=check("自动计算数量（非最优排料）","panelFitCount");form->addRow(fixed_);form->addRow(fit_);
     width_=number("panelWidth",200);height_=number("panelHeight",150);form->addRow("SET 宽 X (mm)",width_);form->addRow("SET 高 Y (mm)",height_);
+    strategy_=new QComboBox;strategy_->setObjectName("panelStrategy");strategy_->addItems({"正排／规则阵列","倒扣对拼／交错排版","配对组合＋单块补位","多方向异形套排","自动比较全部方案"});strategy_->setCurrentIndex(4);form->addRow("排版方式",strategy_);
+    runModes_=new QPushButton("计算排版方案并比较利用率 / 出货");runModes_->setObjectName("panelRunModes");runModes_->setToolTip("按所选方式在固定 SET 中搜索，并按材料页的 WPNL 和出货条件评估。自动比较会保留各模式的独立结果。");form->addRow(runModes_);connect(runModes_,&QPushButton::clicked,this,[this]{startModeComparison();});
+    connect(strategy_,&QComboBox::currentIndexChanged,this,[this]{invalidateModeComparison();});
+    optimize_=new QPushButton("自动优化 SET 排布（优先数量）");optimize_->setObjectName("panelOptimize");optimize_->setToolTip("根据固定 SET 尺寸、预留和真实最小净距，后台搜索 0/90/180/270° 与 180°交替错位；不镜像。最多 1500 个候选 / 20 秒，不保证全局最优。");form->addRow(optimize_);
+    cancelOptimize_=new QPushButton("取消 SET 优化");cancelOptimize_->setObjectName("panelOptimizeCancel");cancelOptimize_->setEnabled(false);form->addRow(cancelOptimize_);
+    nestQuarter_=check("套排允许 90° / 270°","panelNestQuarter",true);nestFill_=check("用单块 PCS 填补剩余空间","panelNestFill",true);form->addRow(nestQuarter_);form->addRow(nestFill_);
+    nest_=new QPushButton("异形配对嵌套 + 单块补位");nest_->setObjectName("panelNest");nest_->setToolTip("固定 SET 内搜索反向 180° 配对和组合间交错密排，再用单块填补余量；以真实轮廓校验净距，每块位置独立。不镜像。默认 200000 次几何检查 / 20 秒预算，达到预算会提示未穷举。");form->addRow(nest_);connect(nest_,&QPushButton::clicked,this,[this]{startNest();});
+    placements_=new QTableWidget(0,4);placements_->setObjectName("panelPcsPlacements");placements_->setHorizontalHeaderLabels({"X mm","Y mm","角度°","组合"});placements_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);placements_->setMaximumHeight(190);placements_->setToolTip("每块 PCS 旋转后外接范围左下/model 原点位置。组合 0=单块补位，正数=配对；仅允许 0/90/180/270°。编辑后重新校验真实轮廓。");form->addRow("独立 PCS 位置",placements_);
+    auto* placementButtons=new QHBoxLayout;auto* removePcs=new QPushButton("删除选中 PCS");removePcs->setObjectName("panelRemovePcs");placementButtons->addWidget(removePcs);auto* addPcs=new QPushButton("增加单块");addPcs->setObjectName("panelAddPcs");placementButtons->addWidget(addPcs);form->addRow(placementButtons);
+    auto* rotatePcs=new QPushButton("选中 PCS 转 90°");rotatePcs->setObjectName("panelRotatePcs");placementButtons->addWidget(rotatePcs);connect(rotatePcs,&QPushButton::clicked,this,[this]{int row=placements_->currentRow();if(row>=0){auto* angle=placements_->item(row,2);angle->setText(QString::number((angle->text().toInt()+90)%360));}});
+    panelCanvas->pickPlacement=[this](QPointF p){if(!result_||layoutMode_->currentIndex()!=1||optimizing_)return -1;for(int i=result_->pcs.size()-1;i>=0;--i)if(result_->regions[i].contains(p)){placements_->selectRow(i);return i;}return -1;};
+    panelCanvas->movedPlacement=[this](int index,QPointF delta){if(index<0||index>=placements_->rowCount()||optimizing_)return;QString x=placements_->item(index,0)->text(),y=placements_->item(index,1)->text();refreshing_=true;placements_->item(index,0)->setText(value(x.toDouble()+delta.x(),6));placements_->item(index,1)->setText(value(y.toDouble()+delta.y(),6));refreshing_=false;regenerate();if(!result_){auto message=status_->text();refreshing_=true;placements_->item(index,0)->setText(x);placements_->item(index,1)->setText(y);refreshing_=false;regenerate();status_->setText("移动已撤销："+message);}};
+    connect(removePcs,&QPushButton::clicked,this,[this]{int row=placements_->currentRow();if(row>=0){refreshing_=true;placements_->removeRow(row);refreshing_=false;regenerate();}});
+    connect(addPcs,&QPushButton::clicked,this,[this]{if(placements_->rowCount()>=400)return;refreshing_=true;int row=placements_->rowCount();placements_->insertRow(row);QStringList values{value(left_->value(),6),value(bottom_->value(),6),"0","0"};for(int c=0;c<4;++c)placements_->setItem(row,c,new QTableWidgetItem(values[c]));layoutMode_->setCurrentIndex(1);fixed_->setChecked(true);refreshing_=false;regenerate();});
+    connect(optimize_,&QPushButton::clicked,this,[this]{startOptimize();});connect(cancelOptimize_,&QPushButton::clicked,this,[this]{if(optimizeCancelled_)optimizeCancelled_->store(true);status_->setText("正在取消 SET 优化…");});
+    connect(&optimizeWatcher_,&QFutureWatcher<engineering::panel::OptimizeResult>::finished,this,[this]{
+        auto found=optimizeWatcher_.result();bool present=autoPairPresentation_,pair=pairSearch_;autoPairPresentation_=false;pairSearch_=false;optimizing_=false;optimize_->setEnabled(true);nest_->setEnabled(true);runModes_->setEnabled(true);cancelOptimize_->setEnabled(false);
+        if(found.cancelled||(optimizeCancelled_&&optimizeCancelled_->load())){status_->setText("SET 优化已取消或输入已变化，未应用结果。");return;}
+        runModes_->setEnabled(true);
+        if(!found.pieces){status_->setText(found.message+"\n未应用新结果；原预览不是交错结果。");return;}
+        engineering::fpc::SetSpec set;set.options=found.options;applyMaterial(set);tabs_->setCurrentIndex(1);
+        if(!result_){status_->setText("自动排版结果未能应用："+status_->text());return;}
+        pairResultReady_=pair;
+        if(present){auto* display=findChild<QCheckBox*>("panelPreviewOffsetEnabled");auto* marker=findChild<QCheckBox*>("panelPreviewMarkerEnabled");display->setChecked(true);marker->setChecked(true);updatePreview();}
+        status_->setText(found.message+"\n"+status_->text());
+    });
+    connect(&modeWatcher_,&QFutureWatcher<engineering::panel::ModeComparison>::finished,this,[this]{
+        auto job=modeWatcher_.result();optimizing_=false;optimize_->setEnabled(true);nest_->setEnabled(true);runModes_->setEnabled(true);cancelOptimize_->setEnabled(false);
+        if(job.cancelled||(optimizeCancelled_&&optimizeCancelled_->load())){status_->setText("方案搜索已取消或输入已变化，未应用结果。");return;}
+        applyingMode_=true;modeCandidates_=std::move(job.candidates);modeResults_->setRowCount(modeCandidates_.size());
+        int first=-1;
+        for(int row=0;row<modeCandidates_.size();++row){const auto& c=modeCandidates_[row];if(c.valid&&first<0)first=row;
+            QStringList cells{c.name,c.valid?value(c.result.panelBounds.width(),3)+" × "+value(c.result.panelBounds.height(),3):"—",c.valid?QString::number(c.result.pcs.size()):"无可行方案",c.valid?value(c.result.minimumGap,3):"—",c.valid?percentage(c.result.utilization):"—"};
+            if(c.material){const auto& x=c.material->metrics;cells<<QString::number(x.setsPerPanel)<<percentage(x.setPanelUtilization)<<percentage(x.pcsPanelUtilization)<<QString::number(x.piecesPerPanel)<<QString::number(x.availableShipment)<<QString::number(x.panelsRequired)<<QString::number(x.expectedShipment);}
+            else cells<<"—"<<"—"<<"—"<<"—"<<"—"<<"—"<<"—";
+            for(int col=0;col<cells.size();++col){auto* item=new QTableWidgetItem(cells[col]);item->setToolTip(c.message);modeResults_->setItem(row,col,item);}}
+        if(first>=0)modeResults_->selectRow(first);
+        applyingMode_=false;tabs_->setCurrentIndex(2);previewModeCandidate();
+        status_->setText(QString("方案搜索完成：%1 项；选择表格查看排版与提示。有限搜索，非全局最优。%2\n%3").arg(modeCandidates_.size()).arg(first<0?"没有可应用的 SET 方案。":"").arg(status_->text()));
+    });
     pitch_=check("使用步距（交错紧排）","panelExplicitPitch");form->addRow(pitch_);
     gapX_=number("panelGapX",2);gapY_=number("panelGapY",2);form->addRow("X 外接框净距 / 步距",gapX_);form->addRow("Y 外接框净距 / 步距",gapY_);
-    gapX_->setToolTip("普通模式：两块 PCS 外接矩形之间的横向净距；步距模式：相邻列基点 ΔX。异形轮廓另做真实净距检查。");gapY_->setToolTip("普通模式：外接矩形纵向净距；步距模式：相邻行基点 ΔY。可用于 180° 交错紧排，但不可重叠。");
+    gapX_->setToolTip("规则阵列：外接框横向净距；自动交错：优先尝试的轮廓净距目标，实际仍受最小净距、SET 和搜索结果限制；步距模式：相邻列基点 ΔX。");gapY_->setToolTip("普通模式：外接矩形纵向净距；步距模式：相邻行基点 ΔY。可用于 180° 交错紧排，但不可重叠。");
     alternate_=check("隔行旋转 180°（非镜像）","panelAlternateRows");form->addRow(alternate_);
     alternateColumns_=check("隔列旋转 180°（非镜像）","panelAlternateColumns");form->addRow(alternateColumns_);
     offset_=number("panelRowOffset",0,-1e6);minimum_=number("panelMinimumGap",0.2);form->addRow("隔行 X 偏移",offset_);form->addRow("真实轮廓最小净距",minimum_);
@@ -393,9 +739,31 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     auto* manualButtons=new QHBoxLayout;auto* add=new QPushButton("增加");auto* remove=new QPushButton("删除选中筋");manualButtons->addWidget(add);manualButtons->addWidget(remove);form->addRow(manualButtons);
     connect(add,&QPushButton::clicked,this,[this]{addBridge({{0,0},{1,0},bridgeWidth_->value()});regenerate();});
     connect(remove,&QPushButton::clicked,this,[this]{int row=bridges_->currentRow();if(row>=0){refreshing_=true;bridges_->removeRow(row);refreshing_=false;regenerate();}});
+    frameRadius_=number("panelFrameRadius",0);frameRadius_->setMaximum(10);frameRadius_->setToolTip("SET 外框四角圆角半径（0 为直角）。仅在关闭“整体四边工艺框架”时以外框形式显示。");form->addRow("SET 外框圆角 R",frameRadius_);
+    aux_=new QTableWidget(0,4);aux_->setObjectName("panelAuxTable");aux_->setHorizontalHeaderLabels({"类型","中心 X","中心 Y","半径 / 边长"});
+    aux_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);aux_->setMinimumHeight(130);
+    aux_->setToolTip("面板级辅助图形，坐标为 SET mm。定位孔 / 标记孔填半径，白油方块填边长（以该点为中心）。每个图形都会与全部 PCS 外轮廓做真实净距检查，并须彼此保持同一净距。");
+    form->addRow("辅助图形（SET 坐标 mm）",aux_);
+    auto* auxButtons=new QHBoxLayout;auto* addAux=new QPushButton("增加");addAux->setObjectName("panelAuxAdd");auto* removeAux=new QPushButton("删除选中");removeAux->setObjectName("panelAuxRemove");
+    auto* cornerAux=new QPushButton("四角定位孔");cornerAux->setObjectName("panelAuxCorners");cornerAux->setToolTip("按下方半径与边缘内缩，在 SET 四角各加一个定位孔。");
+    auxButtons->addWidget(addAux);auxButtons->addWidget(removeAux);auxButtons->addWidget(cornerAux);form->addRow(auxButtons);
+    auxRadius_=number("panelAuxToolingRadius",1,0.001);auxInset_=number("panelAuxInset",3);
+    form->addRow("四角定位孔半径",auxRadius_);form->addRow("四角定位孔边缘内缩",auxInset_);
+    auxAvoid_=check("辅助图形自动就近避让","panelAuxAvoid");auxAvoid_->setToolTip("冲突时不丢弃已验证的 PCS 排布，而是把该辅助图形沿同心圆搜索移到最近的合法位置（半径 0.25–1 mm 步进，最多 20 mm），并在状态行列出移动距离。关闭时净距不足直接报错。移动结果只保证几何净距，不改变孔的功能定义。");
+    form->addRow(auxAvoid_);
+    connect(addAux,&QPushButton::clicked,this,[this]{addAuxFeature({left_->value(),bottom_->value()},auxRadius_->value(),0);regenerate();});
+    connect(removeAux,&QPushButton::clicked,this,[this]{int row=aux_->currentRow();if(row>=0){refreshing_=true;aux_->removeRow(row);refreshing_=false;regenerate();}});
+    connect(cornerAux,&QPushButton::clicked,this,[this]{addCornerAuxFeatures();});
     tolerance_=number("panelTolerance",0.001,0.000001);tolerance_->setMaximum(0.1);form->addRow("连接 / 融合弦高公差",tolerance_);
+    connect(contours_,&QComboBox::currentIndexChanged,this,[clearPair]{clearPair();});connect(innerSlots_,&QCheckBox::toggled,this,[clearPair]{clearPair();});connect(tolerance_,&QDoubleSpinBox::valueChanged,this,[clearPair]{clearPair();});
     precision_=new QSpinBox;precision_->setObjectName("panelPrecision");precision_->setRange(0,6);precision_->setValue(3);form->addRow("尺寸小数位",precision_);
     content_=new QComboBox;content_->setObjectName("panelContent");content_->addItems({"PCS + 工艺边 + 连接筋（设计图）","融合边界（含内部加工槽）"});form->addRow("图纸内容",content_);
+    auto* advanced=new QCheckBox("显示高级参数和其他算法");advanced->setObjectName("panelAdvancedOptions");advanced->setToolTip("显示固定 SET、工艺边、辅助图形、连接筋及额外算法设置。默认隐藏，不会改变现有参数。");form->insertRow(2,advanced);
+    auto basic=[](QWidget* w){const auto n=w->objectName();return n=="panelContourCandidates"||n=="panelInnerSlots"||n=="panelContent"||n=="panelAdvancedOptions";};
+    auto applyAdvanced=[form,basic](bool shown){for(int row=0;row<form->rowCount();++row){auto* item=form->itemAt(row,QFormLayout::FieldRole);auto* w=item?item->widget():nullptr;if(!w||!basic(w))form->setRowVisible(row,shown);}};
+    connect(advanced,&QCheckBox::toggled,this,applyAdvanced);applyAdvanced(false);
+    connect(modeSelect,&QComboBox::currentIndexChanged,this,[this,advanced,pairClearance,autoPanel](int index){pairResultReady_=false;pairClearance->setEnabled(index==0);autoPanel->setEnabled(index!=2);if(index!=0)advanced->setChecked(true);});
+    connect(pairClearance,&QDoubleSpinBox::valueChanged,this,[this]{pairResultReady_=false;if(auto* button=findChild<QPushButton*>("panelGenerate"))button->setEnabled(false);if(auto* label=findChild<QLabel*>("panelStatus"))label->setText("对拼净距已变化，请重新点击“生成拼版图”。");});
     dimensions_=check("PCS / ARRAY / SET 长宽标注","panelDimensions",true);reference_=check("融合图附带 PCS 参考轮廓","panelReference");form->addRow(dimensions_);form->addRow(reference_);
     auto* formats=new QHBoxLayout;dxf_=check("DXF","panelExportDxf",true);pdf_=check("PDF","panelExportPdf",true);dwg_=check("DWG","panelExportDwg");formats->addWidget(dxf_);formats->addWidget(pdf_);formats->addWidget(dwg_);form->addRow("导出格式",formats);
     if(io::DwgAdapter::findConverter(converter_).isEmpty()){dwg_->setEnabled(false);dwg_->setToolTip("DWG 写出需先在 文件 → 配置 DWG 转换器 中配置 ODA。");}
@@ -405,63 +773,258 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     auto* exportButton=new QPushButton("导出所选格式 / 内容…");exportButton->setObjectName("panelExport");actions->addWidget(exportButton);auto* cancel=new QPushButton("关闭");actions->addWidget(cancel);
     for(auto* button:findChildren<QPushButton*>())button->setAutoDefault(false);
     connect(generate_,&QPushButton::clicked,this,&PanelizationDialog::accept);connect(cancel,&QPushButton::clicked,this,&QDialog::reject);connect(exportButton,&QPushButton::clicked,this,[this]{exportFiles();});
+    connect(zoomOut_,&QPushButton::clicked,this,[this]{zoomActive(0.8);});
+    connect(zoomIn_,&QPushButton::clicked,this,[this]{zoomActive(1.25);});
+    connect(zoomFit_,&QPushButton::clicked,this,[this]{fitActive();});
+    connect(fullscreen_,&QPushButton::toggled,this,[this,wasMaximized=std::make_shared<bool>(false)](bool on){fullscreen_->setText(on?"退出全屏 (F11)":"全屏 (F11)");if(on){*wasMaximized=isMaximized();showFullScreen();}else{if(*wasMaximized)showMaximized();else showNormal();}});
+    auto* fullscreenShortcut=new QShortcut(QKeySequence(Qt::Key_F11),this);connect(fullscreenShortcut,&QShortcut::activated,this,[this]{fullscreen_->toggle();});
     for(auto* box:parameters->findChildren<QDoubleSpinBox*>())connect(box,&QDoubleSpinBox::valueChanged,this,[this]{regenerate();});
     for(auto* box:parameters->findChildren<QSpinBox*>())connect(box,&QSpinBox::valueChanged,this,[this]{regenerate();});
-    for(auto* box:{fixed_,fit_,pitch_,alternate_,alternateColumns_,rails_,autoBridges_})connect(box,&QCheckBox::toggled,this,[this]{regenerate();});
+    for(auto* box:{fixed_,fit_,pitch_,alternate_,alternateColumns_,rails_,autoBridges_,auxAvoid_})connect(box,&QCheckBox::toggled,this,[this]{regenerate();});
+    connect(aux_,&QTableWidget::itemChanged,this,[this]{regenerate();});
     for(auto* box:{dimensions_,reference_})connect(box,&QCheckBox::toggled,this,[this]{updatePreview();});
     connect(content_,&QComboBox::currentIndexChanged,this,[this]{updatePreview();});connect(contours_,&QComboBox::currentIndexChanged,this,[this]{regenerate();});connect(rotation_,&QComboBox::currentIndexChanged,this,[this]{regenerate();});
     connect(bridges_,&QTableWidget::itemChanged,this,[this]{regenerate();});
+    connect(placements_,&QTableWidget::itemChanged,this,[this]{regenerate();});connect(layoutMode_,&QComboBox::currentIndexChanged,this,[this]{regenerate();});
+    connect(nestQuarter_,&QCheckBox::toggled,this,[this]{invalidateModeComparison();if(optimizing_&&optimizeCancelled_)optimizeCancelled_->store(true);});connect(nestFill_,&QCheckBox::toggled,this,[this]{if(optimizing_&&optimizeCancelled_)optimizeCancelled_->store(true);});
     sourceCanvas_->selectIds(selection);
     QTimer::singleShot(0,this,[this]{sourceCanvas_->fitDrawing();if(!sourceCanvas_->selection.isEmpty())sourceCanvas_->centerOnSelection();automaticPanel();});
     splitter->setStretchFactor(0,3);splitter->setStretchFactor(1,2);splitter->setSizes({700,360});
-    material_=new MaterialPlanSection(converter_,this);
-    modes->addTab(material_,"材料方案 / 利用率");
+    auto protectedSources=original_.protectedSourcePaths;if(!original_.path.isEmpty())protectedSources.append(original_.path);
+    material_=new MaterialPlanSection(converter_,protectedSources,this);
+    material_->onInputsChanged=[this]{invalidateModeComparison();};
+    modes->addTab(material_,"WPNL / 材料方案 / 开料");
     material_->onApply=[this,modes](const fpc::SetSpec& set){applyMaterial(set);modes->setCurrentIndex(0);tabs_->setCurrentIndex(1);};
     material_->onDrawing=[this](Document d){if(onDrawing)onDrawing(std::move(d));};
+    // The template stores parameter values only. Break edges and independent
+    // PCS positions are geometry-agnostic placements, so they are included.
+    material_->templateExtra=[this]{
+        QJsonArray bridges;for(int row=0;row<bridges_->rowCount();++row){QJsonArray values;for(int col=0;col<5;++col)values.append(bridges_->item(row,col)?bridges_->item(row,col)->text():"");bridges.append(values);}
+        QJsonArray placements;for(int row=0;row<placements_->rowCount();++row){QJsonArray values;for(int col=0;col<4;++col)values.append(placements_->item(row,col)?placements_->item(row,col)->text():"");placements.append(values);}
+        QJsonArray aux;for(int row=0;row<aux_->rowCount();++row){auto* type=qobject_cast<QComboBox*>(aux_->cellWidget(row,0));QJsonArray values;
+            values.append(type?QString::number(type->currentIndex()):QString("0"));
+            for(int col=1;col<4;++col)values.append(aux_->item(row,col)?aux_->item(row,col)->text():"");
+            aux.append(values);}
+        return QJsonArray{bridges,placements,aux};
+    };
+    material_->applyTemplateExtra=[this](const QJsonArray& extra,bool validateOnly){
+        if(extra.size()>3)throw std::runtime_error("模板表格数据格式无效。");
+        // The auxiliary type column is a small enum, not a numeric field.
+        auto rows=[&](int index,int columns,int enumColumn=-1){QVector<QStringList> parsed;if(index>=extra.size())return parsed;if(!extra[index].isArray())throw std::runtime_error("模板表格格式无效。");for(const auto& entry:extra[index].toArray()){auto values=entry.toArray();if(values.size()!=columns)throw std::runtime_error("模板表格行格式无效。");QStringList cells;
+            for(int col=0;col<columns;++col){if(!values[col].isString())throw std::runtime_error("模板表格必须为文本数值。");
+                if(col==enumColumn){bool ok=false;int kind=values[col].toString().toInt(&ok);if(!ok||kind<0||kind>2)throw std::runtime_error("模板辅助图形类型无效。");cells.append(QString::number(kind));continue;}
+                bool ok=false;double number=values[col].toString().toDouble(&ok);if(!ok||!std::isfinite(number))throw std::runtime_error("模板表格包含无效数字。");cells.append(values[col].toString());}
+            parsed.append(cells);}return parsed;};
+        auto bridges=rows(0,5),placements=rows(1,4),auxRows=rows(2,4,0);
+        if(bridges.size()>1000||placements.size()>400||auxRows.size()>200)throw std::runtime_error("模板折断边、PCS 位置或辅助图形超过数量上限。");
+        for(const auto& cells:placements){int angle=cells[2].toDouble();if(angle%90||std::abs(angle)>36000)throw std::runtime_error("模板 PCS 角度仅允许直角旋转。");if(cells[3].toDouble()!=std::floor(cells[3].toDouble())||cells[3].toDouble()<0||cells[3].toDouble()>400)throw std::runtime_error("模板 PCS 组合编号无效。");}
+        for(const auto& cells:auxRows)if(std::abs(cells[1].toDouble())>1e6||std::abs(cells[2].toDouble())>1e6||cells[3].toDouble()<=0||cells[3].toDouble()>1e4)throw std::runtime_error("模板辅助图形坐标 / 尺寸超过范围。");
+        if(validateOnly)return;
+        refreshing_=true;
+        bridges_->setRowCount(0);for(const auto& cells:bridges){int row=bridges_->rowCount();bridges_->insertRow(row);for(int col=0;col<5;++col)bridges_->setItem(row,col,new QTableWidgetItem(cells[col]));}
+        placements_->setRowCount(0);for(const auto& cells:placements){int row=placements_->rowCount();placements_->insertRow(row);for(int col=0;col<4;++col)placements_->setItem(row,col,new QTableWidgetItem(cells[col]));}
+        aux_->setRowCount(0);
+        for(const auto& cells:auxRows)addAuxFeature({cells[1].toDouble(),cells[2].toDouble()},cells[3].toDouble(),cells[0].toInt());
+        if(!placements.isEmpty())layoutMode_->setCurrentIndex(1);
+        refreshing_=false;regenerate();
+    };
     connect(modes,&QTabWidget::currentChanged,this,[this](int index){if(index==1&&material_)material_->activate();});
     material_->setCurrentSet(std::nullopt);
 }
-void PanelizationDialog::reject(){if(material_)material_->cancelAndWait();QDialog::reject();}
-PanelizationDialog::~PanelizationDialog(){if(material_)material_->cancelAndWait();}
+CadCanvas* PanelizationDialog::activeCanvas() const {
+    if(modes_&&modes_->currentIndex()==1&&material_)return material_->canvas();
+    if(tabs_&&tabs_->currentIndex()==2)if(auto* c=findChild<CadCanvas*>("panelModePreview"))return c;
+    if(tabs_&&tabs_->currentIndex()==3)if(auto* c=findChild<CadCanvas*>("panelPairCanvas"))return c;
+    return tabs_&&tabs_->currentIndex()==0?sourceCanvas_:preview_;
+}
+void PanelizationDialog::zoomActive(double factor) {
+    auto* canvas=activeCanvas();if(!canvas)return;
+    if(auto* p=dynamic_cast<PanelCanvas*>(canvas))p->autoFit=false;
+    else if(auto* m=dynamic_cast<MaterialPreviewCanvas*>(canvas))m->autoFit=false;
+    canvas->zoomBy(factor);
+}
+void PanelizationDialog::fitActive() {
+    auto* canvas=activeCanvas();if(!canvas)return;
+    if(auto* p=dynamic_cast<PanelCanvas*>(canvas))p->autoFit=true;
+    else if(auto* m=dynamic_cast<MaterialPreviewCanvas*>(canvas))m->autoFit=true;
+    canvas->fitDrawing();
+}
+
+void PanelizationDialog::reject(){cancelOptimizeAndWait();if(material_)material_->cancelAndWait();QDialog::reject();}
+PanelizationDialog::~PanelizationDialog(){cancelOptimizeAndWait();if(material_)material_->cancelAndWait();}
+void PanelizationDialog::cancelOptimizeAndWait(){if(!optimizing_)return;if(optimizeCancelled_)optimizeCancelled_->store(true);optimizeWatcher_.waitForFinished();modeWatcher_.waitForFinished();optimizing_=false;}
+void PanelizationDialog::invalidateModeComparison(){
+    if(refreshing_||applyingMode_||!modeResults_)return;
+    if(optimizing_&&optimizeCancelled_)optimizeCancelled_->store(true);
+    applyingMode_=true;modeCandidates_.clear();modeResults_->setRowCount(0);applyMode_->setEnabled(false);
+    if(auto* canvas=findChild<CadCanvas*>("panelModePreview")){*canvas->document=Document{};canvas->synchronize();}
+    if(auto* summary=findChild<QLabel*>("panelModeMaterialSummary"))summary->clear();
+    applyingMode_=false;
+}
+void PanelizationDialog::previewModeCandidate(){
+    if(applyingMode_)return;
+    int row=modeResults_->currentRow();bool valid=row>=0&&row<modeCandidates_.size()&&modeCandidates_[row].valid;
+    applyMode_->setEnabled(valid&&!optimizing_);
+    auto* canvas=findChild<CadCanvas*>("panelModePreview");if(!canvas)return;
+    if(valid){const auto& c=modeCandidates_[row];*canvas->document=engineering::panel::drawing(c.result,c.options,false,true,false);canvas->synchronize();canvas->fitDrawing();status_->setText(c.name+"："+c.message);}
+    else{*canvas->document=Document{};canvas->synchronize();if(row>=0&&row<modeCandidates_.size())status_->setText(modeCandidates_[row].name+"："+modeCandidates_[row].message);}
+}
+void PanelizationDialog::applyModeCandidate(){
+    int row=modeResults_->currentRow();if(optimizing_||row<0||row>=modeCandidates_.size()||!modeCandidates_[row].valid)return;
+    auto candidate=modeCandidates_[row];invalidateModeComparison();applyingMode_=true;engineering::fpc::SetSpec set;set.options=candidate.options;applyMaterial(set);applyingMode_=false;
+    if(!result_){status_->setText("方案应用失败："+status_->text());return;}
+    tabs_->setCurrentIndex(1);status_->setText("已应用 "+candidate.name+"。"+candidate.message+"\n"+status_->text());
+}
+void PanelizationDialog::startModeComparison(){
+    if(optimizing_)return;
+    if(material_&&material_->busy()){status_->setText("材料方案搜索进行中，请先取消或等待完成。");return;}
+    if(!fixed_->isChecked()){status_->setText("请先勾选固定 SET 并输入宽高，再计算排版方案。");return;}
+    int index=contours_->currentIndex();if(index<0||index>=candidates_.size()){status_->setText("请先确认单 PCS 闭合外轮廓。");return;}
+    try{
+        auto process=options();if(!process.bridges.isEmpty())throw std::runtime_error("请先清空手动连接筋；应用方案后重新确认。");
+        auto m=material_->snapshot();fpc::workArea(m);auto source=candidates_[index];auto selected=static_cast<engineering::panel::LayoutStrategy>(strategy_->currentIndex());
+        engineering::panel::NestSettings settings;settings.quarterTurn=nestQuarter_->isChecked();settings.fillSingles=true;
+        invalidateModeComparison();optimizeCancelled_=std::make_shared<std::atomic_bool>(false);auto token=optimizeCancelled_;optimizing_=true;runModes_->setEnabled(false);optimize_->setEnabled(false);nest_->setEnabled(false);cancelOptimize_->setEnabled(true);
+        findChild<QLabel*>("panelModeMaterialSummary")->setText(QString("WPNL %1 × %2 mm ｜ 四边 左/右/下/上 %3/%4/%5/%6 mm ｜ SET 间距 %7 × %8 mm ｜ 订单 %9 PCS ｜ 已有 %10 张 ｜ 良率 %11% ｜ %12")
+            .arg(value(m.width,3),value(m.height,3),value(m.left,3),value(m.right,3),value(m.bottom,3),value(m.top,3),value(m.gapX,3),value(m.gapY,3))
+            .arg(m.order).arg(m.availablePanels).arg(value(m.yieldPercent,2)).arg(m.delivery==fpc::Delivery::Pieces?"按 PCS 良率":"按整 SET 良率"));
+        status_->setText("正在后台计算排版及 WPNL 利用率 / 出货；每个模式均进行真实轮廓校验，可取消。\n各异形模式最多 20 秒，复杂几何可能更久。");
+        modeWatcher_.setFuture(QtConcurrent::run([source,process,m,selected,settings,token]{try{return engineering::panel::compareModes(source,process,m,selected,settings,[token]{return token->load();});}
+            catch(const std::exception& e){engineering::panel::ModeComparison r;engineering::panel::ModeCandidate c;c.name="搜索失败";c.message=errorText(e);r.candidates.append(c);return r;}}));
+    }catch(const std::exception& e){status_->setText(errorText(e));}
+}
+void PanelizationDialog::startAutoPanel(){
+    if(optimizing_)return;
+    if(material_&&material_->busy()){status_->setText("材料方案搜索进行中，请先取消或等待完成。");return;}
+    auto* mode=findChild<QComboBox*>("panelAutoMode");bool pair=mode&&mode->currentIndex()==0;
+    if(!pair&&!fixed_->isChecked()){status_->setText("整张 SET 模式请先勾选固定 SET，输入实际宽高、四边预留和净距。");return;}
+    int index=contours_->currentIndex();if(index<0||index>=candidates_.size()){status_->setText("请先确认单 PCS 闭合外轮廓。");return;}
+    try{auto o=options();if(pair)o.minimumGap=findChild<QDoubleSpinBox*>("panelPrimaryGap")->value();if(!o.bridges.isEmpty()){status_->setText("请先清空手动连接筋；自动拼版后重新确认。");return;}
+        auto source=candidates_[index];engineering::panel::NestSettings settings;settings.quarterTurn=nestQuarter_->isChecked();settings.fillSingles=nestFill_->isChecked();
+        optimizeCancelled_=std::make_shared<std::atomic_bool>(false);auto token=optimizeCancelled_;autoPairPresentation_=true;pairSearch_=pair;optimizing_=true;optimize_->setEnabled(false);nest_->setEnabled(false);runModes_->setEnabled(false);cancelOptimize_->setEnabled(true);
+        status_->setText(pair?"正在根据当前单板生成两块正反对拼；请等待或取消。":"正在后台比较规则阵列、交错和异形套排；只使用当前单板，搜索可取消。有限预算内只应用已验证方案。");
+        optimizeWatcher_.setFuture(QtConcurrent::run([source,o,settings,token,pair]{try{return pair?engineering::panel::autoPairPanel(source,o,settings,[token]{return token->load();}):engineering::panel::autoPanelize(source,o,settings,[token]{return token->load();});}catch(const std::exception& e){engineering::panel::OptimizeResult r;r.message=errorText(e);return r;}}));
+    }catch(const std::exception& e){status_->setText(errorText(e));}
+}
+void PanelizationDialog::startOptimize(){
+    if(optimizing_)return;
+    if(material_&&material_->busy()){status_->setText("材料方案搜索进行中，请先取消或等待完成。");return;}
+    if(layoutMode_->currentIndex()==1){status_->setText("当前为独立异形排布，请使用“异形配对嵌套 + 单块补位”，或切回规则阵列。");return;}
+    if(!fixed_->isChecked()){status_->setText("请先勾选“固定 SET / 大板尺寸”，输入宽、高后再自动优化。");return;}
+    int index=contours_->currentIndex();if(index<0||index>=candidates_.size()){status_->setText("请先确认单 PCS 闭合外轮廓。");return;}
+    try {
+        auto o=options();if(!o.bridges.isEmpty()){status_->setText("自动优化不复用手动连接筋；请先清空手动筋，优化后重新放置并复核。");return;}
+        // A previously applied optimized pitch is not an outer-box clearance.
+        // Search regular fallbacks with a conservative physical minimum gap.
+        if(o.explicitPitch)o.gapX=o.gapY=o.minimumGap;
+        auto source=candidates_[index];optimizeCancelled_=std::make_shared<std::atomic_bool>(false);auto token=optimizeCancelled_;optimizing_=true;optimize_->setEnabled(false);nest_->setEnabled(false);cancelOptimize_->setEnabled(true);
+        status_->setText("正在后台优化固定 SET：搜索旋转、180°交替及错位，最多 1500 个方案 / 20 秒…");
+        optimizeWatcher_.setFuture(QtConcurrent::run([source,o,token]{try{return engineering::panel::optimize(source,o,[token]{return token->load();});}catch(const std::exception& e){engineering::panel::OptimizeResult r;r.message=errorText(e);return r;}}));
+    }catch(const std::exception& e){status_->setText(errorText(e));}
+}
+void PanelizationDialog::startNest(){
+    if(optimizing_)return;
+    if(material_&&material_->busy()){status_->setText("材料方案搜索进行中，请先取消或等待完成。");return;}
+    if(!fixed_->isChecked()){status_->setText("请启用固定 SET 并填写宽高；例如参考图 120 × 95 mm，预留和净距须按实际工艺设置。");return;}
+    int index=contours_->currentIndex();if(index<0||index>=candidates_.size()){status_->setText("请先确认 PCS 外轮廓。");return;}
+    try{auto o=options();if(!o.bridges.isEmpty()){status_->setText("请先清空手动连接筋，异形套排后重新确认。");return;}auto source=candidates_[index];engineering::panel::NestSettings settings;settings.quarterTurn=nestQuarter_->isChecked();settings.fillSingles=nestFill_->isChecked();
+        optimizeCancelled_=std::make_shared<std::atomic_bool>(false);auto token=optimizeCancelled_;optimizing_=true;optimize_->setEnabled(false);nest_->setEnabled(false);cancelOptimize_->setEnabled(true);
+        status_->setText(QString("正在异形套排：180°配对、组合间交错密排及单块补位…（%1 次几何检查 / %2 秒）").arg(settings.maxChecks).arg(settings.maxMilliseconds/1000));
+        optimizeWatcher_.setFuture(QtConcurrent::run([source,o,settings,token]{try{return engineering::panel::nest(source,o,settings,[token]{return token->load();});}catch(const std::exception& e){engineering::panel::OptimizeResult r;r.message=errorText(e);return r;}}));
+    }catch(const std::exception& e){status_->setText(errorText(e));}
+}
+void PanelizationDialog::startAlternatingRows(){
+    if(optimizing_)return;
+    if(material_&&material_->busy()){status_->setText("材料方案搜索进行中，请先取消或等待完成。");return;}
+    if(!fixed_->isChecked()){status_->setText("请先在右侧勾选“固定 SET / 大板尺寸”，输入实际宽高、四边预留和净距，再点击自动交错异形排版；不需要参考 DXF。");return;}
+    int index=contours_->currentIndex();if(index<0||index>=candidates_.size()){status_->setText("请先确认单 PCS 闭合外轮廓。");return;}
+    try{auto o=options();if(o.explicitPitch){status_->setText("自动交错排版请关闭“使用步距”，Y 参数用于初始行间距。");return;}if(!o.bridges.isEmpty()){status_->setText("请先清空手动连接筋，交错排版后重新确认。");return;}
+        auto source=candidates_[index];engineering::panel::NestSettings settings;settings.quarterTurn=nestQuarter_->isChecked();
+        optimizeCancelled_=std::make_shared<std::atomic_bool>(false);auto token=optimizeCancelled_;optimizing_=true;optimize_->setEnabled(false);nest_->setEnabled(false);cancelOptimize_->setEnabled(true);
+        status_->setText("正在按真实轮廓搜索相邻正反交错、隔行反向排版；请等待或取消…");
+        optimizeWatcher_.setFuture(QtConcurrent::run([source,o,settings,token]{try{return engineering::panel::alternatingRows(source,o,settings,[token]{return token->load();});}catch(const std::exception& e){engineering::panel::OptimizeResult r;r.message=errorText(e);return r;}}));
+    }catch(const std::exception& e){status_->setText(errorText(e));}
+}
 void PanelizationDialog::saveMaterialReport(QString path,bool pdf){if(!material_)throw std::runtime_error("材料方案页尚未初始化。");material_->saveReport(std::move(path),pdf);}
+void PanelizationDialog::savePlanningTemplate(QString path){material_->saveTemplate(std::move(path));}
+void PanelizationDialog::loadPlanningTemplate(QString path){material_->loadTemplate(std::move(path));}
+void PanelizationDialog::applyReferenceLayout(QString path,double maxShapeDeviation){
+    if(optimizing_||(material_&&material_->busy()))throw std::runtime_error("搜索进行中，请先取消或等待完成。");
+    int index=contours_->currentIndex();if(index<0||index>=candidates_.size())throw std::runtime_error("请先确认单 PCS 外轮廓。");
+    auto source=candidates_[index];auto o=engineering::panel::referenceLayout(source,options(),io::DxfAdapter::read(path),maxShapeDeviation);
+    engineering::fpc::SetSpec set;set.options=o;applyMaterial(set);
+    if(!result_)throw std::runtime_error((QString("参考排布回填失败：")+status_->text()).toUtf8().constData());
+    auto absolute=QFileInfo(path).absoluteFilePath();if(!referenceSources_.contains(absolute))referenceSources_.append(absolute);if(material_)material_->protectSource(absolute);
+    tabs_->setCurrentIndex(1);
+    status_->setText(QString("已按参考 DXF 匹配并校验 %1 PCS，导入 %2 个面板辅助图形；%3未复制参考偏置线、连接筋和填充，请复核孔位与工艺。\n").arg(result_->pcs.size()).arg(result_->aux.size()).arg(maxShapeDeviation>0?QString("允许轮廓偏差 %1 mm；请核对版本。 ").arg(value(maxShapeDeviation,3)):QString())+status_->text());
+}
 void PanelizationDialog::applyMaterial(const engineering::fpc::SetSpec& set) {
+    if(set.hasGeometry){int matched=-1;for(int i=0;i<candidates_.size();++i){auto candidate=candidates_[i];candidate.translate(-contour::bounds(candidate).topLeft());if(candidate.kind==set.source.kind&&candidate.points==set.source.points&&candidate.bulges==set.source.bulges&&candidate.radius==set.source.radius){matched=i;break;}}
+        if(matched<0){status_->setText("当前外形候选与保存的 SET 来源不一致，禁止应用旧 SET。");return;}
+        refreshing_=true;contours_->setCurrentIndex(matched);refreshing_=false;
+    }
     auto o=set.options;refreshing_=true;
-    rows_->setValue(o.rows);columns_->setValue(o.columns);rotation_->setCurrentIndex(geo::normalizeAngle(o.rotation)/90);
+    layoutMode_->setCurrentIndex(o.independent?1:0);placements_->setRowCount(0);
+    for(const auto& p:o.placements){int row=placements_->rowCount();placements_->insertRow(row);QStringList cells{value(p.offset.x(),6),value(p.offset.y(),6),QString::number(p.rotation),QString::number(p.group)};for(int c=0;c<4;++c)placements_->setItem(row,c,new QTableWidgetItem(cells[c]));}
+    rows_->setValue(std::max(1,o.rows));columns_->setValue(std::max(1,o.columns));rotation_->setCurrentIndex(geo::normalizeAngle(o.rotation)/90);
     fixed_->setChecked(o.fixedPanel);fit_->setChecked(o.fitCount);
+    left_->setValue(o.left);right_->setValue(o.right);bottom_->setValue(o.bottom);top_->setValue(o.top);minimum_->setValue(o.minimumGap);
+    rails_->setChecked(o.rails);railWidth_->setValue(o.railWidth);railClearance_->setValue(o.railClearance);autoBridges_->setChecked(o.automaticBridges);bridgeWidth_->setValue(o.bridgeWidth);tolerance_->setValue(o.tolerance);
     if(o.fixedPanel){width_->setValue(o.panelWidth);height_->setValue(o.panelHeight);}
     pitch_->setChecked(o.explicitPitch);gapX_->setValue(o.explicitPitch?o.pitchX:o.gapX);gapY_->setValue(o.explicitPitch?o.pitchY:o.gapY);
     alternate_->setChecked(o.alternateRows);alternateColumns_->setChecked(o.alternateColumns);offset_->setValue(o.rowOffset);
     bridges_->setRowCount(0);for(const auto& b:o.bridges)addBridge(b);
+    frameRadius_->setValue(o.frameRadius);auxAvoid_->setChecked(o.auxAutoAvoid);aux_->setRowCount(0);for(const auto& f:o.aux)addAuxFeature(f.position,f.size,static_cast<int>(f.kind));
     refreshing_=false;regenerate();
 }
 void PanelizationDialog::confirmContour() {
+    if(optimizing_&&optimizeCancelled_)optimizeCancelled_->store(true);
     try {
+        if(!std::isfinite(original_.mmPerUnit()))throw std::runtime_error("图纸单位不受支持，请先在文件菜单确认实际单位。");
         automaticCandidates_=false;
         auto selected=sourceCanvas_->document->selected(sourceCanvas_->selection);
         auto candidates=contour::assemble(selected,tolerance_->value()/original_.mmPerUnit());
         setCandidates(candidates);
-    } catch(const std::exception& e){result_.reset();refreshing_=true;candidates_.clear();contours_->clear();refreshing_=false;*preview_->document=Document{};preview_->synchronize();status_->setText(errorText(e));}
+    } catch(const std::exception& e){result_.reset();refreshing_=true;candidates_.clear();contours_->clear();refreshing_=false;*preview_->document=Document{};preview_->synchronize();status_->setText(errorText(e));if(material_)material_->setCurrentSet(std::nullopt);}
 }
 void PanelizationDialog::setCandidates(QVector<Entity> candidates) {
     double scale=original_.mmPerUnit();if(!std::isfinite(scale)||scale<=0)scale=1;
     for(auto& e:candidates){for(auto& p:e.points)p*=scale;e.radius*=scale;e.height*=scale;e.textBoxWidth*=scale;e.constantWidth=0;e.widths.clear();e.id=0;e.color={};}
-    refreshing_=true;candidates_=std::move(candidates);contours_->clear();
+    refreshing_=true;candidates_=std::move(candidates);contours_->clear();placements_->setRowCount(0);layoutMode_->setCurrentIndex(0);
     for(int i=0;i<candidates_.size();++i){auto b=contour::bounds(candidates_[i]);contours_->addItem(QString("轮廓 %1 · %2 × %3 mm · 面积 %4%5").arg(i+1).arg(value(b.width(),6),value(b.height(),6),value(candidates_[i].area(),3)).arg(candidates_[i].sourceAttributes=="panel-auto-approx"?" · 折线近似":""));}
     refreshing_=false;regenerate();if(result_)tabs_->setCurrentIndex(1);
 }
 void PanelizationDialog::automaticPanel() {
+    if(optimizing_&&optimizeCancelled_)optimizeCancelled_->store(true);
     try {
+        if(!std::isfinite(original_.mmPerUnit()))throw std::runtime_error("图纸单位不受支持，请先在文件菜单确认实际单位。");
         automaticCandidates_=true;
         auto input=sourceCanvas_->document->selected(sourceCanvas_->selection);
-        if(input.isEmpty())for(const auto& e:sourceCanvas_->document->entities)if(sourceCanvas_->document->layers.value(e.layer).visible)input.append(e);
+        if(input.isEmpty()){
+            // A supplied engineering DXF may contain both a single PCS on
+            // BG_OUTLINE and an entire old panel made of expanded INSERTs. If
+            // the top-level layer unambiguously contains one outer loop and its
+            // internal loops, use those rather than promoting the panel frame.
+            QVector<Entity> outlines;
+            for(const auto& e:sourceCanvas_->document->entities)
+                if(sourceCanvas_->document->layers.value(e.layer).visible&&e.layer.compare("BG_OUTLINE",Qt::CaseInsensitive)==0&&!e.readOnly&&!e.sourceKey.contains('/')&&e.isClosed()&&e.area()>0)outlines.append(e);
+            if(!outlines.isEmpty()){
+                std::sort(outlines.begin(),outlines.end(),[](const Entity& a,const Entity& b){return a.area()>b.area();});
+                auto box=contour::bounds(outlines.first());bool unique=true;
+                for(qsizetype i=1;i<outlines.size();++i)if(outlines[i].area()>outlines.first().area()*0.25||!box.contains(contour::bounds(outlines[i]))){unique=false;break;}
+                if(unique)input=outlines;
+            }
+            if(input.isEmpty())for(const auto& e:sourceCanvas_->document->entities)if(sourceCanvas_->document->layers.value(e.layer).visible)input.append(e);
+        }
         // Deterministic input order is essential for repeated near-coincident DXF projections.
         std::sort(input.begin(),input.end(),[](const Entity& a,const Entity& b){return a.id<b.id;});
         setCandidates(contour::detect(input,tolerance_->value()/original_.mmPerUnit()));
         if(result_&&candidates_.size()>1)status_->setText(status_->text()+"\n自动发现多个闭合轮廓，当前候选仅供预览；请选择与原单板一致的版本，不能按颜色认定最终版本。");
-    } catch(const std::exception& e){result_.reset();candidates_.clear();refreshing_=true;contours_->clear();refreshing_=false;status_->setText(errorText(e));tabs_->setCurrentIndex(0);}
+    } catch(const std::exception& e){result_.reset();candidates_.clear();refreshing_=true;contours_->clear();refreshing_=false;status_->setText(errorText(e));tabs_->setCurrentIndex(0);if(material_)material_->setCurrentSet(std::nullopt);}
 }
 void PanelizationDialog::accept() {
     try {
+        if(auto* mode=findChild<QComboBox*>("panelAutoMode");mode&&mode->currentIndex()==0&&!pairResultReady_){QMessageBox::warning(this,"尚未生成对拼","请先在拼版预览点击“生成拼版图”，等待两块正反对拼完成；默认阵列不会作为对拼输出。");return;}
         if(!result_)automaticPanel();
         if(!result_){QMessageBox::warning(this,"无法生成拼版",status_->text());return;}
         regenerate();if(!result_){QMessageBox::warning(this,"无法生成拼版",status_->text());return;}
@@ -477,65 +1040,149 @@ void PanelizationDialog::accept() {
                 QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
         }
         generated_=engineering::panel::drawing(*result_,options(),content_->currentIndex()==1,dimensions_->isChecked(),reference_->isChecked());
+        generated_->protectedSourcePaths=original_.protectedSourcePaths;if(!original_.path.isEmpty())generated_->protectedSourcePaths.append(original_.path);generated_->protectedSourcePaths+=referenceSources_;
         QDialog::accept();
     } catch(const std::exception& e){QMessageBox::warning(this,"生成失败",errorText(e));}
 }
 engineering::panel::Options PanelizationDialog::options() const {
     engineering::panel::Options o;o.rows=rows_->value();o.columns=columns_->value();o.rotation=rotation_->currentIndex()*90;
+    o.independent=layoutMode_->currentIndex()==1;
+    if(o.independent)for(int row=0;row<placements_->rowCount();++row){double v[4];for(int col=0;col<4;++col){bool ok=false;auto* cell=placements_->item(row,col);v[col]=cell?cell->text().toDouble(&ok):0;if(!ok||!std::isfinite(v[col]))throw std::runtime_error("PCS 位置表请输入有限数字。");}if(v[2]!=std::floor(v[2])||std::abs(v[2])>36000||v[3]!=std::floor(v[3])||v[3]<0||v[3]>400)throw std::runtime_error("PCS 角度或组合编号无效。");o.placements.append({{v[0],v[1]},int(v[2]),int(v[3])});}
     o.fixedPanel=fixed_->isChecked();o.fitCount=fit_->isChecked();o.panelWidth=width_->value();o.panelHeight=height_->value();
     o.explicitPitch=pitch_->isChecked();o.gapX=o.pitchX=gapX_->value();o.gapY=o.pitchY=gapY_->value();o.rowOffset=offset_->value();o.alternateRows=alternate_->isChecked();o.alternateColumns=alternateColumns_->isChecked();o.minimumGap=minimum_->value();
     o.left=left_->value();o.right=right_->value();o.bottom=bottom_->value();o.top=top_->value();o.rails=rails_->isChecked();o.railWidth=railWidth_->value();o.railClearance=railClearance_->value();
     o.automaticBridges=autoBridges_->isChecked();o.bridgeWidth=bridgeWidth_->value();o.tolerance=tolerance_->value();o.precision=precision_->value();
+    o.frameRadius=frameRadius_->value();
+    o.auxAutoAvoid=auxAvoid_->isChecked();
+    for(int row=0;row<aux_->rowCount();++row) {
+        auto* type=qobject_cast<QComboBox*>(aux_->cellWidget(row,0));int kind=type?type->currentIndex():0;
+        double values[3];for(int col=0;col<3;++col){bool ok=false;auto* item=aux_->item(row,col+1);values[col]=item?item->text().toDouble(&ok):0;
+            if(!ok||!std::isfinite(values[col]))throw std::runtime_error("辅助图形坐标 / 尺寸请输入有效数字。");}
+        if(values[2]<=0)throw std::runtime_error("辅助图形半径 / 方块边长必须大于 0。");
+        o.aux.append({static_cast<engineering::panel::AuxFeature::Kind>(kind),{values[0],values[1]},values[2]});
+    }
+    // Internal slots are the *other* confirmed loops fully inside the chosen
+    // outer contour. They belong to the same PCS and repeat with every placement.
+    if(innerSlots_->isChecked()&&contours_->currentIndex()>=0&&contours_->currentIndex()<candidates_.size()) {
+        const auto& outer=candidates_[contours_->currentIndex()];auto outerBox=contour::bounds(outer);
+        QVector<Entity> accepted;int contained=0;
+        for(int i=0;i<candidates_.size();++i) {
+            if(i==contours_->currentIndex())continue;
+            const auto& other=candidates_[i];if(other.readOnly||other.area()>=outer.area())continue;
+            auto box=contour::bounds(other);
+            // A same-position superseded outline is not a slot: require a real
+            // inset on every side and a clearly smaller enclosed area.
+            constexpr double inset=0.05;
+            if(box.left()>=outerBox.left()+inset&&box.right()<=outerBox.right()-inset
+               &&box.top()>=outerBox.top()+inset&&box.bottom()<=outerBox.bottom()-inset
+               &&other.area()<=outer.area()*0.25&&box.width()>0&&box.height()>0) {
+                ++contained;
+                if(accepted.size()<8)accepted.append(other);
+            }
+        }
+        // Dozens of contained loops mean the chosen “outer contour” is really a
+        // finished panel / drawing frame, not one PCS. Refuse to guess there.
+        if(contained>8)throw std::runtime_error(QString("所选外形内部有 %1 个闭合轮廓，更像拼版图或图框而不是单 PCS。请在画布框选单 PCS 区域后重新确认外轮廓，或关闭内部槽选项。").arg(contained).toUtf8().constData());
+        o.innerContours=accepted;
+    }
     for(int row=0;row<bridges_->rowCount();++row){double values[5];for(int col=0;col<5;++col){bool ok=false;auto* item=bridges_->item(row,col);values[col]=item?item->text().toDouble(&ok):0;if(!ok||!std::isfinite(values[col]))throw std::runtime_error("连接筋表格请输入有效数字。");}o.bridges.append({{values[0],values[1]},{values[2],values[3]},values[4]});}
     return o;
 }
 void PanelizationDialog::regenerate() {
     if(refreshing_)return;
+    pairResultReady_=false;
+    invalidateModeComparison();
+    if(optimizing_&&optimizeCancelled_)optimizeCancelled_->store(true);
     result_.reset();generated_.reset();
-    if(contours_->currentIndex()<0||contours_->currentIndex()>=candidates_.size())return;
+    if(contours_->currentIndex()<0||contours_->currentIndex()>=candidates_.size()){generate_->setEnabled(false);if(material_)material_->setCurrentSet(std::nullopt);return;}
     try {
-        auto o=options();rows_->setEnabled(!o.fitCount);columns_->setEnabled(!o.fitCount);width_->setEnabled(o.fixedPanel);height_->setEnabled(o.fixedPanel);
+        auto o=options();rows_->setEnabled(!o.fitCount&&!o.independent);columns_->setEnabled(!o.fitCount&&!o.independent);fit_->setEnabled(!o.independent);pitch_->setEnabled(!o.independent);rotation_->setEnabled(!o.independent);alternate_->setEnabled(!o.independent);alternateColumns_->setEnabled(!o.independent);gapX_->setEnabled(!o.independent);gapY_->setEnabled(!o.independent);offset_->setEnabled(!o.independent);placements_->setEnabled(o.independent);width_->setEnabled(o.fixedPanel);height_->setEnabled(o.fixedPanel);
         result_=engineering::panel::generate(candidates_[contours_->currentIndex()],o);generate_->setEnabled(true);
         // Preview rendering builds a complete document; defer it while the user
         // is still typing so spin-box changes do not visibly jitter.
         previewTimer_->start();
-        auto& r=*result_;status_->setText(QString("PCS %1 × %2 mm | ARRAY %3 × %4 mm | SET %5 × %6 mm | %7 行 × %8 列 = %9 PCS | 实际最小净距 %10 mm | PCS 面积利用率 %11%\n%12\n自动筋仅为几何建议，不包含铜层禁布、鼠咬孔、V-cut 或强度校核。PDF 适合页面，非 1:1。")
+        auto& r=*result_;status_->setText(QString("PCS %1 × %2 mm ｜ ARRAY %3 × %4 mm ｜ SET %5 × %6 mm ｜ %7 行 × %8 列 = %9 PCS ｜ 最小净距 %10 mm ｜ PCS面积/SET外形 %11%%12")
             .arg(value(r.pcsBounds.width(),6),value(r.pcsBounds.height(),6),value(r.arrayBounds.width(),6),value(r.arrayBounds.height(),6),value(r.panelBounds.width(),6),value(r.panelBounds.height(),6))
-            .arg(r.rows).arg(r.columns).arg(r.pcs.size()).arg(value(r.minimumGap,6),value(r.utilization,2),r.warnings.join("\n")));
+            .arg(r.rows).arg(r.columns).arg(r.pcs.size()).arg(value(r.minimumGap,6),value(r.utilization,2),r.warnings.isEmpty()?QString():QString("\n%1").arg(r.warnings.join("\n"))));
+        if(!o.innerContours.isEmpty())status_->setText(status_->text()+QString("\n已带入 %1 条内部闭合槽 / 窗口，随每个 PCS 重复并在融合图中扣除。").arg(o.innerContours.size()));
+        if(!o.aux.isEmpty())status_->setText(status_->text()+QString("\n已校验 %1 个辅助图形（定位孔 / 标记孔 / 白油方块），实测最小净距 %2 mm%3。").arg(result_->aux.size()).arg(value(result_->auxMinimumGap,3))
+            .arg(result_->auxMoved.isEmpty()?QString(""):QString("，其中 %1 个已自动就近避让").arg(result_->auxMoved.size())));
+        if(o.frameRadius>0&&!o.rails)status_->setText(status_->text()+QString(" SET 外框圆角 R%1。").arg(value(o.frameRadius,3)));
+        if(o.independent)status_->setText(QString("独立异形排布：%1 PCS ｜ SET %2 × %3 mm ｜ 最小净距 %4 mm ｜ 外轮廓面积利用率 %5%\n%6").arg(r.pcs.size()).arg(value(r.panelBounds.width(),6),value(r.panelBounds.height(),6),value(r.minimumGap,6),value(r.utilization,2),r.warnings.join("\n")));
         if(material_)material_->setCurrentSet(fpc::fromPanel("当前 SET",r,options()));
-    } catch(const std::exception& e){result_.reset();*preview_->document=Document{};preview_->synchronize();status_->setText(errorText(e));if(material_)material_->setCurrentSet(std::nullopt);}
+    } catch(const std::exception& e){result_.reset();generate_->setEnabled(false);*preview_->document=Document{};preview_->synchronize();status_->setText(errorText(e));if(material_)material_->setCurrentSet(std::nullopt);}
 }
 Document PanelizationDialog::outputDocument() const {
     if(generated_)return *generated_;
     if(!result_)throw std::runtime_error("没有有效拼版。");
-    return engineering::panel::drawing(*result_,options(),content_->currentIndex()==1,dimensions_->isChecked(),reference_->isChecked());
+    auto output=engineering::panel::drawing(*result_,options(),content_->currentIndex()==1,dimensions_->isChecked(),reference_->isChecked());
+    output.protectedSourcePaths=original_.protectedSourcePaths;if(!original_.path.isEmpty())output.protectedSourcePaths.append(original_.path);output.protectedSourcePaths+=referenceSources_;return output;
 }
 void PanelizationDialog::updatePreview() {
     if(!result_)return;
-    *preview_->document=outputDocument();preview_->synchronize();preview_->fitDrawing();
+    auto document=outputDocument();auto* enabled=findChild<QCheckBox*>("panelPreviewOffsetEnabled");auto* distance=findChild<QDoubleSpinBox*>("panelPreviewOffsetDistance");
+    if(enabled&&enabled->isChecked()&&distance){try{
+        constexpr qint64 maxVertices=200000; qint64 total=0;
+        auto base=contour::previewOuterOffset(result_->source,distance->value(),tolerance_->value());
+        QVector<Entity> markers;auto* markerEnabled=findChild<QCheckBox*>("panelPreviewMarkerEnabled");if(markerEnabled&&markerEnabled->isChecked())markers=contour::previewOffsetMarkers(result_->source,base.first(),distance->value(),tolerance_->value());
+        document.layers.insert("PANEL_OFFSET_PREVIEW",Layer{"PANEL_OFFSET_PREVIEW",QColor("#ff9b52")});
+        document.layers.insert("PANEL_GUIDE_PREVIEW",Layer{"PANEL_GUIDE_PREVIEW",QColor("#ffce73")});
+        auto current=options();
+        for(int i=0;i<result_->pcs.size();++i){const auto& pcs=result_->pcs[i];auto original=result_->source;int angle=current.rotation;
+            if(current.independent)angle=current.placements[i].rotation;
+            else {int row=i/result_->columns,col=i%result_->columns;if((current.alternateRows&&(row%2))!=(current.alternateColumns&&(col%2)))angle+=180;}
+            auto rotated=original;rotated.rotate({},angle);auto delta=contour::bounds(pcs).topLeft()-contour::bounds(rotated).topLeft();
+            for(auto outline:base){outline.rotate({},angle);outline.translate(delta);outline.id=0;outline.layer="PANEL_OFFSET_PREVIEW";outline.readOnly=true;total+=outline.points.size();if(total>maxVertices)throw std::runtime_error("外偏置预览超过顶点预算。");document.load(outline);}
+            for(auto line:markers){line.rotate({},angle);line.translate(delta);line.id=0;line.layer="PANEL_GUIDE_PREVIEW";line.readOnly=true;total+=line.points.size();if(total>maxVertices)throw std::runtime_error("预览短线超过顶点预算。");document.load(line);}
+        }
+    }catch(const std::exception& e){status_->setText(status_->text()+"\n外偏置参考线未显示："+errorText(e));}}
+    *preview_->document=std::move(document);preview_->synchronize();if(static_cast<PanelCanvas*>(preview_)->autoFit)preview_->fitDrawing();
 }
 void PanelizationDialog::addBridge(engineering::panel::Bridge b) {
     bool previous=refreshing_;refreshing_=true;int row=bridges_->rowCount();bridges_->insertRow(row);double values[]{b.a.x(),b.a.y(),b.b.x(),b.b.y(),b.width};
     for(int col=0;col<5;++col)bridges_->setItem(row,col,new QTableWidgetItem(value(values[col],6)));
     refreshing_=previous;
 }
+void PanelizationDialog::addAuxFeature(QPointF position,double size,int kind) {
+    bool previous=refreshing_;refreshing_=true;int row=aux_->rowCount();aux_->insertRow(row);
+    auto* type=new QComboBox;type->addItems({"定位孔","标记孔","白油方块"});type->setCurrentIndex(kind);
+    connect(type,&QComboBox::currentIndexChanged,this,[this]{regenerate();});
+    aux_->setCellWidget(row,0,type);
+    QStringList values{value(position.x(),6),value(position.y(),6),value(size,6)};
+    for(int col=1;col<=3;++col)aux_->setItem(row,col,new QTableWidgetItem(values[col-1]));
+    refreshing_=previous;
+}
+void PanelizationDialog::addCornerAuxFeatures() {
+    double w=fixed_->isChecked()?width_->value():0,h=fixed_->isChecked()?height_->value():0;
+    if(w<=0||h<=0){status_->setText("四角定位孔需要启用固定 SET 并输入宽、高。");return;}
+    double inset=auxInset_->value(),radius=auxRadius_->value();
+    if(inset+radius>w/2||inset+radius>h/2){status_->setText("四角定位孔的内缩加半径超过 SET 短边的一半，请调整参数。");return;}
+    refreshing_=true;
+    addAuxFeature({inset,inset},radius,0);addAuxFeature({w-inset,inset},radius,0);
+    addAuxFeature({inset,h-inset},radius,0);addAuxFeature({w-inset,h-inset},radius,0);
+    refreshing_=false;
+    regenerate();
+}
 void PanelizationDialog::exportFiles() {
+    if(auto* mode=findChild<QComboBox*>("panelAutoMode");mode&&mode->currentIndex()==0&&!pairResultReady_){QMessageBox::warning(this,"尚未生成对拼","请先点击“生成拼版图”，等待两块正反对拼完成；默认阵列不能作为对拼导出。");return;}
     if(!result_){QMessageBox::warning(this,"没有有效拼版","请先确认正确外轮廓并修正参数。");return;}
     QStringList formats;if(dxf_->isChecked())formats<<"dxf";if(pdf_->isChecked())formats<<"pdf";if(dwg_->isChecked())formats<<"dwg";
     if(formats.isEmpty()){QMessageBox::warning(this,"选择格式","请至少选择一种输出格式。");return;}
     auto file=QFileDialog::getSaveFileName(this,"选择输出文件基名（各格式共用）",original_.title+"-panel.dxf","拼版文件 (*.dxf *.pdf *.dwg)");if(file.isEmpty())return;
     QFileInfo info(file);QString base=info.dir().filePath(info.completeBaseName());QStringList destinations;
-    for(const auto& format:formats){QString path=base+"."+format;if(!original_.path.isEmpty()&&QFileInfo(path).absoluteFilePath().compare(QFileInfo(original_.path).absoluteFilePath(),Qt::CaseInsensitive)==0){QMessageBox::warning(this,"保护原图","不能覆盖原始单板文件，请选择新的输出名称。");return;}destinations.append(path);}
+    Document protectedDocument;protectedDocument.protectedSourcePaths=original_.protectedSourcePaths;if(!original_.path.isEmpty())protectedDocument.protectedSourcePaths.append(original_.path);protectedDocument.protectedSourcePaths+=referenceSources_;
+    for(const auto& format:formats){QString path=base+"."+format;try{io::protectSources(protectedDocument,path);}catch(const std::exception& e){QMessageBox::warning(this,"保护原图",errorText(e));return;}destinations.append(path);}
     QStringList existing;for(const auto& path:destinations)if(QFileInfo::exists(path))existing<<path;
     if(!existing.isEmpty()&&QMessageBox::question(this,"确认覆盖输出文件",existing.join("\n"),QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
     QStringList written;
     try {
         auto document=outputDocument();
         for(int i=0;i<formats.size();++i) {
+            io::protectSources(document,destinations[i]);
             if(formats[i]=="pdf") {
                 QTemporaryDir temp;if(!temp.isValid())throw std::runtime_error("无法创建 PDF 临时目录。");
                 auto temporary=temp.filePath("panel.pdf");
-                {QPdfWriter writer(temporary);writer.setPageSize(QPageSize(QPageSize::A4));writer.setResolution(300);QPainter painter(&writer);if(!painter.isActive())throw std::runtime_error("无法绘制 PDF。");preview_->renderDocument(painter,{0,0,double(writer.width()),double(writer.height())});painter.end();}
+                {QPdfWriter writer(temporary);writer.setPageSize(QPageSize(QPageSize::A4));writer.setResolution(300);CadCanvas output(std::make_shared<Document>(document));QPainter painter(&writer);if(!painter.isActive())throw std::runtime_error("无法绘制 PDF。");output.renderDocument(painter,{0,0,double(writer.width()),double(writer.height())});painter.end();}
                 QFile input(temporary);QSaveFile output(destinations[i]);output.setDirectWriteFallback(false);
                 if(!input.open(QIODevice::ReadOnly)||!output.open(QIODevice::WriteOnly))throw std::runtime_error("无法写入 PDF 文件。");
                 auto bytes=input.readAll();if(output.write(bytes)!=bytes.size()||!output.commit())throw std::runtime_error("PDF 原子保存失败。");

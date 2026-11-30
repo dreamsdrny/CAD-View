@@ -35,7 +35,7 @@ struct Entity {
     QByteArray sourceAttributes; // Conservative fingerprint of imported non-geometric DXF tags.
     bool operator==(const Entity&) const = default;
     QString typeName() const;
-    QVector<QPointF> outline(double tolerance=0.005,geo::TessellationStatus* status=nullptr) const;
+    QVector<QPointF> outline(double tolerance=0.005,geo::TessellationStatus* status=nullptr,qsizetype maxPoints=200000) const;
     QRectF bounds() const;
     double length() const;
     double area() const;

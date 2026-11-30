@@ -4,21 +4,123 @@
 #include "core/SpatialIndex.h"
 #include "io/DxfAdapter.h"
 #include "io/DwgAdapter.h"
+#include "io/DrawingFormat.h"
+#include "io/FileSafety.h"
 #include "engineering/Analysis.h"
 #include <QtTest>
 #include <QTemporaryDir>
 #include <QFile>
+#include <QProcess>
 #include <cmath>
 #include "GenesisFixture.h"
 #include "MarkFixture.h"
 #include "TextDimensionFixture.h"
 #include "ConverterFixture.h"
 #include <QDir>
+#include <cstring>
 
 using namespace cad;
 class CoreTests : public QObject {
     Q_OBJECT
+    QByteArray binaryFixture(bool r12) const {
+        QByteArray out("AutoCAD Binary DXF\r\n\x1a\0",22);
+        auto integer=[&](quint64 n,int bytes){for(int i=0;i<bytes;++i)out.append(char((n>>(8*i))&255));};
+        auto tag=[&](int code,QByteArray value){if(r12&&code>=255){integer(255,1);integer(code,2);}else integer(code,r12?1:2);out+=value;};
+        auto text=[&](int code,QByteArray value){value.append('\0');tag(code,value);};
+        auto real=[&](int code,double n){quint64 bits;std::memcpy(&bits,&n,8);QByteArray raw;for(int i=0;i<8;++i)raw.append(char((bits>>(8*i))&255));tag(code,raw);};
+        text(0,"SECTION");text(2,"HEADER");text(9,"$ACADVER");text(1,r12?"AC1009":"AC1024");text(0,"ENDSEC");
+        text(0,"SECTION");text(2,"ENTITIES");text(0,"LINE");text(8,"0");real(10,1.25);real(20,-2.5);real(11,7.5);real(21,3.25);
+        text(0,"CIRCLE");text(8,"0");real(10,10);real(20,11);real(40,2.5);text(0,"ENDSEC");text(0,"EOF");return out;
+    }
 private slots:
+    void drawingFormatDetection() {
+        QTemporaryDir temp;
+        auto make=[&](QString name,QByteArray bytes){auto path=temp.filePath(name);QFile f(path);if(!f.open(QIODevice::WriteOnly)||f.write(bytes)!=bytes.size())return QString{};return path;};
+        auto ascii=make("中文.DXF","\xEF\xBB\xBF" "999\ncomment\n0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n");
+        auto binary=make("binary.dxf",binaryFixture(false));auto dwg=make("part.DWG","AC1032\nfixture");
+        auto stp=make("3d.StP","ISO-10303-21;\nHEADER;\n");auto step=make("3d.STEP","\xEF\xBB\xBF" "\nISO-10303-21;\nHEADER;\n");
+        QCOMPARE(io::detectDrawingFormat(ascii).format,io::DrawingFormat::AsciiDxf);QCOMPARE(io::detectDrawingFormat(binary).format,io::DrawingFormat::BinaryDxf);
+        QCOMPARE(io::detectDrawingFormat(dwg).format,io::DrawingFormat::Dwg);QCOMPARE(io::detectDrawingFormat(stp).format,io::DrawingFormat::Step);QCOMPARE(io::detectDrawingFormat(step).format,io::DrawingFormat::Step);
+        auto mismatch=make("wrong.dxf","AC1032\nfixture");auto mismatch2=make("wrong.step","0\nSECTION\n2\nENTITIES\n");auto empty=make("empty.dwg",{});auto unknown=make("invalid.stp","hello");auto ext=make("sample.txt","ISO-10303-21;");
+        QVERIFY_EXCEPTION_THROWN(io::detectDrawingFormat(mismatch),std::runtime_error);QVERIFY_EXCEPTION_THROWN(io::detectDrawingFormat(mismatch2),std::runtime_error);
+        QVERIFY_EXCEPTION_THROWN(io::detectDrawingFormat(empty),std::runtime_error);QVERIFY_EXCEPTION_THROWN(io::detectDrawingFormat(unknown),std::runtime_error);QVERIFY_EXCEPTION_THROWN(io::detectDrawingFormat(ext),std::runtime_error);
+        QVERIFY_EXCEPTION_THROWN(io::detectDrawingFormat(temp.filePath("missing.dxf")),std::runtime_error);
+        QByteArray longComments;for(int i=0;i<2000;++i)longComments+="999\ncomment\n";
+        longComments+="0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n";
+        auto longDxf=make("long-comments.dxf",longComments);
+        QCOMPARE(io::detectDrawingFormat(longDxf).format,io::DrawingFormat::AsciiDxf);
+        QCOMPARE(io::DwgAdapter::open(longDxf,{}).entities.size(),0);
+        QVERIFY_EXCEPTION_THROWN(io::DwgAdapter::open(mismatch,{}),std::runtime_error);
+        auto overBudget=make("leading-comments.dxf",QByteArray(4*1024*1024+1,' '));
+        try{io::detectDrawingFormat(overBudget);QFAIL("oversized prefix must be rejected");}catch(const std::exception& e){QVERIFY(QString::fromUtf8(e.what()).contains("4 MiB"));}
+    }
+    void binaryDxfOpenAndSafeConversion() {
+        for(bool r12:{false,true}){
+            auto bytes=binaryFixture(r12);auto document=io::DxfAdapter::parse(bytes);QCOMPARE(document.entities.size(),2);QVERIFY(document.warnings.first().contains("二进制 DXF"));
+            bool line=false,circle=false;for(const auto& e:document.entities){if(e.kind==Kind::Line){line=true;QCOMPARE(e.points[0],QPointF(1.25,-2.5));QCOMPARE(e.points[1],QPointF(7.5,3.25));}if(e.kind==Kind::Circle){circle=true;QCOMPARE(e.radius,2.5);}}QVERIFY(line&&circle);
+            auto ascii=io::DxfAdapter::serialize(document);QVERIFY(!ascii.startsWith("AutoCAD Binary DXF"));QCOMPARE(io::DxfAdapter::parse(ascii).entities.size(),2);
+            auto truncated=bytes.left(bytes.size()-8);QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::parse(truncated),std::runtime_error);
+            io::DxfReadOptions limited;limited.maxTags=2;QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::parse(bytes,limited),std::runtime_error);
+            limited={};limited.cancelled=[] {return true;};QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::parse(bytes,limited),std::runtime_error);
+            QTemporaryDir tmp;auto path=tmp.filePath("binary.dxf");QFile original(path);QVERIFY(original.open(QIODevice::WriteOnly));QCOMPARE(original.write(bytes),bytes.size());original.close();
+            auto opened=io::DxfAdapter::read(path);QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::write(opened,path),std::runtime_error);io::DxfAdapter::write(opened,tmp.filePath("copy.dxf"));
+            QVERIFY(original.open(QIODevice::ReadOnly));QCOMPARE(original.readAll(),bytes);
+        }
+        auto bom=QByteArray("\xEF\xBB\xBF")+QByteArray("0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n");auto d=io::DxfAdapter::parse(bom);QVERIFY(d.entities.isEmpty());QVERIFY(io::DxfAdapter::parse(io::DxfAdapter::serialize(d)).entities.isEmpty());
+    }
+    void saveRejectsExternalModificationBeforeCommit() {
+        QTemporaryDir temp;auto path=temp.filePath("drawing.dxf");
+        auto original=io::DxfAdapter::serialize(Document::demo());QFile file(path);QVERIFY(file.open(QIODevice::WriteOnly));QCOMPARE(file.write(original),original.size());file.close();
+        auto document=io::DxfAdapter::read(path);const QByteArray external("external modification");
+        bool checked=false;
+        auto conflict=[&]{checked=true;QFile change(path);if(!change.open(QIODevice::WriteOnly)||change.write(external)!=external.size())throw std::runtime_error("test setup failed");change.close();throw std::runtime_error("external conflict");};
+        QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::write(document,path,conflict),std::runtime_error);QVERIFY(checked);
+        QVERIFY(file.open(QIODevice::ReadOnly));QCOMPARE(file.readAll(),external);
+    }
+    void patternedHatchShowsBoundaryWithoutEngineeringUse() {
+        QByteArray input="0\nSECTION\n2\nENTITIES\n0\nHATCH\n8\n0\n70\n0\n75\n1\n91\n1\n92\n7\n72\n0\n73\n1\n93\n4\n10\n0\n20\n0\n10\n10\n20\n0\n10\n10\n20\n10\n10\n0\n20\n10\n97\n0\n0\nENDSEC\n0\nEOF\n";
+        auto d=io::DxfAdapter::parse(input);QCOMPARE(d.entities.size(),1);auto e=d.entities.begin().value();QVERIFY(e.readOnly);QCOMPARE(e.kind,Kind::Polyline);QVERIFY(e.closed);QCOMPARE(e.points.size(),4);
+        bool warning=false;for(const auto& text:d.warnings)if(text.contains("仅显示闭合边界"))warning=true;QVERIFY(warning);
+        QVERIFY(engineering::pads({e},20,20).isEmpty());QVERIFY(engineering::duplicates({e,e}).isEmpty());QVERIFY(io::DxfAdapter::serialize(d).contains("0\nHATCH\n"));
+    }
+    void dwgFallsBackToReaderWithoutCompanion() {
+        ConverterEnvironment environment;QTemporaryDir temp;auto converter=QCoreApplication::applicationDirPath()+"/fake_oda_converter.exe";
+        qputenv("CAD_LIBREDWG_READER",(QCoreApplication::applicationDirPath()+"/fake_dwg_reader.exe").toUtf8());
+        auto path=temp.filePath("fallback.dwg");QFile file(path);QVERIFY(file.open(QIODevice::WriteOnly));file.write("AC1032\nFAIL_ODA_OK_READER");file.close();
+        auto d=io::DwgAdapter::open(path,converter);QCOMPARE(d.entities.size(),1);QVERIFY(d.warnings.first().contains("LibreDWG"));
+        bool reported=false;for(const auto& warning:d.warnings)if(warning.contains("ODA")&&warning.contains("失败"))reported=true;QVERIFY(reported);
+        QVERIFY(file.open(QIODevice::ReadOnly));QCOMPARE(file.readAll(),QByteArray("AC1032\nFAIL_ODA_OK_READER"));
+        file.close();QVERIFY(file.open(QIODevice::WriteOnly));file.write("AC1032\nFAIL");file.close();
+        try{io::DwgAdapter::open(path,converter);QFAIL("Both readers must fail explicitly");}catch(const std::exception& e){auto error=QString::fromUtf8(e.what());QVERIFY(error.contains("ODA"));QVERIFY(error.contains("LibreDWG"));}
+    }
+    void stableAreaEllipseAndProtectedFiles() {
+        Entity square;square.kind=Kind::Polyline;square.closed=true;square.points={{1e9,1e9},{1e9+1,1e9},{1e9+1,1e9+1},{1e9,1e9+1}};
+        QCOMPARE(square.area(),1.);
+        Entity circle;circle.kind=Kind::Circle;circle.points={{0,100}};circle.radius=1;
+        Entity ellipse;ellipse.kind=Kind::Ellipse;ellipse.closed=true;ellipse.points={{0,0},{10,0}};ellipse.ratio=0.5;
+        auto gap=measure::gap(circle,ellipse);QVERIFY(gap);QVERIFY(std::abs(gap->edgeDistance-94.)<0.02);
+        Entity inner;inner.kind=Kind::Circle;inner.points={{0,0}};inner.radius=10;inner.start=123;
+        QCOMPARE(inner.outline().first(),QPointF(10,0));
+        Entity wide;wide.kind=Kind::Polyline;wide.points={{0,0},{10,0}};wide.constantWidth=5;
+        QVERIFY_EXCEPTION_THROWN(edit::explode(wide),std::runtime_error);
+        QCOMPARE(Document::mmPerUnit(2),304.8);QVERIFY(!std::isfinite(Document::mmPerUnit(999)));
+        QTemporaryDir temp;auto source=temp.filePath("original.dxf");QFile file(source);QVERIFY(file.open(QIODevice::WriteOnly));file.write("original");file.close();
+        Document generated;generated.protectedSourcePaths={source};QVERIFY(io::sameFile(source,source));
+        QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::write(generated,source),std::runtime_error);
+        QVERIFY(file.open(QIODevice::ReadOnly));QCOMPARE(file.readAll(),QByteArray("original"));
+#ifdef Q_OS_WIN
+        auto alias=temp.filePath("alias-hardlink.dxf");QProcess link;link.start("cmd.exe",{"/c","mklink","/H",QDir::toNativeSeparators(alias),QDir::toNativeSeparators(source)});QVERIFY(link.waitForFinished(5000));QCOMPARE(link.exitCode(),0);
+#else
+        auto alias=temp.filePath("alias.dxf");QVERIFY(QFile::link(source,alias));
+#endif
+        QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::write(generated,alias),std::runtime_error);
+    }
+    void outlinePointBudgetIsCheckedBeforeExpansion() {
+        Entity curve;curve.kind=Kind::Polyline;
+        for(int i=0;i<60000;++i){curve.points.append({double(i),double(i%2)});curve.bulges.append(1.);}
+        geo::TessellationStatus status;auto outline=curve.outline(0.001,&status,20001);QVERIFY(outline.isEmpty());QVERIFY(status.budgetExceeded);
+        auto bounds=curve.bounds();QVERIFY(bounds.width()>50000);QVERIFY(bounds.height()>0);
+    }
     void legacyMifTextDecodingForSelectionBounds() {
         auto source=QByteArray("0\nSECTION\n2\nENTITIES\n0\nMTEXT\n10\n0\n20\n0\n40\n3\n1\n\\M+19356\\M+192C3\\M+19056\n0\nENDSEC\n0\nEOF\n");
         auto d=io::DxfAdapter::parse(source);QCOMPARE(d.entities.size(),1);auto text=d.entities.begin().value().text;
@@ -433,6 +535,9 @@ private slots:
         auto d=io::DwgAdapter::open(input,stub);QCOMPARE(d.entities.size(),26);QCOMPARE(d.path,input);
         QVERIFY(!d.title.contains("副本"));io::DwgAdapter::save(d,output,stub);
         QCOMPARE(io::DwgAdapter::open(output,stub).entities.size(),26);
+        QFile prior(output);QVERIFY(prior.open(QIODevice::ReadOnly));auto priorBytes=prior.readAll();prior.close();bool checked=false;
+        QVERIFY_EXCEPTION_THROWN(io::DwgAdapter::save(d,output,stub,[&]{checked=true;throw std::runtime_error("external conflict");}),std::runtime_error);
+        QVERIFY(checked);QVERIFY(prior.open(QIODevice::ReadOnly));QCOMPARE(prior.readAll(),priorBytes);prior.close();
         QFile source(input);QVERIFY(source.open(QIODevice::WriteOnly));source.write("AC1032\nFAIL");source.close();
         io::DxfAdapter::write(Document::demo(),temp.filePath("中文图纸[版本02.dxf"));
         try {io::DwgAdapter::open(input,stub);QFAIL("converter failure must not silently open companion");}
@@ -470,6 +575,24 @@ private slots:
         QVERIFY_EXCEPTION_THROWN(io::DwgAdapter::open(path,{},options),std::runtime_error);
         QVERIFY(timer.elapsed()<3000);
         write("AC9999\n");QVERIFY_EXCEPTION_THROWN(io::DwgAdapter::version(path),std::runtime_error);
+    }
+    void dwgInspectionAndConversionSafety() {
+        ConverterEnvironment environment;QTemporaryDir temp;auto converter=QCoreApplication::applicationDirPath()+"/fake_oda_converter.exe";
+        auto input=temp.filePath("input.dwg"),output=temp.filePath("output.dxf");QFile file(input);
+        auto put=[&](const QByteArray& bytes){QVERIFY(file.open(QIODevice::WriteOnly));QCOMPARE(file.write(bytes),bytes.size());file.close();};
+        put("AC1032\n"+io::DxfAdapter::serialize(Document::demo()));
+        auto report=io::DwgAdapter::inspect(input,converter);QVERIFY(report.contains("AC1032"));QVERIFY(report.contains("ODA"));QVERIFY(report.contains("不等于"));
+        QVERIFY_EXCEPTION_THROWN(io::DwgAdapter::inspect(temp.filePath("missing.dwg"),converter),std::runtime_error);
+        QVERIFY_EXCEPTION_THROWN(io::DwgAdapter::convert(input,input,converter),std::runtime_error);
+        QFile target(output);QVERIFY(target.open(QIODevice::WriteOnly));target.write("keep");target.close();
+        QVERIFY_EXCEPTION_THROWN(io::DwgAdapter::convert(input,output,converter,{},20),std::runtime_error);
+        QVERIFY(target.open(QIODevice::ReadOnly));QCOMPARE(target.readAll(),QByteArray("keep"));target.close();
+        put("AC1032\nWAIT");QElapsedTimer timer;timer.start();QVERIFY_EXCEPTION_THROWN(io::DwgAdapter::convert(input,output,converter,[&]{return timer.elapsed()>200;}),std::runtime_error);QVERIFY(timer.elapsed()<3000);
+        QVERIFY(target.open(QIODevice::ReadOnly));QCOMPARE(target.readAll(),QByteArray("keep"));target.close();
+        auto sourceDxf=temp.filePath("bad.dxf"),targetDwg=temp.filePath("protected.dwg");QFile bad(sourceDxf);QVERIFY(bad.open(QIODevice::WriteOnly));bad.write("BAD_DWG");bad.close();
+        QFile existing(targetDwg);QVERIFY(existing.open(QIODevice::WriteOnly));existing.write("preserve");existing.close();
+        QVERIFY_EXCEPTION_THROWN(io::DwgAdapter::convert(sourceDxf,targetDwg,converter),std::runtime_error);
+        QVERIFY(existing.open(QIODevice::ReadOnly));QCOMPARE(existing.readAll(),QByteArray("preserve"));
     }
     void largeDocument() {
         QElapsedTimer timer;timer.start();Document d;

@@ -14,13 +14,16 @@ struct DxfReadOptions {
     int maxBlockDepth=32;
     std::function<bool()> cancelled;
 };
-// Native ASCII DXF adapter. Unsupported records retain their original tag values.
+// Native ASCII and binary DXF input. Binary DXF is normalised to an ASCII
+// working copy; file-based reads protect the original from overwrite.
 class DxfAdapter {
 public:
     static Document read(const QString& path,const DxfReadOptions& options={});
     static Document parse(const QByteArray& bytes,const DxfReadOptions& options={});
     static QByteArray serialize(const Document& document);
-    static void write(const Document& document,const QString& path);
+    // beforeCommit can reject a stale destination after serialization and before
+    // atomic replacement. It must throw on conflict.
+    static void write(const Document& document,const QString& path,const std::function<void()>& beforeCommit={});
     static bool sourceLayerInUse(const Document& document,const QString& layer);
 };
 }

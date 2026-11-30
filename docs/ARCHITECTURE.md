@@ -83,6 +83,12 @@ QtConcurrent 线程池执行 DXF/DWG 读写和工程检查，QFutureWatcher 在�
 
 ## 工程分析
 
+### 四级拼版扩展
+
+`Panelization` 管理 PCS→SET（规则阵列或独立位置），`PanelNesting` 提供有限180°配对及单块补位。`FpcMaterialPlanner` 处理 SET→WPNL，`WorkPanelPlanner` 校验阻抗条占位、贯通中裁槽位、同来源A/B SET、WPNL规格与 WPNL→大料开料。中裁优先复用现有间隙，必要时由 `breakGrid` 生成加宽间隙的预留网格；槽带必须把单元分成两侧且不与 SET / 阻抗条相交。WPNL与原材料尺寸、数量口径独立；旧CSV的Panel/大料列保留兼容名并标注WPNL，新增阻抗条与中裁列。拖动在鼠标释放后原子校验并提交/回退。参数模板覆盖整个拼版窗口（含 SET 页参数、折断边、独立 PCS 位置和规格表），但不含 PCS 几何。
+
+A/B不是多料号支持，仅同一PCS来源的SET快照。完整SET出货按A/B分别取整后求和。阻抗条、白油块、裁切参考线只提供几何辅助，不构成阻抗结构、光绘或直刀工艺验证；V-Cut、邮票孔、NFP、模拟退火、多料号未开发。
+
 ### 专用拼版
 
 `engineering/FpcMaterialPlanner` 提供软板二级规划：已验证PCS→SET有限候选搜索、SET→材料工作区网格/双分区混排、可区分的面积口径、PCS/整SET良率取整与最小材料张数。0.3.0 起材料页作为 `ui/PanelizationDialog` 内的 `MaterialPlanSection` 维护，不再有独立 `FpcMaterialDialog`；当前 SET 自动作为基准，QtConcurrent 中搜索、取消/预算约束，修改输入会使结果失效，CSV/PDF报告和材料图使用同一计算结果。自动搜索不承诺全局最优，不加入硬板规则，详见 `PANELIZATION.md`。

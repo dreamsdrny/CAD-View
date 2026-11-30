@@ -8,7 +8,7 @@ namespace cad::measure {
 namespace {
 bool linearKind(Kind kind) {return kind==Kind::Line||kind==Kind::Polyline||kind==Kind::Rectangle;}
 bool roundKind(Kind kind) {return kind==Kind::Circle||kind==Kind::Arc;}
-geo::Arc asArc(const Entity& e) {return {e.points[0],e.radius,e.start,e.kind==Kind::Circle?360:e.sweep};}
+geo::Arc asArc(const Entity& e) {return {e.points[0],e.radius,e.kind==Kind::Circle?0:e.start,e.kind==Kind::Circle?360:e.sweep};}
 
 struct Segment { QPointF a,b; std::optional<geo::Arc> arc; };
 QVector<Segment> segmentsOf(const Entity& e) {
@@ -45,25 +45,13 @@ bool perpendicularApproach(QPointF onSegment,QPointF other,QPointF a,QPointF b) 
     double norm=std::max(std::hypot(v.x(),v.y()),geo::epsilon);
     return std::abs(QPointF::dotProduct(dir,v))<=1e-6*span*norm;
 }
-void decimate(QVector<QPointF>& points,int cap) {
-    if(points.size()<=cap) return;
-    QVector<QPointF> reduced;
-    qsizetype step=(points.size()+cap-1)/cap;
-    for(qsizetype i=0;i<points.size();i+=step) reduced.append(points[i]);
-    if(reduced.last()!=points.last()) reduced.append(points.last());
-    points=std::move(reduced);
-}
 std::optional<geo::Closest> outlineClosest(const Entity& x,const Entity& y) {
     auto extract=[&](const Entity& e) {
-        for(double tolerance:{0.005,0.05,0.5}) {
-            geo::TessellationStatus status;
-            auto points=e.outline(tolerance,&status);
-            if(!status.budgetExceeded) {decimate(points,400);return points;}
-        }
-        return QVector<QPointF>{};
+        geo::TessellationStatus status;auto points=e.outline(0.005,&status);
+        return status.budgetExceeded?QVector<QPointF>{}:points;
     };
     auto px=extract(x),py=extract(y);
-    if(px.size()<2||py.size()<2) return std::nullopt;
+    if(px.size()<2||py.size()<2||qint64(px.size()-1)*(py.size()-1)>1000000) return std::nullopt;
     geo::Closest best{std::numeric_limits<double>::infinity(),{},{}};
     for(qsizetype i=1;i<px.size();++i) for(qsizetype j=1;j<py.size();++j) {
         if(auto c=geo::closestSegments(px[i-1],px[i],py[j-1],py[j]))
@@ -76,7 +64,7 @@ std::optional<geo::Closest> outlineClosest(const Entity& x,const Entity& y) {
 bool measurable(const Entity& e) {
     switch(e.kind) {
     case Kind::Line:case Kind::Polyline:case Kind::Rectangle:case Kind::Circle:case Kind::Arc:
-        return e.points.size()>=2||e.kind==Kind::Circle||e.kind==Kind::Arc;
+        return (e.kind==Kind::Circle||e.kind==Kind::Arc)?!e.points.isEmpty()&&std::isfinite(e.radius)&&e.radius>0:e.points.size()>=2;
     case Kind::Ellipse: return e.points.size()>=2;
     default: return false;
     }
@@ -95,12 +83,14 @@ std::optional<Gap> gap(const Entity& first,const Entity& second) {
     }
     // Arc/circle to linear: exact arc-outline-to-centerline distance, width-aware
     // when the approach is perpendicular to a trace segment.
-    if(roundKind(first.kind)||roundKind(second.kind)) {
+    if((roundKind(first.kind)&&linearKind(second.kind))||(roundKind(second.kind)&&linearKind(first.kind))) {
         const Entity& roundE=roundKind(first.kind)?first:second;
         const Entity& linE=roundKind(first.kind)?second:first;
         bool roundIsSecond=roundKind(second.kind);
         auto arc=asArc(roundE);
+        if(linE.points.size()>1000000)return std::nullopt;
         auto segments=segmentsOf(linE);
+        if(segments.size()>1000000)return std::nullopt;
         std::optional<geo::Closest> best;
         Segment winner{};
         for(const auto& seg:segments) {
@@ -125,7 +115,9 @@ std::optional<Gap> gap(const Entity& first,const Entity& second) {
     // Linear to linear: exact centerline-to-centerline distance; edge distance
     // subtracts half trace widths wherever the approach is perpendicular.
     if(linearKind(first.kind)&&linearKind(second.kind)) {
+        if(qint64(first.points.size())*second.points.size()>10000000)return std::nullopt;
         auto xs=segmentsOf(first),ys=segmentsOf(second);
+        if(qint64(xs.size())*ys.size()>10000000)return std::nullopt;
         std::optional<geo::Closest> best;
         Segment winnerFirst{},winnerSecond{};
         for(const auto& x:xs) for(const auto& y:ys) {

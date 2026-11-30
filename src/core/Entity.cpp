@@ -21,10 +21,10 @@ double Entity::maximumWidth() const {
     if(constantWidth>0)return constantWidth;
     double width=0;for(auto w:widths)width=std::max({width,w.first,w.second});return width;
 }
-QVector<QPointF> Entity::outline(double tolerance,geo::TessellationStatus* status) const {
+QVector<QPointF> Entity::outline(double tolerance,geo::TessellationStatus* status,qsizetype maxPoints) const {
     if(status)*status={};
     if(points.isEmpty()) return {};
-    if(kind==Kind::Circle||kind==Kind::Arc) return geo::arcPoints({points[0],radius,start,kind==Kind::Circle?360:sweep},tolerance,status);
+    if(kind==Kind::Circle||kind==Kind::Arc) return geo::arcPoints({points[0],radius,kind==Kind::Circle?0:start,kind==Kind::Circle?360:sweep},tolerance,status);
     if(kind==Kind::Ellipse && points.size()==2) {
         auto c=points[0], m=points[1];
         double r=geo::length({},m), end=closed?start+2*geo::pi:sweep;
@@ -36,12 +36,16 @@ QVector<QPointF> Entity::outline(double tolerance,geo::TessellationStatus* statu
         } return result;
     }
     if(kind==Kind::Polyline||kind==Kind::Rectangle) {
+        const qsizetype maxOutlinePoints=std::max(qsizetype(1),maxPoints);
         QVector<QPointF> result;
         qsizetype count=closed?points.size():points.size()-1;
         for(qsizetype i=0;i<count;++i) {
             auto arc=geo::bulgeArc(points[i],points[(i+1)%points.size()],bulges.value(i));
-            if(arc) { geo::TessellationStatus part;auto pts=geo::arcPoints(*arc,tolerance,&part);if(status){status->maxError=std::max(status->maxError,part.maxError);status->budgetExceeded|=part.budgetExceeded;}pts.removeLast(); result+=pts; }
-            else result.append(points[i]);
+            if(arc) { int segments=0;auto part=geo::tessellationStatus(arc->radius,arc->sweep*geo::pi/180,tolerance,2,8192,segments);
+                if(status){status->maxError=std::max(status->maxError,part.maxError);status->budgetExceeded|=part.budgetExceeded;}
+                if(result.size()+segments>maxOutlinePoints-1){if(status)status->budgetExceeded=true;return {};}
+                auto pts=geo::arcPoints(*arc,tolerance);pts.removeLast();result+=pts; }
+            else {if(result.size()>=maxOutlinePoints-1){if(status)status->budgetExceeded=true;return {};}result.append(points[i]);}
         }
         result.append(closed?points.first():points.last());
         return result;
@@ -85,7 +89,15 @@ QRectF Entity::bounds() const {
         return geo::bounds(extrema);
     }
     double margin=maximumWidth()/2+0.005;
-    return geo::bounds(outline()).adjusted(-margin,-margin,margin,margin);
+    geo::TessellationStatus status;auto sampled=outline(0.005,&status);
+    if(sampled.isEmpty()&&status.budgetExceeded){
+        // Conservative geometric bounds without constructing a huge tessellation.
+        QVector<QPointF> extrema=points;
+        for(qsizetype i=0,n=closed?points.size():points.size()-1;i<n;++i)if(auto arc=geo::bulgeArc(points[i],points[(i+1)%points.size()],bulges.value(i)))
+            for(double a:{0.,90.,180.,270.})if(geo::angleOnArc(a,arc->start,arc->sweep))extrema.append(geo::arcPointAt(*arc,a));
+        return geo::bounds(extrema).adjusted(-margin,-margin,margin,margin);
+    }
+    return geo::bounds(sampled).adjusted(-margin,-margin,margin,margin);
 }
 double Entity::length() const {
     if(kind==Kind::Hatch||kind==Kind::SplinePreview)return 0;
@@ -105,11 +117,11 @@ double Entity::area() const {
     if(kind==Kind::Circle) return std::isfinite(radius)?geo::pi*radius*radius:0;
     if(kind==Kind::Ellipse && closed && points.size()>=2) return geo::pi*QPointF::dotProduct(points[1],points[1])*ratio;
     if(!closed) return 0;
-    double a=geo::signedArea(points);
+    long double a=geo::signedArea(points);const auto origin=points.isEmpty()?QPointF{}:points.first();
     for(qsizetype i=0;i<points.size();++i) {
-        auto arc=geo::bulgeArc(points[i],points[(i+1)%points.size()],bulges.value(i));
-        if(arc) { double t=arc->sweep*geo::pi/180; a+=arc->radius*arc->radius*(t-std::sin(t))/2; }
-    } return std::abs(a);
+        auto arc=geo::bulgeArc(points[i]-origin,points[(i+1)%points.size()]-origin,bulges.value(i));
+        if(arc) { long double t=arc->sweep*geo::pi/180; a+=(long double)arc->radius*arc->radius*(t-std::sin(t))/2; }
+    } return double(std::abs(a));
 }
 QVector<QPair<QPointF,QString>> Entity::snapPoints() const {
     QVector<QPair<QPointF,QString>> result;

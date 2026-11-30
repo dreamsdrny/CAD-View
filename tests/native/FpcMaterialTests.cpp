@@ -1,4 +1,5 @@
 #include "engineering/FpcMaterialPlanner.h"
+#include "engineering/PanelModePlanner.h"
 #include "core/ContourOperations.h"
 #include "io/DxfAdapter.h"
 #include <QtTest>
@@ -11,11 +12,93 @@ class FpcMaterialTests : public QObject {
     Q_OBJECT
     Entity pcs() const {Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{65.3,0},{65.3,14.4},{48,14.4},{48,22.9},{36,22.9},{36,12.1},{0,12.1}};return e;}
 private slots:
+    void modeComparisonChecksGeometryAndMaterialOutput() {
+        Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{100,200},{112,200},{112,209},{138.841,209},{138.841,218},{112,218},{112,227.524},{100,227.524}};
+        Entity slot;slot.kind=Kind::Polyline;slot.closed=true;slot.points={{102,202},{106,202},{106,206},{102,206}};
+        panel::Options o;o.fixedPanel=true;o.panelWidth=110;o.panelHeight=65;o.rails=false;o.automaticBridges=false;o.innerContours={slot};o.minimumGap=0.2;
+        fpc::Material m;m.width=250;m.height=150;m.left=m.right=m.top=m.bottom=5;m.gapX=m.gapY=2;m.availablePanels=3;m.order=100;m.yieldPercent=90;m.delivery=fpc::Delivery::Pieces;
+        panel::NestSettings limits;limits.quarterTurn=false;limits.maxChecks=30000;limits.maxMilliseconds=5000;
+        auto compared=panel::compareModes(e,o,m,panel::LayoutStrategy::CompareAll,limits);QVERIFY(!compared.cancelled);QCOMPARE(compared.candidates.size(),4);
+        for(int i=0;i<compared.candidates.size();++i){const auto& c=compared.candidates[i];QCOMPARE(int(c.strategy),i);if(!c.valid)continue;
+            QVERIFY(c.material);const auto& x=c.material->metrics;QCOMPARE(c.result.pcs.size(),c.material->set.units);QCOMPARE(x.piecesPerPanel,x.setsPerPanel*c.result.pcs.size());
+            QVERIFY(std::abs(x.setPanelUtilization-100.*x.setsPerPanel*110*65/(250.*150))<1e-8);
+            QCOMPARE(x.availableShipment,qint64(std::floor(x.piecesPerPanel*3*0.9+1e-9)));QVERIFY(x.expectedShipment>=m.order);
+            auto detailed=fpc::drawing(m,*c.material,true);int copies=0;for(const auto& item:detailed.entities)if(item.layer=="WPNL_SET_SLOT")++copies;QCOMPARE(qint64(copies),x.piecesPerPanel);
+            auto check=panel::generate(e,c.options,true);QCOMPARE(check.pcs.size(),c.result.pcs.size());}
+        auto cancelled=panel::compareModes(e,o,m,panel::LayoutStrategy::CompareAll,limits,[]{return true;});QVERIFY(cancelled.cancelled);QVERIFY(cancelled.candidates.isEmpty());
+        auto noFit=m;noFit.width=noFit.height=20;auto one=panel::compareModes(e,o,noFit,panel::LayoutStrategy::Regular,limits);QVERIFY(one.candidates.first().valid);QVERIFY(!one.candidates.first().material);
+        auto bad=m;bad.yieldPercent=0;QVERIFY_EXCEPTION_THROWN(panel::compareModes(e,o,bad,panel::LayoutStrategy::CompareAll,limits),std::runtime_error);
+    }
+    void detailedWpnlRetainsRoundedFramesAndAux() {
+        Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};
+        panel::Options o;o.fixedPanel=true;o.panelWidth=80;o.panelHeight=50;o.rows=o.columns=1;o.rails=false;o.automaticBridges=false;o.frameRadius=2;
+        o.aux={{panel::AuxFeature::Kind::ToolingHole,{3,3},1},{panel::AuxFeature::Kind::Fiducial,{77,47},0.5},{panel::AuxFeature::Kind::MarkSquare,{10,40},4.5}};
+        auto set=fpc::fromPanel("aux",panel::generate(e,o,false),o);fpc::Material m;m.width=200;m.height=180;
+        auto schemes=fpc::compare(m,{set});QVERIFY(!schemes.isEmpty());bool rotated=false;
+        for(const auto& scheme:schemes){auto d=fpc::drawing(m,scheme,true);int frames=0,tooling=0,fiducials=0,marks=0;
+            for(const auto& x:d.entities){if(x.layer=="FPC_SET"){++frames;QCOMPARE(x.points.size(),8);QCOMPARE(x.bulges.size(),8);}if(x.layer=="WPNL_SET_TOOLING")++tooling;if(x.layer=="WPNL_SET_FIDUCIAL")++fiducials;if(x.layer=="WPNL_SET_MARK")++marks;}
+            QCOMPARE(qint64(frames),scheme.metrics.setsPerPanel);QCOMPARE(tooling,frames);QCOMPARE(fiducials,frames);QCOMPARE(marks,frames);
+            for(const auto& p:scheme.layout.placements){rotated|=p.rotation!=0;QPointF pos=o.aux[0].position;if(p.rotation==90)pos={set.height-pos.y(),pos.x()};
+                else if(p.rotation==180)pos={set.width-pos.x(),set.height-pos.y()};else if(p.rotation==270)pos={pos.y(),set.width-pos.x()};
+                pos+=p.box.topLeft();bool found=false;
+                for(const auto& x:d.entities)if(x.layer=="WPNL_SET_TOOLING"&&geo::length(x.points[0],pos)<1e-8)found=true;
+                QVERIFY(found);}
+            auto reload=io::DxfAdapter::parse(io::DxfAdapter::serialize(d));QCOMPARE(reload.entities.size(),d.entities.size());}
+        QVERIFY(rotated);
+    }
+    void wpnlCouponsMixedSetsAndCutting() {
+        fpc::Material m;m.width=200;m.height=150;m.left=m.right=m.top=m.bottom=5;m.gapX=m.gapY=2;m.coupon={true,true,80,8,2,2};m.order=100;
+        fpc::SetSpec s;s.width=60;s.height=40;s.units=4;s.unitArea=100;auto schemes=fpc::compare(m,{s});QVERIFY(!schemes.isEmpty());for(const auto& scheme:schemes){QCOMPARE(scheme.layout.coupons.size(),2);fpc::validateScheme(m,scheme);auto d=fpc::drawing(m,scheme);int coupons=0;for(const auto& e:d.entities)if(e.layer=="WPNL_COUPON"&&e.kind==Kind::Polyline)++coupons;QCOMPARE(coupons,2);}
+        auto bad=schemes.first();bad.layout.coupons[0].moveTopLeft(bad.layout.placements.first().box.topLeft());QVERIFY_EXCEPTION_THROWN(fpc::calculateScheme(m,bad),std::runtime_error);
+        fpc::Stock stock;stock.width=500;stock.height=400;auto cut=fpc::cutStock(stock,m.width,m.height);QVERIFY(!cut.panels.isEmpty());QVERIFY(cut.utilization<=100);auto output=fpc::cuttingDrawing(stock,m,schemes.first());int panels=0;for(const auto& e:output.entities)if(e.layer.startsWith("CUT_WPNL"))++panels;QCOMPARE(panels,cut.panels.size());
+        panel::Options o;o.rows=o.columns=1;auto a=fpc::fromPanel("A",panel::generate(pcs(),o,false),o);o.columns=2;auto b=fpc::fromPanel("B",panel::generate(pcs(),o,false),o);m.coupon.enabled=false;m.width=300;m.height=250;m.delivery=fpc::Delivery::CompleteSets;auto mixed=fpc::compareAB(m,a,b);QVERIFY(!mixed.isEmpty());for(const auto& scheme:mixed){QVERIFY(scheme.alternative);qint64 count=0;for(const auto& p:scheme.layout.placements)count+=p.variant?b.units:a.units;QCOMPARE(count,scheme.metrics.piecesPerPanel);fpc::validateScheme(m,scheme);QVERIFY(scheme.metrics.expectedShipment>=m.order);}
+        auto mixedCsv=fpc::csv(m,mixed);QVERIFY(mixedCsv.contains("B每SETPCS"));
+        auto other=b;other.source.points[0]+=QPointF(1,0);QVERIFY_EXCEPTION_THROWN(fpc::compareAB(m,a,other),std::runtime_error);
+        m.staggered=true;m.alternateRows=true;auto rows=fpc::pack(m,a.width,a.height);bool stagger=false,alternate=false;for(const auto& l:rows){stagger|=l.method.contains("错位");alternate|=l.method.contains("交替");fpc::validateLayout(m,a,l);}QVERIFY(stagger&&alternate);
+    }
+    void wpnlBreaksReserveGapsAndRejectImpossible() {
+        fpc::Material m;m.width=200;m.height=150;m.left=m.right=m.top=m.bottom=5;m.gapX=m.gapY=2;m.allowRotate=false;m.mixedOrientations=false;
+        fpc::SetSpec s;s.width=60;s.height=40;s.units=4;s.unitArea=100;
+        m.breaks={true,4,1,0};auto schemes=fpc::compare(m,{s});QVERIFY(!schemes.isEmpty());bool horizontal=false;
+        for(const auto& scheme:schemes){
+            auto lines=fpc::findBreaks(m,scheme.layout);QCOMPARE(lines.size(),1);QVERIFY(lines.first().horizontal);horizontal=true;
+            QCOMPARE(fpc::breakPieceCount(m,scheme.layout),2);
+            // The 4 mm slot must sit entirely inside a gap, never cross a SET.
+            QRectF band(0,lines.first().coordinate-2,m.width,4);
+            bool below=false,above=false;
+            for(const auto& p:scheme.layout.placements){QVERIFY(!band.intersects(p.box));if(p.box.bottom()<=band.top()+1e-6)below=true;if(p.box.top()>=band.bottom()-1e-6)above=true;}
+            QVERIFY(below&&above);
+        }
+        QVERIFY(horizontal);
+        auto d=fpc::drawing(m,schemes.first());int bands=0,arrows=0;for(const auto& e:d.entities){if(e.layer=="WPNL_BREAK")++bands;if(e.layer=="WPNL_BREAK_DIM")++arrows;}QCOMPARE(bands,1);QCOMPARE(arrows,1);
+        auto reload=io::DxfAdapter::parse(io::DxfAdapter::serialize(d));bool widthKept=false;for(const auto& e:reload.entities)if(e.layer=="WPNL_BREAK"){widthKept=true;QVERIFY(e.maximumWidth()>3.99);}QVERIFY(widthKept);
+        m.breaks={true,4,1,1};auto both=fpc::compare(m,{s});QVERIFY(!both.isEmpty());for(const auto& scheme:both){QCOMPARE(fpc::findBreaks(m,scheme.layout).size(),2);QCOMPARE(fpc::breakPieceCount(m,scheme.layout),4);}
+        m.breaks={true,4,0,5};QVERIFY_EXCEPTION_THROWN(fpc::findBreaks(m,both.first().layout),std::runtime_error);
+        m.breaks={false,4,1,0};QVERIFY_EXCEPTION_THROWN(fpc::findBreaks(m,both.first().layout),std::runtime_error);
+        m.breaks={true,4,1,0};m.coupon={true,true,80,8,2,1};auto together=fpc::compare(m,{s});QVERIFY(!together.isEmpty());
+        for(const auto& scheme:together){QCOMPARE(scheme.layout.coupons.size(),1);QCOMPARE(fpc::findBreaks(m,scheme.layout).size(),1);}
+    }
+    void autoCountEnumerationAndWhiteOilRequireActualRail() {
+        fpc::Material m;m.width=100;m.height=80;m.allowRotate=false;m.mixedOrientations=false;Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{5,0},{5,4},{0,4}};
+        panel::Options o;o.rails=false;o.automaticBridges=false;o.left=o.right=o.top=o.bottom=1;
+        fpc::SearchOptions settings;settings.automaticCounts=true;settings.nested=false;settings.allowPcsQuarterTurn=false;settings.minPieces=settings.maxPieces=10;settings.maxRows=settings.maxColumns=1;auto found=fpc::search(m,e,o,settings);QVERIFY(!found.schemes.isEmpty());for(const auto& s:found.schemes)QCOMPARE(s.set.units,10);
+        auto set=fpc::fromPanel("rail",panel::generate(e,o,false),o);auto schemes=fpc::compare(m,{set});QVERIFY(!schemes.isEmpty());m.whiteOil=true;QVERIFY_EXCEPTION_THROWN(fpc::drawing(m,schemes.first()),std::runtime_error);
+        o.rails=true;o.railWidth=4.5;o.railClearance=2;o.left=o.right=o.top=o.bottom=6.5;set=fpc::fromPanel("wide rail",panel::generate(e,o,false),o);schemes=fpc::compare(m,{set});QVERIFY(!schemes.isEmpty());auto d=fpc::drawing(m,schemes.first());int marks=0;for(const auto& x:d.entities)if(x.layer=="SET_WHITE_OIL"){++marks;QCOMPARE(x.area(),20.25);}QCOMPARE(qint64(marks),schemes.first().metrics.setsPerPanel);
+    }
+    void independentNestedSetDetailedMaterialPreservesPlacements() {
+        Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{12,0},{12,9},{38.841,9},{38.841,18},{12,18},{12,27.524},{0,27.524}};
+        panel::Options o;o.fixedPanel=true;o.panelWidth=110;o.panelHeight=65;o.rails=false;o.automaticBridges=false;
+        panel::NestSettings settings;settings.quarterTurn=false;auto nested=panel::nest(e,o,settings);QVERIFY(nested.pieces>0);
+        auto panel=panel::generate(e,nested.options,false);auto set=fpc::fromPanel("nested",panel,nested.options);QCOMPARE(set.units,nested.pieces);QVERIFY(set.options.independent);
+        fpc::Material m;m.width=150;m.height=250;m.order=123;m.availablePanels=4;m.yieldPercent=95;m.delivery=fpc::Delivery::CompleteSets;
+        auto schemes=fpc::compare(m,{set});QVERIFY(!schemes.isEmpty());for(const auto& scheme:schemes){auto d=fpc::drawing(m,scheme,true);int count=0;for(const auto& item:d.entities)if(item.layer=="FPC_PCS"){++count;QVERIFY(std::abs(item.area()-e.area())<1e-6);}QCOMPARE(qint64(count),scheme.metrics.piecesPerPanel);QCOMPARE(scheme.metrics.expectedShipment%set.units,qint64(0));auto reload=io::DxfAdapter::parse(io::DxfAdapter::serialize(d));QCOMPARE(reload.entities.size(),d.entities.size());}
+    }
     void exactGridMarginsAndNoOverlap() {
         fpc::Material m;m.width=200;m.height=150;m.left=m.right=m.top=m.bottom=5;m.gapX=m.gapY=2;m.allowRotate=false;
         fpc::SetSpec s;s.width=60;s.height=40;s.units=4;s.unitArea=100;
         auto layouts=fpc::pack(m,s.width,s.height);QCOMPARE(layouts.size(),1);QCOMPARE(layouts.first().placements.size(),9);
         auto x=fpc::calculate(m,s,layouts.first());QCOMPARE(x.setsPerPanel,qint64(9));QCOMPARE(x.piecesPerPanel,qint64(36));QCOMPARE(x.setPanelUtilization,72.);QCOMPARE(x.pcsSetUtilization,100./6.);
+        QCOMPARE(x.pcsPanelUtilization,100.*100*36/(200.*150));QCOMPARE(x.pcsWorkUtilization,100.*100*36/(190.*140));
         auto bad=layouts.first();bad.placements[1].box.translate(-20,0);QVERIFY_EXCEPTION_THROWN(fpc::calculate(m,s,bad),std::runtime_error);
         bad=layouts.first();bad.placements[0].box.translate(-10,0);QVERIFY_EXCEPTION_THROWN(fpc::calculate(m,s,bad),std::runtime_error);
         m.left=200;QVERIFY_EXCEPTION_THROWN(fpc::pack(m,60,40),std::runtime_error);

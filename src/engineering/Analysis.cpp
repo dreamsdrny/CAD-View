@@ -29,6 +29,7 @@ double boundaryGap(const Entity& a,const Entity& b) {
         return low>circle.radius?low-circle.radius:circle.radius-high;
     }
     geo::TessellationStatus sa,sb;auto pa=a.outline(0.005,&sa),pb=b.outline(0.005,&sb);if(sa.budgetExceeded||sb.budgetExceeded)throw std::runtime_error(("曲线离散超过预算，实际最大弦高误差："+value(std::max(sa.maxError,sb.maxError),9)).toUtf8().constData());double minimum=std::numeric_limits<double>::infinity();
+    if(pa.size()>1&&pb.size()>1&&qint64(pa.size()-1)*qint64(pb.size()-1)>10000000)throw std::runtime_error("间距检查超过几何比较预算，请缩小范围或简化轮廓。");
     for(qsizetype i=1;i<pa.size();++i)for(qsizetype j=1;j<pb.size();++j) {
         minimum=std::min(minimum,geo::segmentGap(pa[i-1],pa[i],pb[j-1],pb[j]));if(minimum<geo::epsilon)return 0;
     }return minimum;
@@ -54,7 +55,7 @@ QVector<Finding> board(const Entity& e,const QString& unit) {
             {"周长 = "+value(e.length())+" "+unit,{e.id},e.length()}};
 }
 QVector<Finding> clearances(const QVector<Entity>& entities,double minimum) {
-    Document d;for(const auto& e:entities)if(e.kind!=Kind::Text&&e.kind!=Kind::Dimension&&e.kind!=Kind::Hatch&&e.kind!=Kind::SplinePreview){d.layers.insert(e.layer,Layer{e.layer});d.load(e);}
+    Document d;for(const auto& e:entities)if(!e.readOnly&&e.kind!=Kind::Text&&e.kind!=Kind::Dimension&&e.kind!=Kind::Hatch&&e.kind!=Kind::SplinePreview){d.layers.insert(e.layer,Layer{e.layer});d.load(e);}
     SpatialIndex index;index.rebuild(d);QVector<Finding> result;
     for(const auto& a:d.entities)for(auto id:index.query(a.bounds().adjusted(-minimum,-minimum,minimum,minimum))) {
         if(id<=a.id)continue;
@@ -69,13 +70,13 @@ QVector<Finding> edges(const Entity& board,const QVector<Entity>& entities,doubl
     if(!board.isClosed())throw std::runtime_error("板框必须闭合。");
     geo::TessellationStatus boardStatus;QVector<QPointF> boardOutline;if(board.kind!=Kind::Circle){boardOutline=board.outline(0.005,&boardStatus);if(boardStatus.budgetExceeded)throw std::runtime_error(("曲线离散超过预算，实际误差上界："+value(boardStatus.maxError,9)).toUtf8().constData());}
     QVector<Finding> result;
-    for(const auto& e:entities)if(e.id!=board.id&&e.kind!=Kind::Text&&e.kind!=Kind::Dimension&&e.kind!=Kind::Hatch&&e.kind!=Kind::SplinePreview) {
+    for(const auto& e:entities)if(!e.readOnly&&e.id!=board.id&&e.kind!=Kind::Text&&e.kind!=Kind::Dimension&&e.kind!=Kind::Hatch&&e.kind!=Kind::SplinePreview) {
         double gap=boundaryGap(board,e);geo::TessellationStatus status;auto outline=e.outline(0.005,&status);if(status.budgetExceeded)throw std::runtime_error(("曲线离散超过预算，实际误差上界："+value(status.maxError,9)).toUtf8().constData());bool in=true;for(auto p:outline)if(!(board.kind==Kind::Circle?geo::length(board.points[0],p)<board.radius:insideOutline(p,boardOutline))){in=false;break;}
         if(!in||gap<minimum)result.append({in?QString("距板边 %1 < %2").arg(value(gap),value(minimum)):QString("板框外对象"),{board.id,e.id},gap});
     }return result;
 }
 QVector<Finding> pads(const QVector<Entity>& entities,double width,double height) {
-    QVector<Finding> result;for(const auto& e:entities)if(e.isClosed()&&e.kind!=Kind::SplinePreview) {
+    QVector<Finding> result;for(const auto& e:entities)if(!e.readOnly&&e.isClosed()&&e.kind!=Kind::SplinePreview) {
         double w=e.bounds().width(),h=e.bounds().height();
         if(e.kind==Kind::Circle)w=h=e.radius*2;
         if(e.kind==Kind::Rectangle&&e.points.size()>=3){w=geo::length(e.points[0],e.points[1]);h=geo::length(e.points[1],e.points[2]);}
@@ -85,7 +86,7 @@ QVector<Finding> pads(const QVector<Entity>& entities,double width,double height
 QVector<Finding> duplicates(const QVector<Entity>& entities) {
     QHash<QString,QSet<EntityId>> groups;
     for(const auto& e:entities) {
-        if(e.kind!=Kind::Line&&e.kind!=Kind::Circle&&e.kind!=Kind::Polyline&&e.kind!=Kind::Rectangle)continue;
+        if(e.readOnly||(e.kind!=Kind::Line&&e.kind!=Kind::Circle&&e.kind!=Kind::Polyline&&e.kind!=Kind::Rectangle))continue;
         auto exact=[](double n){return QString::number(n==0?0:n,'g',17);};
         auto pos=[&](QPointF p){return exact(p.x())+","+exact(p.y());};QString key;
         if(e.kind==Kind::Line){auto a=pos(e.points[0]),b=pos(e.points[1]);key="L:"+(a<b?a+":"+b:b+":"+a);}

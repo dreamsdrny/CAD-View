@@ -1,11 +1,15 @@
 #pragma once
 #include "engineering/FpcMaterialPlanner.h"
 #include "engineering/Panelization.h"
+#include "engineering/PanelModePlanner.h"
 #include <QDialog>
 #include <functional>
 #include <optional>
+#include <atomic>
+#include <memory>
+#include <QFutureWatcher>
 
-class QComboBox;class QSpinBox;class QDoubleSpinBox;class QCheckBox;class QLabel;class QTableWidget;class QPushButton;class QTabWidget;class QTimer;
+class QTabWidget;class QTimer;class QPushButton;class QLabel;class QTableWidget;class QComboBox;class QSpinBox;class QDoubleSpinBox;class QCheckBox;
 namespace cad::ui {
 class CadCanvas;
 class MaterialPlanSection;
@@ -20,35 +24,76 @@ public:
     std::function<void(Document)> onDrawing;
     // Test / automation hook: material report export without a file dialog.
     void saveMaterialReport(QString path,bool pdf=false);
+    void savePlanningTemplate(QString path);
+    void loadPlanningTemplate(QString path);
+    void applyReferenceLayout(QString path,double maxShapeDeviation=0);
 protected:
     void reject() override;
 private:
     Document original_;
     QString converter_;
+    QStringList referenceSources_;
     CadCanvas *sourceCanvas_,*preview_;
     MaterialPlanSection* material_=nullptr;
     QComboBox *contours_,*rotation_,*content_;
     QSpinBox *rows_,*columns_,*precision_;
     QCheckBox *fixed_,*fit_,*alternate_,*alternateColumns_,*pitch_,*rails_,*autoBridges_,*dimensions_,*reference_,*dxf_,*dwg_,*pdf_;
     QDoubleSpinBox *width_,*height_,*gapX_,*gapY_,*offset_,*minimum_,*left_,*right_,*bottom_,*top_,*railWidth_,*railClearance_,*bridgeWidth_,*tolerance_;
+    QDoubleSpinBox *frameRadius_=nullptr,*auxRadius_=nullptr,*auxInset_=nullptr;
     QTableWidget* bridges_;
+    QTableWidget* aux_=nullptr;
+    QCheckBox* auxAvoid_=nullptr;
+    QTableWidget* placements_=nullptr;
+    QComboBox* layoutMode_=nullptr;
+    QCheckBox *nestQuarter_=nullptr,*nestFill_=nullptr;
+    QCheckBox *innerSlots_=nullptr;
+    QPushButton* nest_=nullptr;
+    QComboBox* strategy_=nullptr;
+    QTableWidget* modeResults_=nullptr;
+    QPushButton *runModes_=nullptr,*applyMode_=nullptr;
+    QVector<engineering::panel::ModeCandidate> modeCandidates_;
+    QFutureWatcher<engineering::panel::ModeComparison> modeWatcher_;
+    bool applyingMode_=false;
     QLabel* status_;
     QPushButton* generate_;
     QTabWidget* tabs_;
+    QTabWidget* modes_;
+    QPushButton *zoomIn_,*zoomOut_,*zoomFit_,*fullscreen_;
     QTimer* previewTimer_;
     std::optional<Document> generated_;
     QVector<Entity> candidates_;
     std::optional<engineering::panel::Result> result_;
     bool refreshing_=false;
     bool automaticCandidates_=false;
+    bool optimizing_=false;
+    bool autoPairPresentation_=false;
+    bool pairSearch_=false;
+    bool pairResultReady_=false;
+    std::shared_ptr<std::atomic_bool> optimizeCancelled_;
+    QFutureWatcher<engineering::panel::OptimizeResult> optimizeWatcher_;
+    QPushButton *optimize_=nullptr,*cancelOptimize_=nullptr;
+    void startOptimize();
+    void startAutoPanel();
+    void startNest();
+    void startAlternatingRows();
+    void startModeComparison();
+    void invalidateModeComparison();
+    void previewModeCandidate();
+    void applyModeCandidate();
+    void cancelOptimizeAndWait();
     void confirmContour();
     void automaticPanel();
     void setCandidates(QVector<Entity> candidates);
     void regenerate();
     void updatePreview();
     void addBridge(engineering::panel::Bridge bridge);
+    void addAuxFeature(QPointF position,double size,int kind);
+    void addCornerAuxFeatures();
     void applyMaterial(const engineering::fpc::SetSpec& set);
     void exportFiles();
+    CadCanvas* activeCanvas() const;
+    void zoomActive(double factor);
+    void fitActive();
     engineering::panel::Options options() const;
 };
 }

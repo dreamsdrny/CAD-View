@@ -1,0 +1,8 @@
+STEP model reading uses Open CASCADE Technology (OCCT), copyright OPEN
+CASCADE SAS and contributors, version 7.8.1. OCCT is licensed under LGPL 2.1
+with the Open CASCADE exception. Source: https://github.com/Open-Cascade-SAS/OCCT/tree/V7_8_1
+The bundled cadquery-ocp bindings are copyright OCP contributors and licensed
+under Apache 2.0: https://github.com/CadQuery/OCP
+VTK libraries: https://vtk.org/ and https://gitlab.kitware.com/vtk/vtk
+The helper bundles a Python runtime using PyInstaller. See the associated
+license files and bundled library notices. The helper source is StepReader.py.txt.

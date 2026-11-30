@@ -23,12 +23,14 @@ public:
     QPointF screenAt(QPointF model) const;
     void synchronize();
     void fitDrawing();
+    void fitRegion(QRectF region);
     // Move the drawing on screen by a pixel delta. Positive X/Y move the
     // drawing right/down; arrow keys use this so the sheet follows the key.
     void panByPixels(QPointF delta);
     // Zoom around the mouse position when it is over the canvas, otherwise
     // around the viewport centre.
     void zoomBy(double factor);
+    double zoomScale() const {return scale_;}
     void setTool(Tool tool);
     void acceptPoint(QPointF point);
     void finish(bool closed=false);

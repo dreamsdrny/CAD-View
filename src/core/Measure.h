@@ -8,7 +8,8 @@ namespace cad::measure {
 //                    between arc centers; negative when not applicable.
 //   edgeDistance   : edge-to-edge distance (arc outlines, or width-aware
 //                    edges for traces). For arcs/circles this is exact.
-//   a, b           : marker points that realize edgeDistance.
+//   a, b           : marker points; ellipse distances use a 0.005 drawing-unit
+//                    outline tolerance and may be unavailable above budget.
 struct Gap {
     double centerDistance=-1;
     double edgeDistance=0;

@@ -224,3 +224,6 @@ __marimo__/
 out/
 CMakeUserPresets.json
 aqtinstall.log
+
+# Local packaged release binaries kept for manual testing (not source)
+CAD-test-software/

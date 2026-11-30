@@ -5,6 +5,7 @@
 #include <QSet>
 #include <QHash>
 #include <functional>
+#include <QPainterPathStroker>
 
 namespace cad::contour {
 namespace {
@@ -12,8 +13,8 @@ void fail(QString message) { throw std::runtime_error(message.toUtf8().constData
 struct Edge { QPointF a,b; double bulge=0; };
 QVector<QPointF> samples(const Entity& e,double tolerance) {
     geo::TessellationStatus status;
-    auto points=e.outline(tolerance,&status);
-    if(status.budgetExceeded)fail("轮廓曲线离散超过精度预算，请降低复杂度或调整公差。");
+    auto points=e.outline(tolerance,&status,20001);
+    if(status.budgetExceeded)fail("轮廓曲线离散超过精度或顶点预算，请降低复杂度或调整公差。");
     if(points.size()>20000)fail("单轮廓超过 20000 个离散顶点。");
     return points;
 }
@@ -25,7 +26,7 @@ QRectF bounds(const Entity& e) {
         extrema.append(geo::arcPointAt(arc,arc.start+arc.sweep));
         for(double a:{0.,90.,180.,270.})if(geo::angleOnArc(a,arc.start,arc.sweep))extrema.append(geo::arcPointAt(arc,a));
     };
-    if(e.kind==Kind::Circle||e.kind==Kind::Arc)arcBounds({e.points.value(0),e.radius,e.start,e.kind==Kind::Circle?360:e.sweep});
+    if(e.kind==Kind::Circle||e.kind==Kind::Arc)arcBounds({e.points.value(0),e.radius,e.kind==Kind::Circle?0:e.start,e.kind==Kind::Circle?360:e.sweep});
     else if(e.kind==Kind::Line)extrema=e.points;
     else if(e.kind==Kind::Polyline||e.kind==Kind::Rectangle) {
         extrema=e.points;
@@ -137,6 +138,36 @@ QPainterPath region(const Entity& e,double tolerance) {
     if(points.isEmpty())return path;
     path.moveTo(points.first());for(qsizetype i=1;i<points.size();++i)path.lineTo(points[i]);path.closeSubpath();
     return path;
+}
+QVector<Entity> previewOuterOffset(const Entity& e,double distance,double tolerance){
+    if(!std::isfinite(distance)||distance<=tolerance||distance>10)fail("预览偏置距离需大于公差且不超过 10 mm。");
+    validate(e,tolerance);auto pts=samples(e,tolerance);QPainterPath boundary;boundary.moveTo(pts.first());for(qsizetype i=1;i<pts.size();++i)boundary.lineTo(pts[i]);boundary.closeSubpath();
+    QPainterPathStroker stroke;stroke.setWidth(distance*2);stroke.setJoinStyle(Qt::RoundJoin);stroke.setCapStyle(Qt::RoundCap);stroke.setCurveThreshold(std::clamp(tolerance/distance,1e-5,0.01));
+    auto expanded=region(e,tolerance).united(stroke.createStroke(boundary)).simplified();auto contours=boundaries(expanded,tolerance);
+    if(contours.size()!=1)fail("预览偏置产生多个轮廓或孔洞，无法安全显示；请检查凹口或减小偏置。");
+    if(contours.first().area()<=e.area())fail("预览偏置结果无效。");
+    return contours;
+}
+QVector<Entity> previewOffsetMarkers(const Entity& e,const Entity& offset,double distance,double tolerance){
+    if(e.kind!=Kind::Polyline&&e.kind!=Kind::Rectangle)return {};
+    if(!e.closed||!offset.closed||distance<=tolerance||!std::isfinite(distance))fail("预览标记参数无效。");
+    auto boundary=offset.outline(tolerance,nullptr,20001);if(boundary.size()<3||boundary.size()>20001)fail("外偏置预览顶点超出预算。");
+    auto regionPath=region(e,tolerance);QVector<Entity> result;qint64 budget=0;
+    for(qsizetype i=0;i<e.points.size();++i){if(std::abs(e.bulges.value(i))>1e-12)continue;auto a=e.points[i],b=e.points[(i+1)%e.points.size()];double len=geo::length(a,b);
+        double half=std::min(1.,len/6);if(len<std::max(4.,4*distance)||half<=tolerance)continue;
+        auto tangent=(b-a)/len;QPointF normal(-tangent.y(),tangent.x());auto middle=(a+b)/2;
+        double probe=std::max(tolerance*4,std::min(distance*0.05,len*0.01));bool left=regionPath.contains(middle+normal*probe),right=regionPath.contains(middle-normal*probe);
+        if(left==right)continue;
+        if(left)normal=-normal;
+        QVector<Entity> pair;bool valid=true;
+        for(double sign:{-1.,1.}){auto start=middle+tangent*(sign*half);auto end=start+normal*(distance*1.25+tolerance*4);std::optional<QPointF> nearest;double best=std::numeric_limits<double>::infinity();
+            for(qsizetype j=1;j<boundary.size();++j){if(++budget>4000000)fail("外偏置短线预览超过计算预算。");auto hit=geo::intersection(start,end,boundary[j-1],boundary[j]);if(!hit)continue;double gap=geo::length(start,*hit);if(gap>tolerance&&gap<best){best=gap;nearest=hit;}}
+            if(!nearest||std::abs(best-distance)>std::max(tolerance*8,distance*0.02)){valid=false;break;}
+            Entity marker;marker.kind=Kind::Line;marker.points={start,*nearest};pair.append(marker);
+        }
+        if(valid)result+=pair;
+    }
+    return result;
 }
 QVector<Entity> detect(const QVector<Entity>& input,double tolerance) {
     if(!std::isfinite(tolerance)||tolerance<=0)fail("自动识别公差必须为正数。");

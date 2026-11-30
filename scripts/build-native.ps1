@@ -12,7 +12,9 @@ $env:PATH = "$CompilerRoot\bin;$QtRoot\bin;$root\.venv\Scripts;$env:PATH"
 $env:QT_QPA_PLATFORM_PLUGIN_PATH = "$QtRoot\plugins\platforms"
 $build = Join-Path $root 'build\native'
 if (-not (Test-Path -LiteralPath $root)) { throw 'Invalid project root.' }
-& $cmake -S $root -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$QtRoot" "-DCMAKE_CXX_COMPILER=$CompilerRoot/bin/g++.exe"
+$python = Join-Path $root '.venv\Scripts\python.exe'
+if (-not (Test-Path -LiteralPath $python)) { throw 'Project Python environment missing; STEP helper and integration tests require .venv.' }
+& $cmake -S $root -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$QtRoot" "-DCMAKE_CXX_COMPILER=$CompilerRoot/bin/g++.exe" "-DPython3_EXECUTABLE=$python"
 if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed.' }
 & $cmake --build $build --parallel 4
 if ($LASTEXITCODE -ne 0) { throw 'C++ build failed.' }
@@ -20,6 +22,7 @@ if ($LASTEXITCODE -ne 0) { throw 'C++ build failed.' }
 # executables with an isolated PATH, so they need the DLLs next to the binaries.
 $bin = Join-Path $build 'bin'
 & "$PSScriptRoot\prepare-dwg-reader.ps1" -Destination (Join-Path $bin 'tools\libredwg')
+& "$PSScriptRoot\prepare-step-reader.ps1" -Destination (Join-Path $bin 'tools\step-v2')
 & "$QtRoot\bin\windeployqt.exe" --release --compiler-runtime --no-translations --no-opengl-sw "$bin\CAD.exe"
 if ($LASTEXITCODE -ne 0) { throw 'Qt runtime deployment failed.' }
 if (-not $SkipTests) {

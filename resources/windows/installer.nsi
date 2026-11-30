@@ -12,6 +12,9 @@ Var Parameters
 !ifndef OUTPUT_FILE
     !error "OUTPUT_FILE must name the setup executable."
 !endif
+!ifndef UNINSTALL_MANIFEST
+    !error "UNINSTALL_MANIFEST must list the files installed by this package."
+!endif
 
 Name "CAD"
 OutFile "${OUTPUT_FILE}"
@@ -92,27 +95,8 @@ Section "Uninstall"
     Delete "$SMPROGRAMS\Qiao CAD\卸载 CAD.lnk"
     RMDir "$SMPROGRAMS\Qiao CAD"
     ${EndIf}
-    ; Remove only installed program files; keep any user-created drawings in the folder.
-    Delete "$INSTDIR\CAD.exe"
-    Delete "$INSTDIR\*.dll"
-    Delete "$INSTDIR\qt.conf"
-    RMDir /r "$INSTDIR\platforms"
-    RMDir /r "$INSTDIR\styles"
-    RMDir /r "$INSTDIR\imageformats"
-    RMDir /r "$INSTDIR\iconengines"
-    RMDir /r "$INSTDIR\generic"
-    RMDir /r "$INSTDIR\networkinformation"
-    RMDir /r "$INSTDIR\tls"
-    RMDir /r "$INSTDIR\translations"
-    RMDir /r "$INSTDIR\resources"
-    RMDir /r "$INSTDIR\licenses"
-    RMDir /r "$INSTDIR\tools"
-    RMDir /r "$INSTDIR\qml"
-    RMDir /r "$INSTDIR\sqldrivers"
-    RMDir /r "$INSTDIR\platforminputcontexts"
-    RMDir /r "$INSTDIR\platformthemes"
-    RMDir /r "$INSTDIR\egldeviceintegrations"
-    RMDir /r "$INSTDIR\docs"
+    ; Exact package files only. RMDir is nonrecursive and preserves user files.
+    !include "${UNINSTALL_MANIFEST}"
     Delete "$INSTDIR\Uninstall.exe"
     RMDir "$INSTDIR"
     ${If} $TestMode == 0

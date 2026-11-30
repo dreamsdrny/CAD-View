@@ -14,10 +14,13 @@ Unicode true
 !ifndef ICON_FILE
     !error "ICON_FILE must point to the generated application icon."
 !endif
+!ifndef PAYLOAD_HASH
+    !error "PAYLOAD_HASH must identify the complete staged payload."
+!endif
 
 Name "CAD ${VERSION}"
 OutFile "${OUTPUT_FILE}"
-InstallDir "$LOCALAPPDATA\Qiao\CAD-Portable\${VERSION}"
+InstallDir "$LOCALAPPDATA\Qiao\CAD-Portable\${VERSION}\${PAYLOAD_HASH}"
 RequestExecutionLevel user
 SilentInstall silent
 AutoCloseWindow true
@@ -48,14 +51,21 @@ Section "CAD Portable"
     FileOpen $0 "$INSTDIR\payload.version" r
     FileRead $0 $1
     FileClose $0
-    StrCmp $1 "${VERSION}" launch
+    StrCmp $1 "${PAYLOAD_HASH}" launch
 extract:
+    ClearErrors
     File /r "${INPUT_DIR}\*.*"
+    IfErrors extractionFailed
     FileOpen $0 "$INSTDIR\payload.version" w
-    FileWrite $0 "${VERSION}"
+    IfErrors extractionFailed
+    FileWrite $0 "${PAYLOAD_HASH}"
     FileClose $0
 launch:
     ; Forward drag-and-drop or command-line file paths to the real application.
     ExecWait '"$INSTDIR\CAD.exe" $Parameters' $0
     SetErrorLevel $0
+    Goto done
+extractionFailed:
+    SetErrorLevel 1
+done:
 SectionEnd
