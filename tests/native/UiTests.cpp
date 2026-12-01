@@ -241,13 +241,37 @@ private slots:
         QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::write(dialog.outputDocument(),path),std::runtime_error);
         auto screenshot=qEnvironmentVariable("CAD_TEST_PANEL_SCREEN_906");if(!screenshot.isEmpty()){QTest::qWait(300);QVERIFY(dialog.grab().save(screenshot));}
     }
+    void actual847EighteenPiecesUi() {
+        auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_847");if(path.isEmpty())QSKIP("Set CAD_TEST_PANEL_SOURCE_847");
+        PanelizationDialog dialog(io::DxfAdapter::read(path),{},{});dialog.show();QTest::qWait(100);
+        dialog.findChild<QCheckBox*>("panelSplineApprox")->setChecked(true);
+        QTRY_VERIFY(dialog.findChild<QComboBox*>("panelContourCandidates")->count()>=3);
+        dialog.findChild<QComboBox*>("panelAutoMode")->setCurrentIndex(1);dialog.findChild<QCheckBox*>("panelFixed")->setChecked(true);
+        dialog.findChild<QDoubleSpinBox*>("panelWidth")->setValue(250);dialog.findChild<QDoubleSpinBox*>("panelHeight")->setValue(152.982423);
+        dialog.findChild<QDoubleSpinBox*>("panelMinimumGap")->setValue(2);dialog.findChild<QCheckBox*>("panelRails")->setChecked(false);
+        dialog.findChild<QCheckBox*>("panelAutomaticBridges")->setChecked(false);dialog.findChild<QCheckBox*>("panelNestQuarter")->setChecked(false);
+        dialog.findChild<QDoubleSpinBox*>("panelFrameRadius")->setValue(2);
+        dialog.findChild<QSpinBox*>("panelTargetPieces")->setValue(18);
+        auto* tabs=dialog.findChild<QTabWidget*>("panelTabs");tabs->setCurrentIndex(1);
+        auto* button=dialog.findChild<QPushButton*>("panelAlternatingRows");QVERIFY(button->isVisible());button->click();
+        auto* cancel=dialog.findChild<QPushButton*>("panelOptimizeCancel");QVERIFY(cancel->isEnabled());QTRY_VERIFY_WITH_TIMEOUT(!cancel->isEnabled(),60000);
+        auto* status=dialog.findChild<QLabel*>("panelStatus");QVERIFY2(dialog.findChild<QPushButton*>("panelGenerate")->isEnabled(),qPrintable(status->text()));
+        auto output=dialog.outputDocument();int pcs=0,slotCount=0;for(const auto& e:output.entities){pcs+=e.layer=="PANEL_PCS";slotCount+=e.layer=="PANEL_SLOT";}
+        QVERIFY2(pcs>=18,qPrintable(status->text()));QCOMPARE(slotCount,pcs*2);
+        auto* preview=dialog.findChild<CadCanvas*>("panelPreviewCanvas");QTRY_VERIFY_WITH_TIMEOUT(!preview->document->entities.isEmpty(),5000);QTest::qWait(200);
+        auto prefix=qEnvironmentVariable("CAD_TEST_PANEL_OUT_847");if(!prefix.isEmpty()){io::DxfAdapter::write(output,prefix+"-18pcs-ui.dxf");QVERIFY(dialog.grab().save(prefix+"-18pcs-ui.png"));}
+    }
     void actual847SplineAndTenPiecesUi() {
         auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_847");if(path.isEmpty())QSKIP("Set CAD_TEST_PANEL_SOURCE_847");
         auto source=io::DxfAdapter::read(path);PanelizationDialog dialog(source,{},{});dialog.show();QTest::qWait(100);auto* contours=dialog.findChild<QComboBox*>("panelContourCandidates");
-        auto* spline=dialog.findChild<QCheckBox*>("panelSplineApprox");QVERIFY(spline);QVERIFY(!spline->isChecked());spline->setChecked(true);QTRY_VERIFY(contours->count()>=3);
+        // Opening the dialog must already recognise the real PCS outline: the
+        // splines are converted automatically instead of leaving only slots.
+        auto* spline=dialog.findChild<QCheckBox*>("panelSplineApprox");QVERIFY(spline);QVERIFY(spline->isChecked());QTRY_VERIFY(contours->count()>=3);
         QVERIFY2(contours->itemText(0).contains("15.217"),qPrintable(contours->itemText(0)));QVERIFY(contours->itemText(0).contains("样条近似"));
+        QVERIFY(contours->itemText(0).contains("外形候选"));
         dialog.findChild<QComboBox*>("panelAutoMode")->setCurrentIndex(1);dialog.findChild<QCheckBox*>("panelFixed")->setChecked(true);
         dialog.findChild<QDoubleSpinBox*>("panelWidth")->setValue(155);dialog.findChild<QDoubleSpinBox*>("panelHeight")->setValue(154);dialog.findChild<QDoubleSpinBox*>("panelMinimumGap")->setValue(2);
+        dialog.findChild<QSpinBox*>("panelTargetPieces")->setValue(10);
         dialog.findChild<QCheckBox*>("panelRails")->setChecked(false);dialog.findChild<QCheckBox*>("panelAutomaticBridges")->setChecked(false);
         auto* button=dialog.findChild<QPushButton*>("panelAutoSearch"),*cancel=dialog.findChild<QPushButton*>("panelOptimizeCancel");button->click();auto* status=dialog.findChild<QLabel*>("panelStatus");QVERIFY2(cancel->isEnabled(),qPrintable(status->text()));QTRY_VERIFY_WITH_TIMEOUT(!cancel->isEnabled(),60000);
         QVERIFY2(dialog.findChild<QPushButton*>("panelGenerate")->isEnabled(),qPrintable(status->text()));int pieces=0,slotCount=0;auto output=dialog.outputDocument();for(const auto& e:output.entities){pieces+=e.layer=="PANEL_PCS";slotCount+=e.layer=="PANEL_SLOT";}QVERIFY2(pieces==10,qPrintable(status->text()));QCOMPARE(slotCount,20);
@@ -256,6 +280,74 @@ private slots:
         prompted=false;allow=true;responder.start(10);dialog.accept();responder.stop();QVERIFY(prompted);QCOMPARE(dialog.result(),int(QDialog::Accepted));
         QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::write(dialog.outputDocument(),path),std::runtime_error);
         auto out=qEnvironmentVariable("CAD_TEST_PANEL_UI_OUT_847");if(!out.isEmpty())io::DxfAdapter::write(dialog.outputDocument(),out);
+    }
+    void actual847OuterContourNeedsNoManualOption() {
+        auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_847");if(path.isEmpty())QSKIP("Set CAD_TEST_PANEL_SOURCE_847");
+        auto source=io::DxfAdapter::read(path);PanelizationDialog dialog(source,{},{});dialog.show();QTest::qWait(100);
+        auto* contours=dialog.findChild<QComboBox*>("panelContourCandidates");auto* spline=dialog.findChild<QCheckBox*>("panelSplineApprox");
+        auto* generate=dialog.findChild<QPushButton*>("panelGenerate");auto* status=dialog.findChild<QLabel*>("panelStatus");
+        QVERIFY(spline->isChecked());
+        auto describe=[&]{QString text=QString("候选 %1 ｜ %2").arg(contours->count()).arg(QString(status->text()).replace(QLatin1String("\n")," / "));for(int i=0;i<contours->count();++i)text+=" ｜ "+contours->itemText(i);return text;};
+        auto outerFound=[&]{for(int i=0;i<contours->count();++i)if(contours->itemText(i).contains("15.217")&&contours->itemText(i).contains("外形候选"))return true;return false;};
+        for(int i=0;i<600&&contours->count()==0;++i)QTest::qWait(100);
+        QVERIFY2(contours->count()>0,qPrintable(describe()));
+        // Supplier drawings change over time, so assert the invariant instead of a
+        // fixed count: either the real outline is recognised, or the dialog must
+        // refuse to panelize and say the outline is incomplete. A slot may never be
+        // silently offered as the PCS.
+        if(outerFound())QTRY_VERIFY_WITH_TIMEOUT(generate->isEnabled(),60000);
+        else {QVERIFY2(!generate->isEnabled(),qPrintable(describe()));QVERIFY2(status->text().contains("外轮廓识别不完整"),qPrintable(describe()));}
+        // When the outline depends on splines, excluding them must never leave the
+        // remaining slots usable. A recovered polyline-only drawing has no splines.
+        bool usesSplines=false;for(int i=0;i<contours->count();++i)if(contours->itemText(i).contains("样条近似"))usesSplines=true;
+        if(usesSplines) {
+            spline->setChecked(false);for(int i=0;i<600&&contours->count()==0;++i)QTest::qWait(100);
+            QVERIFY2(!generate->isEnabled(),qPrintable(describe()));
+            QVERIFY2(status->text().contains("外轮廓识别不完整"),qPrintable(describe()));
+        }
+        auto screenshot=qEnvironmentVariable("CAD_TEST_PANEL_SCREEN_847");if(!screenshot.isEmpty()){QTest::qWait(200);QVERIFY(dialog.grab().save(screenshot));}
+    }
+    // Deterministic stand-in for the supplier drawing: an outline that only closes
+    // through two SPLINE edges, plus one internal slot loop.
+    void splineOutlineClosesOuterContourByDefault() {
+        QTemporaryDir dir;QVERIFY(dir.isValid());auto path=dir.filePath("spline-board.dxf");
+        auto bezier=[](double x1,double y1,double cx,double cy,double x2,double y2) {
+            return QString("0\nSPLINE\n70\n8\n71\n2\n72\n6\n73\n3\n40\n0\n40\n0\n40\n0\n40\n1\n40\n1\n40\n1\n"
+                "10\n%1\n20\n%2\n30\n0\n10\n%3\n20\n%4\n30\n0\n10\n%5\n20\n%6\n30\n0\n").arg(x1).arg(y1).arg(cx).arg(cy).arg(x2).arg(y2);
+        };
+        auto line=[](double x1,double y1,double x2,double y2) {
+            return QString("0\nLINE\n10\n%1\n20\n%2\n30\n0\n11\n%3\n21\n%4\n31\n0\n").arg(x1).arg(y1).arg(x2).arg(y2);
+        };
+        QString body="0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1024\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n";
+        body+=bezier(0,0,5,20,0,40)+line(0,40,20,40)+bezier(20,40,25,20,20,0)+line(20,0,0,0);
+        body+=line(8,8,12,8)+line(12,8,12,12)+line(12,12,8,12)+line(8,12,8,8);
+        body+="0\nENDSEC\n0\nEOF\n";
+        QByteArray content=body.toUtf8();
+        QFile file(path);QVERIFY(file.open(QIODevice::WriteOnly));QCOMPARE(file.write(content),content.size());file.close();
+        auto source=io::DxfAdapter::read(path);PanelizationDialog dialog(source,{},{});dialog.show();
+        auto* contours=dialog.findChild<QComboBox*>("panelContourCandidates");auto* spline=dialog.findChild<QCheckBox*>("panelSplineApprox");
+        auto* generate=dialog.findChild<QPushButton*>("panelGenerate");auto* status=dialog.findChild<QLabel*>("panelStatus");
+        QVERIFY(spline->isChecked());
+        auto describe=[&]{QString text=QString("候选 %1 ｜ %2").arg(contours->count()).arg(QString(status->text()).replace(QLatin1String("\n")," / "));for(int i=0;i<contours->count();++i)text+=" ｜ "+contours->itemText(i);return text;};
+        QTRY_VERIFY_WITH_TIMEOUT(contours->count()>=2,20000);
+        // A clamped quadratic Bezier reaches half of its control-point bulge, so
+        // the true outline is 22.5 × 40 mm even though the hull spans 25 mm.
+        QVERIFY2(contours->itemText(0).contains("22.500000")&&contours->itemText(0).contains("40.000000")&&contours->itemText(0).contains("外形候选")&&contours->itemText(0).contains("样条近似"),qPrintable(describe()));
+        QVERIFY2(contours->itemText(1).contains("4.000000")&&contours->itemText(1).contains("内部槽候选"),qPrintable(describe()));
+        QTRY_VERIFY_WITH_TIMEOUT(generate->isEnabled(),20000);
+        spline->setChecked(false);QTRY_VERIFY_WITH_TIMEOUT(!generate->isEnabled(),20000);
+        QVERIFY2(status->text().contains("外轮廓识别不完整"),qPrintable(describe()));
+        spline->setChecked(true);QTRY_VERIFY_WITH_TIMEOUT(generate->isEnabled(),20000);
+        QVERIFY2(contours->itemText(0).contains("22.500000"),qPrintable(describe()));
+        // The outline must still be usable for a real panel run.
+        dialog.findChild<QComboBox*>("panelAutoMode")->setCurrentIndex(1);dialog.findChild<QCheckBox*>("panelFixed")->setChecked(true);
+        dialog.findChild<QDoubleSpinBox*>("panelWidth")->setValue(60);dialog.findChild<QDoubleSpinBox*>("panelHeight")->setValue(50);
+        dialog.findChild<QDoubleSpinBox*>("panelMinimumGap")->setValue(2);dialog.findChild<QCheckBox*>("panelRails")->setChecked(false);
+        dialog.findChild<QCheckBox*>("panelAutomaticBridges")->setChecked(false);
+        auto* search=dialog.findChild<QPushButton*>("panelAutoSearch");search->click();
+        auto* cancel=dialog.findChild<QPushButton*>("panelOptimizeCancel");QTRY_VERIFY_WITH_TIMEOUT(!cancel->isEnabled(),60000);
+        int pieces=0,slotCount=0;for(const auto& e:dialog.outputDocument().entities){pieces+=e.layer=="PANEL_PCS";slotCount+=e.layer=="PANEL_SLOT";}
+        QVERIFY2(pieces>=2,qPrintable(status->text()));QCOMPARE(slotCount,pieces);
     }
     void actual895PairPreviewWithoutReference() {
         auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_895");if(path.isEmpty())QSKIP("Set CAD_TEST_PANEL_SOURCE_895");
@@ -1211,6 +1303,36 @@ private slots:
         QVERIFY(canvas.rect().contains(screen.toAlignedRect()));
         QImage image(800,600,QImage::Format_ARGB32);image.fill(Qt::white);QPainter painter(&image);canvas.renderDocument(painter,image.rect());painter.end();
         QVERIFY(!image.isNull());
+    }
+    void labelSizePositionDragAndDeleteKeyboardUndo() {
+        MainWindow window(false);auto* c=window.canvas();Entity e;e.kind=Kind::Dimension;e.points={{0,0},{30,0},{15,8}};e.text="<>";c->document->load(e);c->synchronize();
+        window.show();QTest::qWait(30);c->fitDrawing();auto original=c->document->entities.begin().value();c->selectIds({original.id});
+        bool controls=false;QTimer::singleShot(0,[&]{auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+            auto* h=dialog->findChild<QDoubleSpinBox*>("textHeightInput");auto* x=dialog->findChild<QDoubleSpinBox*>("textPositionX");auto* y=dialog->findChild<QDoubleSpinBox*>("textPositionY");
+            controls=h&&x&&y;if(controls){h->setValue(1);x->setValue(6);y->setValue(12);}dialog->accept();});
+        window.findChild<QAction*>("editTextAction")->trigger();QVERIFY(controls);auto changed=c->document->entities.value(original.id);QCOMPARE(changed.height,1.);QCOMPARE(changed.points[3],QPointF(6,12));
+        c->setFocus();QTest::keyClick(c,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(c->document->entities.value(original.id),original);
+        QTest::keyClick(c,Qt::Key_Y,Qt::ControlModifier);QCOMPARE(c->document->entities.value(original.id),changed);
+        auto label=dimension::graphics(changed,c->document->units).last();auto start=c->screenAt(CadCanvas::pathFor(label).boundingRect().center()).toPoint();auto end=start+QPoint(35,-22);
+        QTest::mousePress(c,Qt::LeftButton,Qt::NoModifier,start);QTest::mouseMove(c,end);QTest::mouseRelease(c,Qt::LeftButton,Qt::NoModifier,end);
+        auto dragged=c->document->entities.value(original.id);QVERIFY(dragged.points[3]!=changed.points[3]);QCOMPARE(dragged.points.mid(0,3),original.points);
+        QTest::keyClick(c,Qt::Key_Delete);QVERIFY(c->document->entities.isEmpty());QTest::keyClick(c,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(c->document->entities.value(original.id),dragged);
+        // Standalone canvases (including the panel source copy) need no main-window action.
+        CadCanvas standalone(std::make_shared<Document>(*c->document));standalone.selectIds({original.id});standalone.deleteSelection();
+        QTest::keyClick(&standalone,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(standalone.document->entities.value(original.id),dragged);
+        c->document->markSaved();
+    }
+    void externalLabelMoveAndPanelCleanupUndoShortcut() {
+        auto document=std::make_shared<Document>(io::DxfAdapter::parse(editableDimensionFixture()));CadCanvas canvas(document);Entity label;
+        for(const auto& e:document->entities)if(!e.dimensionTextKey.isEmpty()){label=e;break;}
+        QVERIFY(label.id);canvas.selectIds({label.id});canvas.setTool(Tool::Move);QCOMPARE(canvas.tool(),Tool::Move);
+        canvas.acceptPoint({0,0});canvas.acceptPoint({4,5});QCOMPARE(document->entities.value(label.id).points.first(),label.points.first()+QPointF(4,5));
+        QTest::keyClick(&canvas,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(document->entities.value(label.id),label);
+        PanelizationDialog dialog(Document::demo(),{},{});dialog.show();QTest::qWait(50);
+        auto* source=dialog.findChild<CadCanvas*>("panelSourceCanvas");auto count=source->document->entities.size();source->selectIds({source->document->entities.begin().key()});
+        auto* remove=dialog.findChild<QPushButton*>("panelDeleteSource");QTest::mouseClick(remove,Qt::LeftButton);QVERIFY(source->document->entities.size()<count);
+        // Button focus must not send Ctrl+Z to the underlying main document.
+        remove->setFocus();QTest::keyClick(remove,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(source->document->entities.size(),count);
     }
     void dimensionTextDoubleClickEditAndUndo() {
         auto source=editableDimensionFixture();source.replace("0\nDIMENSION\n5\n12", "0\nDIMENSION\n67\n1\n5\n12");

@@ -127,6 +127,23 @@ private slots:
         QVERIFY2(!text.contains("\\M+"),qPrintable(text));QCOMPARE(text.size(),3);
         QVERIFY(io::DxfAdapter::serialize(d).contains("\\M+19356")); // untouched source remains verbatim
     }
+    void dimensionHeightPositionAndMoveRoundTrip() {
+        Document d;Entity e;e.kind=Kind::Dimension;e.points={{0,0},{30,0},{15,8}};e.text="<>";d.load(e);auto original=d.entities.begin().value();
+        QVERIFY(d.editText(original.id,"<>%%P0.1",1.25,{5,12}));auto changed=d.entities.value(original.id);
+        QCOMPARE(changed.height,1.25);QCOMPARE(changed.points[3],QPointF(5,12));
+        auto saved=io::DxfAdapter::parse(io::DxfAdapter::serialize(d));auto read=saved.entities.begin().value();QCOMPARE(read.height,1.25);QCOMPARE(read.points,changed.points);
+        QVERIFY(d.undo());QCOMPARE(d.entities.value(original.id),original);QVERIFY(d.redo());
+        auto external=io::DxfAdapter::parse(editableDimensionFixture());Entity label;
+        for(const auto& t:external.entities)if(!t.dimensionTextKey.isEmpty()){label=t;break;}
+        QVERIFY(label.id);QVERIFY(external.editText(label.id,"<>%%P0.05",1.5,label.points.first()+QPointF(7,9)));
+        auto edited=io::DxfAdapter::parse(io::DxfAdapter::serialize(external));int moved=0,unchanged=0;
+        for(const auto& t:edited.entities)if(!t.dimensionTextKey.isEmpty()) {if(t.height==1.5){++moved;QCOMPARE(t.points.first(),label.points.first()+QPointF(7,9));}else{++unchanged;QCOMPARE(t.height,label.height);}}
+        QCOMPARE(moved,1);QCOMPARE(unchanged,1);QVERIFY(external.moveEntities({label.id},{3,4}));
+        QVERIFY(external.undo());QVERIFY(external.undo());QCOMPARE(external.entities.value(label.id),label);
+        // Locked labels must reject both size edits and Move.
+        auto layers=external.layers;layers[label.layer].locked=true;external.changeLayers("lock",layers);
+        QVERIFY(!external.moveEntities({label.id},{1,0}));QVERIFY(!external.editText(label.id,"<>",2,{0,0}));
+    }
     void deleteReadOnlySourceInstancesAndUndo() {
         auto d=io::DxfAdapter::parse(editableDimensionFixture());Entity label;
         for(const auto& e:d.entities)if(!e.dimensionTextKey.isEmpty()){label=e;break;}
@@ -365,7 +382,7 @@ private slots:
         reread=io::DxfAdapter::parse(io::DxfAdapter::serialize(d));bool found=false;
         for(const auto& e:reread.entities)if(e.text==QString::fromUtf8("119.80±0.15")){found=true;QVERIFY(reread.editText(e.id,"<>%%P0.05"));}
         QVERIFY(found);
-        auto before=d.entities.value(label.id),after=before;after.translate({1,0});d.commit("illegal",{before},{after});
+        auto before=d.entities.value(label.id),after=before;after.rotation+=15;d.commit("illegal",{before},{after});
         QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::serialize(d),std::runtime_error);
     }
     void repeatedSaveKeepsHandseedStable() {

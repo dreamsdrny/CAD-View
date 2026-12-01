@@ -1,5 +1,7 @@
 #include "Document.h"
+#include "DimensionLayout.h"
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace cad {
@@ -57,7 +59,14 @@ bool Document::textEditable(EntityId id) const {
     return l.visible&&!l.locked&&((!e.readOnly&&(e.kind==Kind::Text||e.kind==Kind::Dimension))||!e.dimensionTextKey.isEmpty());
 }
 bool Document::editText(EntityId id,QString text) {
+    if(!textEditable(id))return false;
+    const auto e=entities.value(id);
+    auto position=e.kind==Kind::Dimension?dimension::graphics(e,units).last().points.first():e.points.value(0);
+    return editText(id,std::move(text),e.height,position);
+}
+bool Document::editText(EntityId id,QString text,double height,QPointF position) {
     if(!textEditable(id)||text.contains('\n')||text.contains('\r')||text.size()>20000)return false;
+    if(!std::isfinite(height)||height<=0||height>1e6||!geo::finite(position)||std::abs(position.x())>1e9||std::abs(position.y())>1e9)return false;
     auto before=entities.value(id),after=before;
     if(!before.dimensionTextKey.isEmpty()) {
         // This editor accepts single-line content, not MTEXT formatting commands.
@@ -67,7 +76,21 @@ bool Document::editText(EntityId id,QString text) {
         after.dimensionTextOverride=text;after.text=text;
         after.text.replace("<>",before.dimensionAutoText);
     } else after.text=text;
+    after.height=height;
+    if(after.kind==Kind::Dimension) {
+        // Keep automatic positioning until the user actually moves the label.
+        auto original=dimension::graphics(before,units).last().points.first();
+        if(position!=original){after.points.resize(4);after.points[3]=position;}
+    } else after.points[0]=position;
     commit("编辑文字 / 标注",{before},{after});return true;
+}
+bool Document::moveEntities(const QSet<EntityId>& ids,QPointF delta) {
+    if(!geo::finite(delta))return false;
+    QVector<Entity> before,after;
+    for(const auto& e:selected(ids))if(editable(e.id)||textEditable(e.id)) {
+        auto moved=e;moved.translate(delta);before.append(e);after.append(moved);
+    }
+    return !commit("移动",before,after).isEmpty();
 }
 QVector<Entity> Document::selected(const QSet<EntityId>& ids,bool editableOnly) const {
     QVector<Entity> result;
@@ -100,7 +123,11 @@ bool Document::deleteEntities(const QSet<EntityId>& ids) {
 }
 QRectF Document::bounds(bool visibleOnly) const {
     QVector<QPointF> extrema;
-    for(const auto& e:entities) if(!visibleOnly||layers.value(e.layer).visible) {auto b=e.bounds();extrema+={b.topLeft(),b.bottomRight()};}
+    for(const auto& e:entities) if(!visibleOnly||layers.value(e.layer).visible) {
+        auto b=e.bounds();
+        if(e.kind==Kind::Dimension)for(const auto& part:dimension::graphics(e,units))b=b.united(part.bounds());
+        extrema+={b.topLeft(),b.bottomRight()};
+    }
     return extrema.isEmpty()?QRectF(-50,-35,100,70):geo::bounds(extrema);
 }
 QString Document::unitName() const {

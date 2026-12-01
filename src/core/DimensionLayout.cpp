@@ -27,6 +27,7 @@ QVector<Entity> graphics(const Entity& e,int units) {
         auto center=(aa+bb)/2+normal*(h*0.9);
         text.translate(center-text.bounds().center());
     }
+    if(e.points.size()>3)text.points={e.points[3]};
     result.append(text);return result;
 }
 }

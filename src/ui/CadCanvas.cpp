@@ -50,13 +50,11 @@ QPainterPath CadCanvas::pathFor(const Entity& e, const Document* document) {
     }
     if(e.kind==Kind::Text)return text::path(e);
     if(e.kind==Kind::Dimension) {
-        if(e.dimensionFormat==1){for(const auto& part:dimension::graphics(e,document?document->units:4))path.addPath(pathFor(part,document));return path;}
-        auto a=e.points[0],b=e.points[1],c=e.points[2],delta=c-geo::project(c,a,b,false),aa=a+delta,bb=b+delta;
-        auto line=[&](QPointF p,QPointF q){path.moveTo(p);path.lineTo(q);};line(a,aa);line(b,bb);line(aa,bb);
-        double len=geo::length(a,b);if(len>geo::epsilon){auto u=(b-a)/len;double size=std::min(1.,len/10);
-            for(auto p:{aa,bb})for(double side:{-1.,1.})line(p,p+u*((p==aa?1:-1)*size)+QPointF(-u.y(),u.x())*(side*size/3));}
-        double h=e.height>geo::epsilon?e.height:std::clamp(len*0.1,0.3,3.0);
-        Entity label;label.kind=Kind::Text;label.points={(aa+bb)/2+QPointF(0,h*0.4)};label.text=e.text;label.text.replace("<>",document?document->dualLength(len):value(len,3));label.height=h;path.addPath(pathFor(label));return path;
+        for(auto part:dimension::graphics(e,document?document->units:4)) {
+            if(!document&&e.dimensionFormat==0&&part.kind==Kind::Text){part.text=e.text;part.text.replace("<>",value(geo::length(e.points[0],e.points[1]),3));}
+            path.addPath(pathFor(part,document));
+        }
+        return path;
     }
     if(e.kind==Kind::Circle){path.addEllipse(e.points[0],e.radius,e.radius);return path;}
     if(e.maximumWidth()>0) {
@@ -152,8 +150,9 @@ QString CadCanvas::toolName(Tool tool) {
     case Tool::Dimension:return "对齐标注";case Tool::Zoom:return "框选缩放";}return {};
 }
 void CadCanvas::setTool(Tool tool) {
-    if((tool==Tool::Move||tool==Tool::Copy||tool==Tool::Mirror)&&document->selected(selection,true).isEmpty()){emit message("请先选择未锁定图层中的对象。");return;}
-    tool_=tool;points_.clear();snapPoint_.reset();dragging_=false;
+    bool movable=false;for(auto id:selection)movable|=document->editable(id)||(tool==Tool::Move&&document->textEditable(id));
+    if((tool==Tool::Move||tool==Tool::Copy||tool==Tool::Mirror)&&!movable){emit message("请先选择未锁定图层中的可编辑对象；受支持的外部标注文字也可移动。");return;}
+    tool_=tool;points_.clear();snapPoint_.reset();dragging_=false;draggedText_=0;textDragDelta_={};
     gapFirst_=0;gapHover_=0;gapPreview_.reset();
     setCursor(tool==Tool::Select?Qt::ArrowCursor:Qt::CrossCursor);emit toolChanged();
     QString hint=" · 指定点，Esc 结束；可在命令栏输入精确坐标";
@@ -288,8 +287,10 @@ void CadCanvas::acceptPoint(QPointF p) {
     else if(tool_==Tool::Angle&&n==3){double delta=std::abs(geo::angle(points_[0],points_[1])-geo::angle(points_[0],p));emit message("夹角 = "+value(std::min(delta,360-delta))+"°");points_.clear();}
     else if(tool_==Tool::Dimension&&n==3){if(geo::length(points_[0],points_[1])>geo::epsilon){e.kind=Kind::Dimension;e.points=points_;e.text="<>";e.height=std::clamp(geo::length(points_[0],points_[1])*0.1,0.3,3.0);result=e;}points_.clear();}
     else if((tool_==Tool::Move||tool_==Tool::Copy||tool_==Tool::Mirror)&&n==2){auto before=document->selected(selection,true),after=before;auto a=points_[0];
-        if(geo::length(a,p)>geo::epsilon){for(auto& item:after){if(tool_!=Tool::Move){item.id=document->allocateId();item.sourceKey.clear();item.sourceAttributes.clear();}if(tool_==Tool::Mirror)item.mirror(a,p);else item.translate(p-a);}
-            document->commit(toolName(tool_),tool_==Tool::Move?before:QVector<Entity>{},after);selection.clear();for(const auto& item:after)selection.insert(item.id);synchronize();emit documentChanged();}
+        if(geo::length(a,p)>geo::epsilon){if(tool_==Tool::Move)document->moveEntities(selection,p-a);
+            else {for(auto& item:after){item.id=document->allocateId();item.sourceKey.clear();item.sourceAttributes.clear();if(tool_==Tool::Mirror)item.mirror(a,p);else item.translate(p-a);}
+                document->commit(toolName(tool_),{},after);selection.clear();for(const auto& item:after)selection.insert(item.id);}
+            synchronize();emit documentChanged();}
         setTool(Tool::Select);
     }
     if(result){EntityId id=add(*result);
@@ -311,6 +312,8 @@ void CadCanvas::deleteSelection() {
     emit message(QString("已删除 %1 个显示对象；外部标注 / 只读块按完整实例删除，Ctrl+Z 可撤销。").arg(count));
 }
 void CadCanvas::selectIds(QSet<EntityId> ids){selection=std::move(ids);emit selectionChanged();update();}
+void CadCanvas::undo(){setTool(Tool::Select);if(document->undo()){synchronize();emit documentChanged();emit message("已撤销上一步操作（包括删除）。");}}
+void CadCanvas::redo(){setTool(Tool::Select);if(document->redo()){synchronize();emit documentChanged();}}
 void CadCanvas::centerOnSelection(){QVector<QPointF> pts;for(const auto& e:document->selected(selection)){auto b=e.bounds();pts+={b.topLeft(),b.bottomRight()};}if(!pts.isEmpty()){center_=geo::bounds(pts).center();update();}}
 void CadCanvas::paintEvent(QPaintEvent*) {
     QPainter p(this);p.fillRect(rect(),QColor("#101922"));p.setRenderHint(QPainter::Antialiasing);p.setTransform(viewTransform());
@@ -335,11 +338,16 @@ void CadCanvas::paintEvent(QPaintEvent*) {
         QPen pen(selection.contains(id)?QColor("#f4c66c"):(e.color.isValid()?e.color:layer.color),std::clamp(layer.lineweight*4,1.,3.)+(selection.contains(id)?1:0));pen.setCosmetic(true);p.setPen(pen);
         p.setBrush(e.kind==Kind::Text||e.kind==Kind::Hatch||e.maximumWidth()>0?QBrush(pen.color()):QBrush(Qt::NoBrush));p.drawPath(path);}
     QPen preview(branding::AppBrand::accent(),1.4,Qt::DashLine);preview.setCosmetic(true);p.setPen(preview);p.setBrush(Qt::NoBrush);
+    if(draggedText_&&!textDragDelta_.isNull()) {
+        auto e=document->entities.value(draggedText_);
+        if(e.kind==Kind::Dimension)e=dimension::graphics(e,document->units).last();
+        e.translate(textDragDelta_);p.drawPath(pathFor(e,document.get()));
+    }
     if(!points_.isEmpty()&&hasCursor_){Entity e;e.points=points_;e.points.append(cursor_);
         if(tool_==Tool::Rectangle){auto a=e.points[0],b=cursor_;p.drawRect(QRectF(a,b).normalized());}
         else if(tool_==Tool::Circle||tool_==Tool::Arc){e.kind=Kind::Circle;e.radius=geo::length(e.points[0],e.points[1]);e.points={e.points[0]};p.drawPath(pathFor(e,document.get()));}
         else if(tool_==Tool::Dimension&&e.points.size()>=3){e.kind=Kind::Dimension;e.text="<>";p.drawPath(pathFor(e,document.get()));}
-        else if(tool_==Tool::Move||tool_==Tool::Copy||tool_==Tool::Mirror){for(auto ghost:document->selected(selection,true)){if(geo::length(points_[0],cursor_)<geo::epsilon)continue;if(tool_==Tool::Mirror)ghost.mirror(points_[0],cursor_);else ghost.translate(cursor_-points_[0]);p.drawPath(pathFor(ghost,document.get()));}}
+        else if(tool_==Tool::Move||tool_==Tool::Copy||tool_==Tool::Mirror){for(auto ghost:document->selected(selection)){if(!document->editable(ghost.id)&&!(tool_==Tool::Move&&document->textEditable(ghost.id)))continue;if(geo::length(points_[0],cursor_)<geo::epsilon)continue;if(tool_==Tool::Mirror)ghost.mirror(points_[0],cursor_);else ghost.translate(cursor_-points_[0]);p.drawPath(pathFor(ghost,document.get()));}}
         else {e.kind=Kind::Polyline;p.drawPath(pathFor(e,document.get()));}}
     if(tool_==Tool::Gap) {
         for(auto id:{gapFirst_,gapHover_}) if(id&&document->entities.contains(id)) {
@@ -371,12 +379,22 @@ void CadCanvas::mousePressEvent(QMouseEvent* e) {
     setFocus();lastMouseScreen_=e->position();hasMouseScreen_=true;
     if(e->button()==Qt::MiddleButton){panning_=true;lastPan_=e->position();setCursor(Qt::ClosedHandCursor);}
     else if(e->button()==Qt::RightButton)finish();
-    else if(e->button()==Qt::LeftButton){if(tool_==Tool::Select||tool_==Tool::Zoom){dragging_=true;dragStart_=dragEnd_=e->position();}else if(tool_==Tool::Gap)pickForGap(modelAt(e->position()));else acceptPoint(constrained(modelAt(e->position())));}
+    else if(e->button()==Qt::LeftButton){
+        if(tool_==Tool::Select&&!e->modifiers().testFlag(Qt::ShiftModifier)) {
+            auto id=pickEntity(modelAt(e->position()));
+            if(selection.size()==1&&selection.contains(id)&&document->textEditable(id)) {
+                auto label=document->entities.value(id);if(label.kind==Kind::Dimension)label=dimension::graphics(label,document->units).last();
+                if(textHitArea(label,pathFor(label,document.get())).contains(modelAt(e->position()))) {
+                    draggedText_=id;textDragStart_=e->position();textDragDelta_={};update();return;
+                }
+            }
+        }
+        if(tool_==Tool::Select||tool_==Tool::Zoom){dragging_=true;dragStart_=dragEnd_=e->position();}else if(tool_==Tool::Gap)pickForGap(modelAt(e->position()));else acceptPoint(constrained(modelAt(e->position())));}
     update();
 }
 void CadCanvas::mouseDoubleClickEvent(QMouseEvent* e) {
     if(e->button()!=Qt::LeftButton||tool_!=Tool::Select){QWidget::mouseDoubleClickEvent(e);return;}
-    dragging_=false;auto id=pickTextForEditing(modelAt(e->position()));
+    dragging_=false;draggedText_=0;auto id=pickTextForEditing(modelAt(e->position()));
     if(id){selectIds({id});emit textEditRequested();}
     e->accept();update();
 }
@@ -384,6 +402,7 @@ void CadCanvas::mouseMoveEvent(QMouseEvent* e) {
     lastMouseScreen_=e->position();hasMouseScreen_=true;
     if(panning_){center_+=modelAt(lastPan_)-modelAt(e->position());lastPan_=e->position();}
     if(dragging_)dragEnd_=e->position();
+    if(draggedText_)textDragDelta_=modelAt(e->position())-modelAt(textDragStart_);
     hasCursor_=true;cursor_=constrained(modelAt(e->position()));emit coordinates(cursor_);
     if(tool_==Tool::Gap&&!panning_) {
         gapHover_=pickEntity(cursor_,true);
@@ -403,6 +422,16 @@ void CadCanvas::mouseMoveEvent(QMouseEvent* e) {
     update();
 }
 void CadCanvas::mouseReleaseEvent(QMouseEvent* e) {
+    if(e->button()==Qt::LeftButton&&draggedText_) {
+        auto id=draggedText_;draggedText_=0;
+        if(geo::length(textDragStart_,e->position())>=5) {
+            auto original=document->entities.value(id);auto delta=modelAt(e->position())-modelAt(textDragStart_);
+            if(original.kind==Kind::Dimension)document->editText(id,original.text,original.height,dimension::graphics(original,document->units).last().points.first()+delta);
+            else document->moveEntities({id},delta);
+            synchronize();emit documentChanged();
+        }
+        textDragDelta_={};update();return;
+    }
     if(e->button()==Qt::MiddleButton){panning_=false;setCursor(tool_==Tool::Select?Qt::ArrowCursor:Qt::CrossCursor);}
     if(e->button()==Qt::LeftButton&&dragging_){dragging_=false;auto end=e->position();auto box=QRectF(modelAt(dragStart_),modelAt(end)).normalized();
         if(tool_==Tool::Zoom){if(geo::length(dragStart_,end)>5){center_=box.center();scale_=std::clamp(std::min(width()/std::max(box.width(),1e-8),height()/std::max(box.height(),1e-8)),1e-5,1e5);}setTool(Tool::Select);}
@@ -430,6 +459,8 @@ void CadCanvas::mouseReleaseEvent(QMouseEvent* e) {
     }update();
 }
 void CadCanvas::keyPressEvent(QKeyEvent* e) {
+    if(e->matches(QKeySequence::Undo)){undo();e->accept();return;}
+    if(e->matches(QKeySequence::Redo)){redo();e->accept();return;}
     double step=e->modifiers().testFlag(Qt::ShiftModifier)?240.:e->modifiers().testFlag(Qt::ControlModifier)?12.:48.;
     if(e->key()==Qt::Key_Left){panByPixels({-step,0});e->accept();}
     else if(e->key()==Qt::Key_Right){panByPixels({step,0});e->accept();}

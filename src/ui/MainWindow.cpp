@@ -246,7 +246,7 @@ void MainWindow::refreshProperties() {
     properties_->setRowCount(props.size());for(qsizetype i=0;i<props.size();++i){properties_->setItem(i,0,new QTableWidgetItem(props[i].first));properties_->setItem(i,1,new QTableWidgetItem(props[i].second));}
     bool canEdit=entities.size()==1&&canvas()->document->textEditable(entities.first().id);
     editTextAction_->setEnabled(canEdit);textEditButton_->setEnabled(canEdit);
-    if(canEdit)textEditHint_->setText("当前文字："+text::display(entities.first().text)+"\n双击文字或点击按钮修改；%%P / ± 表示正负公差。");
+    if(canEdit)textEditHint_->setText("当前文字："+text::display(entities.first().text)+"\n双击可修改内容 / 字高 / 位置；选中文字后拖动可移动，Ctrl+Z 撤销。%%P / ± 表示正负公差。");
     else if(entities.size()==1&&(entities.first().kind==Kind::Text||entities.first().kind==Kind::Dimension))
         textEditHint_->setText("此文字所在图层已锁定，或复杂只读文字尚不支持编辑。");
     else textEditHint_->setText("双击画布上的文字 / 标注即可编辑，也可先选中再点击下方按钮。");
@@ -438,14 +438,20 @@ void MainWindow::editText() {
     bool external=!original.dimensionTextKey.isEmpty();
     QDialog dialog(this);dialog.setObjectName("textEditDialog");dialog.setWindowTitle(external?"编辑标注文字 / 公差":"编辑文字 / 标注");QFormLayout form(&dialog);
     auto* input=new QLineEdit(external?original.dimensionTextOverride:original.text);input->setObjectName("textOverrideInput");input->setMinimumWidth(360);form.addRow("文字内容",input);
-    auto* hint=new QLabel(external?"<> = 原实测值；%%P 或 ± = 正负公差。\n仅修改显示文字，不改变板框、尺寸线或箭头。":"<> = 标注实测值；%%P 或 ± = 正负公差。");form.addRow(hint);
+    auto* height=number(original.height,0.000001,1e6);height->setObjectName("textHeightInput");form.addRow("文字高度（图纸单位）",height);double initialHeight=height->value();
+    auto position=original.kind==Kind::Dimension?dimension::graphics(original,c->document->units).last().points.first():original.points.first();
+    auto* x=number(position.x());x->setObjectName("textPositionX");auto* y=number(position.y());y->setObjectName("textPositionY");
+    double initialX=x->value(),initialY=y->value();
+    form.addRow("文字位置 X",x);form.addRow("文字位置 Y",y);
+    auto* hint=new QLabel(external?"<> = 原实测值；%%P 或 ± = 正负公差。\n可修改文字、字高和位置，不改变板框、尺寸线或箭头。":"<> = 标注实测值；%%P 或 ± = 正负公差。\n可调整字高 / 文字位置；选中文字后也可直接拖动。");form.addRow(hint);
     auto* preview=new QLabel;preview->setObjectName("textOverridePreview");preview->setTextFormat(Qt::PlainText);form.addRow("显示预览",preview);
     auto updatePreview=[=]{auto text=input->text();if(external)text.replace("<>",original.dimensionAutoText);
         else if(original.kind==Kind::Dimension){auto label=original;label.text=text;text=dimension::label(label,c->document->units);}
         preview->setText(text::display(text));};
     connect(input,&QLineEdit::textChanged,&dialog,[=]{updatePreview();});updatePreview();input->selectAll();
     if(!dialogButtons(dialog,form))return;
-    if(!c->document->editText(original.id,input->text())){error("请输入单行文字。外部标注仅支持普通文字、一个 <> 占位符和 %%P / ± 公差，不支持 MTEXT 格式命令。");return;}
+    auto nextPosition=QPointF(x->value()==initialX?position.x():x->value(),y->value()==initialY?position.y():y->value());
+    if(!c->document->editText(original.id,input->text(),height->value()==initialHeight?original.height:height->value(),nextPosition)){error("请输入有效字高、位置和单行文字。外部标注仅支持普通文字、一个 <> 占位符和 %%P / ± 公差，不支持 MTEXT 格式命令。");return;}
     c->synchronize();results_->clear();refresh();
 }
 static QString startupTutorialHtml() {

@@ -1,5 +1,7 @@
 add_library(cad_ui STATIC CadCanvas.cpp CommandParser.cpp MainWindow.cpp MeasurePanel.cpp RecoveryManager.cpp PanelizationDialog.cpp StepViewer.cpp)
 target_link_libraries(cad_ui PUBLIC cad_core cad_io cad_engineering cad_branding Qt6::Widgets Qt6::Concurrent Qt6::PrintSupport)
 add_executable(CAD WIN32 main.cpp ${CAD_WINDOWS_RESOURCE})
+set(CAD_EXECUTABLE_NAME "CAD" CACHE STRING "Executable file name (use a separate name while the installed app is running)")
+set_target_properties(CAD PROPERTIES OUTPUT_NAME "${CAD_EXECUTABLE_NAME}")
 add_dependencies(CAD cad_brand_assets)
 target_link_libraries(CAD PRIVATE cad_ui)

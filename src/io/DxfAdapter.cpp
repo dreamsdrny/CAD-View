@@ -400,7 +400,9 @@ std::optional<Entity> convert(const Record& r,const DxfReadOptions& options,QHas
         if(e.height<=0)return {};
     } else if(r.type=="DIMENSION"&&str(t,1001)=="CADWB") {
         e.kind=Kind::Dimension;e.points={point(t,13),point(t,14),point(t)};e.text=str(t,1,"<>");
-        if(str(t,1000)=="panel-mm"){e.dimensionFormat=1;e.dimensionPrecision=std::clamp(intNum(t,1070,3),0,6);e.height=num(t,1040,2.5);}
+        e.height=num(t,1040,2.5);
+        if(str(t,1000)=="panel-mm"){e.dimensionFormat=1;e.dimensionPrecision=std::clamp(intNum(t,1070,3),0,6);}
+        if(!raw(t,1010).isEmpty())e.points.append(point(t,1010));
     } else return {};
     if(!saneGeometry(e,options.maxCoordinate))return {};
     return e;
@@ -504,10 +506,12 @@ Tags geometry(const Entity& e,QString block={}) {
         for(qsizetype i=0;i<e.points.size();++i){addPoint(t,10,e.points[i]);t+={tag(40,e.widths.value(i).first),tag(41,e.widths.value(i).second),tag(42,e.bulges.value(i))};}}
     else if(e.kind==Kind::Ellipse){t.append(tag(100,"AcDbEllipse"));addPoint(t,10,e.points[0]);addPoint(t,11,e.points[1]);t+={tag(40,e.ratio),tag(41,e.start),tag(42,e.closed?e.start+2*geo::pi:e.sweep)};}
     else if(e.kind==Kind::Text){t.append(tag(100,"AcDbText"));addPoint(t,10,e.points[0]);t+={tag(40,e.height),tag(1,e.text),tag(50,e.rotation),tag(100,"AcDbText")};}
-    else if(e.kind==Kind::Dimension){t+={tag(100,"AcDbDimension"),tag(2,block),tag(70,33.),tag(1,e.text),tag(3,"Standard")};
-        addPoint(t,10,e.points[2]);addPoint(t,11,(e.points[0]+e.points[1])/2);t.append(tag(100,"AcDbAlignedDimension"));addPoint(t,13,e.points[0]);addPoint(t,14,e.points[1]);
+    else if(e.kind==Kind::Dimension){t+={tag(100,"AcDbDimension"),tag(2,block),tag(70,e.points.size()>3?161.:33.),tag(1,e.text),tag(3,"Standard")};
+        addPoint(t,10,e.points[2]);addPoint(t,11,e.points.size()>3?e.points[3]:(e.points[0]+e.points[1])/2);t.append(tag(100,"AcDbAlignedDimension"));addPoint(t,13,e.points[0]);addPoint(t,14,e.points[1]);
         t+={tag(1001,"CADWB"),tag(1000,e.dimensionFormat==1?"panel-mm":"aligned")};
-        if(e.dimensionFormat==1)t+={tag(1070,double(e.dimensionPrecision)),tag(1040,e.height)};}
+        t.append(tag(1040,e.height));
+        if(e.dimensionFormat==1)t.append(tag(1070,double(e.dimensionPrecision)));
+        if(e.points.size()>3){addPoint(t,1010,e.points[3]);t.append(tag(1030,0.));}}
     return t;
 }
 Tags fresh(const Entity& e,QString block={},bool legacy=false) {
@@ -583,14 +587,7 @@ Tags updated(const Record& r,const Entity& e) {
 }
 Tags dimensionBlock(const Entity& e,QString name,int units) {
     Tags t{tag(0,"BLOCK"),tag(100,"AcDbEntity"),tag(8,e.layer),tag(100,"AcDbBlockBegin"),tag(2,name),tag(70,1.),tag(10,0.),tag(20,0.),tag(30,0.),tag(3,name),tag(1,"")};
-    if(e.dimensionFormat==1){for(const auto& part:dimension::graphics(e,units))t+=fresh(part);t+={tag(0,"ENDBLK"),tag(100,"AcDbEntity"),tag(8,e.layer),tag(100,"AcDbBlockEnd")};return t;}
-    auto a=e.points[0],b=e.points[1],c=e.points[2],delta=c-geo::project(c,a,b,false),aa=a+delta,bb=b+delta;
-    auto line=[&](QPointF p,QPointF q){Entity l;l.points={p,q};l.layer=e.layer;l.color=e.color;t+=fresh(l);};
-    line(a,aa);line(b,bb);line(aa,bb);
-    double len=geo::length(a,b),size=std::min(1.,len/10);if(len>geo::epsilon){auto u=(b-a)/len;for(auto p:{aa,bb}){double sign=p==aa?1:-1;
-        for(double side:{-1.,1.})line(p,p+u*(sign*size)+QPointF(-u.y(),u.x())*(side*size/3));}}
-    double h=e.height>geo::epsilon?e.height:std::clamp(len*0.1,0.3,3.0);
-    Entity label;label.kind=Kind::Text;label.layer=e.layer;label.points={(aa+bb)/2+QPointF(0,h*0.4)};label.height=h;label.text=e.text;label.text.replace("<>",Document::dualLengthInUnits(len,units));t+=fresh(label);
+    for(const auto& part:dimension::graphics(e,units))t+=fresh(part);
     t+={tag(0,"ENDBLK"),tag(100,"AcDbEntity"),tag(8,e.layer),tag(100,"AcDbBlockEnd")};return t;
 }
 Tags newLayer(const Layer& l) {return {tag(0,"LAYER"),tag(100,"AcDbSymbolTableRecord"),tag(100,"AcDbLayerTableRecord"),tag(2,l.name),tag(70,l.locked?4.:0.),tag(62,l.visible?7.:-7.),tag(6,"CONTINUOUS"),tag(420,double(l.color.rgb()&0xffffff)),tag(370,std::round(l.lineweight*100))};}
@@ -762,9 +759,10 @@ QByteArray DxfAdapter::serialize(const Document& d) {
         if(!current.contains(it.key()))fail("只读的 DXF 预览对象不能删除；原始记录已保留。");
         auto e=current.value(it.key()),original=it.value();
         if(e==original)continue;
-        auto geometry=e;geometry.text=original.text;geometry.dimensionTextOverride=original.dimensionTextOverride;
+        auto geometry=e;geometry.text=original.text;geometry.dimensionTextOverride=original.dimensionTextOverride;geometry.height=original.height;geometry.points=original.points;
         if(original.dimensionTextKey.isEmpty()||geometry!=original||!singleLineDimensionText(e.dimensionTextOverride))
-            fail("只读的 DXF 预览对象仅允许编辑受支持标注的单行文字；原始记录已保留。");
+            fail("只读的 DXF 预览对象仅允许编辑受支持标注的文字、字高及位置；原始记录已保留。");
+        if(e.points.size()!=1||!saneGeometry(e,1e9)||e.height<=0)fail("标注文字字高或位置无效。");
         auto expected=e.dimensionTextOverride;expected.replace("<>",original.dimensionAutoText);
         if(expected!=e.text)fail("标注文字与覆盖内容不一致。");
         dimensionEdits.insert(original.dimensionTextKey,e);
@@ -827,6 +825,14 @@ QByteArray DxfAdapter::serialize(const Document& d) {
                 auto content=tag(1,(r.type=="MTEXT"?QString("\\A1;"):QString())+it->text);
                 qsizetype at=clone.size();for(qsizetype i=0;i<clone.size();++i)if(clone[i].code==1001){at=i;break;}
                 clone.insert(at,content);labelWritten=true;
+                const auto original=d.baseline.value(it->sourceKey);
+                if(it->height!=original.height)set(clone,40,tag(40,it->height).raw);
+                if(it->points!=original.points) {
+                    auto delta=it->points.first()-original.points.first();
+                    for(int code:r.type=="TEXT"?QVector<int>{10,11}:QVector<int>{10})if(!raw(clone,code).isEmpty()) {
+                        auto p=point(clone,code)+delta;set(clone,code,tag(code,p.x()).raw);set(clone,code+10,tag(code+10,p.y()).raw);
+                    }
+                }
             }
             extraBlocks+=clone;
             if(r.type=="ENDBLK"){inside=false;break;}
@@ -880,6 +886,13 @@ QByteArray DxfAdapter::serialize(const Document& d) {
         if(model(r)&&editedDimensionBlocks.contains(r.key)) {
             set(r.tags,1,tag(1,dimensionEdits.value(r.key).dimensionTextOverride).raw);
             set(r.tags,2,tag(2,editedDimensionBlocks.value(r.key)).raw);
+            const auto e=dimensionEdits.value(r.key),original=d.baseline.value(e.sourceKey);
+            if(e.points!=original.points) {
+                auto midpoint=raw(r.tags,11).isEmpty()?original.bounds().center():point(r.tags,11);
+                midpoint+=e.points.first()-original.points.first();
+                set(r.tags,11,tag(11,midpoint.x()).raw);set(r.tags,21,tag(21,midpoint.y()).raw);
+                set(r.tags,70,tag(70,double(intNum(r.tags,70)|128)).raw);
+            }
         }
         if(model(r)&&d.importedKeys.contains(r.key)) {
             if(r.type=="INSERT") {

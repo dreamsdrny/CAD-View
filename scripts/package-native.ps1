@@ -84,6 +84,14 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $archive)) {
     Compress-Archive -LiteralPath $stageRoot -DestinationPath $archive -Force
 }
 if (-not (Test-Path -LiteralPath $archive)) { throw 'Portable archive creation failed.' }
+# bsdtar on Windows can write non-ASCII names in the local code page while
+# setting the UTF-8 flag, so Chinese documentation filenames extract as mojibake.
+# Repair the central directory with the actual characters before shipping.
+$python = Join-Path $root '.venv\Scripts\python.exe'
+if (Test-Path -LiteralPath $python) {
+    & $python (Join-Path $PSScriptRoot 'repair-zip-names.py') $archive
+    if ($LASTEXITCODE -ne 0) { throw 'Portable archive filename repair failed.' }
+}
 $single = $null
 if ($needsNsis) {
     $single = Join-Path $dist "CAD-$version.exe"

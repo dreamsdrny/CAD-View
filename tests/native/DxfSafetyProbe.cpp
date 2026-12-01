@@ -9,12 +9,13 @@
 #include <algorithm>
 
 int main(int argc,char** argv) {
-    QCoreApplication app(argc,argv);auto args=app.arguments();if(args.size()!=5)return 2;
+    QCoreApplication app(argc,argv);auto args=app.arguments();if(args.size()!=5&&(args.size()!=6||args[5]!="placement"))return 2;
     try {
         auto document=std::make_shared<cad::Document>(cad::io::DxfAdapter::read(args[1]));
         auto ids=document->entities.keys();std::sort(ids.begin(),ids.end());bool edited=false;
         for(auto id:ids)if(!document->entities[id].dimensionTextKey.isEmpty()) {
-            edited=document->editText(id,"<>%%P0.05");break;
+            const auto label=document->entities.value(id);
+            edited=args.size()==6?document->editText(id,"<>%%P0.05",1.5,label.points.first()+QPointF(7,9)):document->editText(id,"<>%%P0.05");break;
         }
         if(!edited)throw std::runtime_error("No safely editable dimension label");
         cad::io::DxfAdapter::write(*document,args[2]);

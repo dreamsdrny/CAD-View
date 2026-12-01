@@ -7,6 +7,7 @@
 #include <optional>
 #include <atomic>
 #include <memory>
+#include <QRectF>
 #include <QFutureWatcher>
 
 class QTabWidget;class QTimer;class QPushButton;class QLabel;class QTableWidget;class QComboBox;class QSpinBox;class QDoubleSpinBox;class QCheckBox;
@@ -65,6 +66,10 @@ private:
     std::optional<engineering::panel::Result> result_;
     bool refreshing_=false;
     bool automaticCandidates_=false;
+    bool splineApproxApplied_=false;
+    int splinesConsidered_=0;
+    QRectF unresolvedSplineExtent_;
+    QString splineNote_;
     bool optimizing_=false;
     bool autoPairPresentation_=false;
     bool pairSearch_=false;
@@ -85,6 +90,14 @@ private:
     void automaticPanel();
     bool confirmOutputContour();
     void setCandidates(QVector<Entity> candidates);
+    // DXF SPLINE arrives as a read-only display preview. Panelizing must use the
+    // real outline, so unmodified top-level splines are converted from the source
+    // records; anything left unconverted is recorded so a slot cannot silently pass
+    // as the PCS outline.
+    bool approximateSourceSplines(QVector<Entity>& input);
+    bool contourIncomplete() const;
+    QString incompleteContourMessage() const;
+    QString candidateRole(int index) const;
     void regenerate();
     void updatePreview();
     void addBridge(engineering::panel::Bridge bridge);

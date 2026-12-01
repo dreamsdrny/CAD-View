@@ -22,7 +22,8 @@ struct Entity {
     QString text;
     int dimensionFormat=0; // 0 legacy mm/mil, 1 millimetres (panel drawing)
     int dimensionPrecision=3;
-    // A top-level external dimension label permits text-only editing, not geometry editing.
+    // A top-level external dimension permits label content/height/position edits,
+    // never changes to its measured geometry, arrows or shared source block.
     QString dimensionTextKey, dimensionTextOverride, dimensionAutoText;
     double textWidthFactor=1;
     double textBoxWidth=0; // MTEXT wrapping width in drawing units; 0 = unbounded

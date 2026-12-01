@@ -14,6 +14,24 @@ class PanelizationTests : public QObject {
     Q_OBJECT
     Entity shape() const {Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{65.3,0},{65.3,14.4},{48,14.4},{48,22.9},{36,22.9},{36,12.1},{0,12.1}};return e;}
 private slots:
+    void actual847EighteenStaggeredPieces() {
+        auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_847");if(path.isEmpty())QSKIP("real 847 input required");
+        auto d=io::DxfAdapter::read(path);auto input=d.entities.values();std::sort(input.begin(),input.end(),[](const Entity& a,const Entity& b){return a.id<b.id;});
+        auto converted=io::DxfAdapter::panelSplineEdges(d,input,0.0005);
+        input.erase(std::remove_if(input.begin(),input.end(),[](const Entity& e){return e.kind==Kind::SplinePreview;}),input.end());input+=converted;
+        auto loops=contour::detect(input,0.001/d.mmPerUnit());QVERIFY(!loops.isEmpty());
+        for(auto& e:loops){for(auto& p:e.points)p*=d.mmPerUnit();e.radius*=d.mmPerUnit();}
+        auto source=loops.first();Options o;o.fixedPanel=true;o.panelWidth=250;o.panelHeight=152.982423;o.left=o.right=o.bottom=o.top=5;
+        o.minimumGap=2;o.gapX=2;o.gapY=2;o.rails=false;o.automaticBridges=false;o.frameRadius=2;
+        for(int i=1;i<loops.size();++i)if(contour::bounds(source).contains(contour::bounds(loops[i]))&&loops[i].area()<source.area()*0.25)o.innerContours.append(loops[i]);
+        NestSettings s;s.quarterTurn=false;s.maxPieces=18;auto best=alternatingRows(source,o,s);qInfo()<<best.message;
+        QVERIFY2(best.pieces>=18,qPrintable(best.message));auto result=generate(source,best.options,true);QVERIFY(result.minimumGap>=2);
+        int forward=0,reverse=0;double y0=0,y180=0;
+        for(const auto& p:best.options.placements){if(p.rotation==0){++forward;y0=p.offset.y();}else if(p.rotation==180){++reverse;y180=p.offset.y();}else QFAIL("unexpected rotation");}
+        QCOMPARE(forward,reverse);QVERIFY(std::abs(y0-y180)>10);
+        for(const auto& holes:result.inners)QCOMPARE(holes.size(),2);
+        auto prefix=qEnvironmentVariable("CAD_TEST_PANEL_OUT_847");if(!prefix.isEmpty())io::DxfAdapter::write(drawing(result,best.options,false,true,false),prefix+"-18pcs.dxf");
+    }
     void actual847SplineAndTenPiecesNoReference() {
         auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_847");if(path.isEmpty())QSKIP("real 847 input required");
         auto d=io::DxfAdapter::read(path);auto input=d.entities.values();std::sort(input.begin(),input.end(),[](const Entity& a,const Entity& b){return a.id<b.id;});
@@ -27,7 +45,7 @@ private slots:
         Options o;o.fixedPanel=true;o.panelWidth=155;o.panelHeight=154;o.minimumGap=2.0;o.gapX=o.gapY=2;o.rails=false;o.automaticBridges=false;o.innerContours.clear();
         for(int i=1;i<loops.size();++i){auto slot=loops[i];for(auto& p:slot.points)p*=d.mmPerUnit();slot.radius*=d.mmPerUnit();if(contour::bounds(source).contains(contour::bounds(slot))&&slot.area()<source.area()*0.25)o.innerContours.append(slot);}
         QCOMPARE(o.innerContours.size(),2);auto box=contour::bounds(source);QVERIFY(std::abs(box.width()-15.2179)<0.002);QVERIFY(std::abs(box.height()-116.892)<0.002);
-        auto best=autoPanelize(source,o);QVERIFY2(best.pieces>=10,qPrintable(best.message));auto layout=generate(source,best.options,true);
+        NestSettings budget;budget.maxPieces=10;auto best=autoPanelize(source,o,budget);QVERIFY2(best.pieces>=10,qPrintable(best.message));auto layout=generate(source,best.options,true);
         QCOMPARE(layout.pcs.size(),10);QCOMPARE(layout.inners.size(),10);QVERIFY(layout.minimumGap>=2.0);for(const auto& holes:layout.inners)QCOMPARE(holes.size(),2);
         QSet<int> angles;for(const auto& p:best.options.placements)angles.insert(p.rotation);QVERIFY(angles.size()>1);
         if(!prefix.isEmpty())io::DxfAdapter::write(drawing(layout,best.options,false,true,false),prefix+"-auto.dxf");

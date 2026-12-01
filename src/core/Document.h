@@ -55,6 +55,8 @@ public:
     bool editable(EntityId id) const;
     bool textEditable(EntityId id) const;
     bool editText(EntityId id, QString text);
+    bool editText(EntityId id, QString text, double height, QPointF position);
+    bool moveEntities(const QSet<EntityId>& ids, QPointF delta);
     QVector<Entity> deletionTargets(const QSet<EntityId>& ids) const;
     bool deleteEntities(const QSet<EntityId>& ids);
     QVector<Entity> selected(const QSet<EntityId>& ids, bool editableOnly=false) const;

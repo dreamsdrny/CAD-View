@@ -1,4 +1,5 @@
 #include "SpatialIndex.h"
+#include "DimensionLayout.h"
 #include <algorithm>
 
 namespace cad {
@@ -17,7 +18,11 @@ std::unique_ptr<SpatialIndex::Node> SpatialIndex::build(QVector<Entry> entries) 
 }
 void SpatialIndex::rebuild(const Document& document) {
     QVector<Entry> entries;entries.reserve(document.entities.size());
-    for(const auto& e:document.entities)if(document.layers.value(e.layer).visible) entries.append({e.id,e.bounds().adjusted(-1e-6,-1e-6,1e-6,1e-6)});
+    for(const auto& e:document.entities)if(document.layers.value(e.layer).visible) {
+        auto box=e.bounds();
+        if(e.kind==Kind::Dimension)for(const auto& part:dimension::graphics(e,document.units))box=box.united(part.bounds());
+        entries.append({e.id,box.adjusted(-1e-6,-1e-6,1e-6,1e-6)});
+    }
     root_=build(std::move(entries));
 }
 void SpatialIndex::collect(const Node* node,QRectF region,QVector<EntityId>& out) {

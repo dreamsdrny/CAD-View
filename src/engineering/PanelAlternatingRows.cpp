@@ -65,29 +65,40 @@ OptimizeResult alternatingRows(const Entity& input,const Options& base,const Nes
         if(stop())break;
         auto a=shape(angle),b=shape(angle+180);double w=a.box.width(),h=a.box.height();
         if(w>work.width()||h>work.height())continue;
-        double ab=contact(a,b,w),ba=contact(b,a,w);if(!std::isfinite(ab)||!std::isfinite(ba))continue;
+        // Opposite long strips often interlock only with a longitudinal shift.
+        // Search the available Y slack as well as same-height alternation; do not
+        // hard-code a part number, supplier coordinates or scale the source.
+        double available=std::min(h,work.height()-h);
+        QVector<double> shifts{0};
+        if(available>base.tolerance)for(double f:{1.,0.75,0.5,0.25}){shifts.append(available*f);shifts.append(-available*f);}
+        for(double shift:shifts){
+        if(stop())break;
+        double aY=std::max(0.,-shift),bY=std::max(0.,shift),height=h+std::abs(shift);
+        auto rowA=moved(a,{0,aY}),rowB=moved(b,{0,bY});
+        double ab=contact(rowA,rowB,w),ba=contact(rowB,rowA,w);if(!std::isfinite(ab)||!std::isfinite(ba))continue;
         // Optional spacing target helps reserve room for an offset / routing
         // channel. Search it separately: increasing displacement is not assumed
         // to make concave outlines monotonically feasible.
         if(arrayClearance>base.minimumGap){searchGap=arrayClearance+std::max(0.00001,base.tolerance*0.05);
-            double expandedAb=contact(a,b,w),expandedBa=contact(b,a,w);searchGap=gap;
+            double expandedAb=contact(rowA,rowB,w),expandedBa=contact(rowB,rowA,w);searchGap=gap;
             if(std::isfinite(expandedAb)&&std::isfinite(expandedBa)){ab=expandedAb;ba=expandedBa;}}
         double period=ab+ba;
         // Same-direction neighbours two columns apart may also overlap.
         if(!clear(a,moved(a,{period,0}))||!clear(b,moved(b,{period,0})))continue;
-        double rowGap=std::max(base.gapY,gap),dy=h+rowGap;
+        double rowGap=std::max(base.gapY,gap),dy=height+rowGap;
         int pairs=int(std::clamp(std::floor((work.width()-w)/period+1e-9),0.,199.));
         // Scan vertical pitches too: adjacent rows may interlock even when their
         // bounding boxes overlap, provided all actual outlines remain clear.
         for(double pitchFactor:{1.,0.875,0.75,0.625,0.5,0.375,0.25}){
+        if(pitchFactor!=1.&&work.height()-height<dy*0.25)continue;
         double rowPitch=dy*pitchFactor;
-        int maxRows=int(std::clamp(std::floor((work.height()-h)/rowPitch+1+1e-9),0.,400.));
+        int maxRows=int(std::clamp(std::floor((work.height()-height)/rowPitch+1+1e-9),0.,400.));
         for(int rows=maxRows;rows>=1&&!stop();--rows)for(int count=2*pairs+2;count>=1&&!stop();--count){
-            if(qint64(rows)*count>settings.maxPieces||rows<1)continue;
+            if(qint64(rows)*count>settings.maxPieces||rows<1||qint64(rows)*count<out.pieces)continue;
             auto rowWidth=[&](bool reversed){int steps=count-1;return w+(steps/2)*period+(steps%2?(reversed?ba:ab):0);};
             double width0=rowWidth(false),width1=rowWidth(true);
             if(width0>work.width()+1e-8||(rows>1&&width1>work.width()+1e-8))continue;
-            double slackY=work.height()-(rows-1)*rowPitch-h;
+            double slackY=work.height()-(rows-1)*rowPitch-height;
             // Try the centre first, then symmetric grid phases. Fixed tooling
             // holes often block a centred array although a nearby shift fits.
             for(int yi=0;yi<rowPhases;++yi)for(int xi=0;xi<rowPhases;++xi){double fy=phases[yi],fx=phases[xi];
@@ -97,12 +108,12 @@ OptimizeResult alternatingRows(const Entity& input,const Options& base,const Nes
                 for(int row=0;row<rows&&ok&&!stop();++row){
                     bool reversed=row%2;double x=work.left()+(work.width()-(reversed?width1:width0))*fx;
                     for(int col=0;col<count&&ok&&!stop();++col){
-                        bool useA=(col%2==0)!=reversed;const auto& s=useA?a:b;auto candidate=moved(s,{x,originY+row*rowPitch});
+                         bool useA=(col%2==0)!=reversed;const auto& s=useA?a:b;double y=originY+row*rowPitch+(useA?aY:bY);auto candidate=moved(s,{x,y});
                         for(const auto& obstacle:obstacles)if(geo::boxGap(candidate.box,obstacle.box)<gap&&!clear(candidate,obstacle)){ok=false;break;}
                         if(!ok)break;
                         for(const auto& previous:placed)if(geo::boxGap(candidate.box,previous.box)<gap&&!clear(candidate,previous)){ok=false;break;}
                         if(!ok)break;
-                        list.append({{x,originY+row*rowPitch},int(geo::normalizeAngle(angle+(useA?0:180))),0});placed.append(candidate);
+                        list.append({{x,y},int(geo::normalizeAngle(angle+(useA?0:180))),0});placed.append(candidate);
                         x+=useA?ab:ba;
                     }
                 }
@@ -116,10 +127,11 @@ OptimizeResult alternatingRows(const Entity& input,const Options& base,const Nes
         }
         if(stop())break;
         }
+        }
     }
     if(out.cancelled){out.pieces=0;out.options.placements.clear();out.message="交错异形排版已取消，未应用。";}
     else if(!out.pieces)out.message="未找到满足 SET、预留、净距及辅助图形的交错排法；请检查参数。";
-    else out.message=QString("交错异形排版：%1 PCS；相邻 PCS 旋转 180°，隔行反向，真实轮廓净距已校验。%2有限搜索，连接筋和工艺须复核。")
+    else out.message=QString("交错异形排版：%1 PCS；相邻 PCS 旋转 180°，支持纵向错位咬合，真实轮廓净距已校验。%2有限搜索，连接筋和工艺须复核。")
         .arg(out.pieces).arg(out.truncated?"已达预算，未穷举。":"");
     return out;
 }

@@ -35,6 +35,8 @@ public:
     void acceptPoint(QPointF point);
     void finish(bool closed=false);
     void deleteSelection();
+    void undo();
+    void redo();
     void selectIds(QSet<EntityId> ids);
     void centerOnSelection();
     void renderDocument(QPainter& painter,QRectF target,bool darkBackground=false);
@@ -75,6 +77,8 @@ private:
     QPointF lastPan_,dragStart_,dragEnd_,lastMouseScreen_;
     std::optional<QPair<QPointF,QString>> snapPoint_;
     EntityId gapFirst_=0, gapHover_=0;
+    EntityId draggedText_=0;
+    QPointF textDragStart_,textDragDelta_;
     std::optional<measure::Gap> gapPreview_;
     QTransform viewTransform() const;
     const QPainterPath& cachedPath(EntityId id);

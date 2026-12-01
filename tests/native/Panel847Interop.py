@@ -52,7 +52,7 @@ def main():
     assert len(original_slots) == 2
     slot_vertices = [np.array([(p[0], p[1]) for p in e.get_points()]) for e in original_slots]
     bulges = np.array([p[4] for p in original.get_points()])
-    for suffix in ("-auto.dxf", "-ui.dxf"):
+    for suffix in ("-auto.dxf", "-ui.dxf", "-18pcs.dxf", "-18pcs-ui.dxf"):
         target = Path(str(args.prefix)+suffix)
         if not target.exists():
             continue
@@ -62,7 +62,9 @@ def main():
         model = result.modelspace()
         pcs = list(model.query('LWPOLYLINE[layer=="PANEL_PCS"]'))
         holes = list(model.query('LWPOLYLINE[layer=="PANEL_SLOT"]'))
-        assert len(pcs) == 10 and len(holes) == 20
+        staggered = "18pcs" in suffix
+        count, width, height = (18, 250, 152.982423) if staggered else (10, 155, 154)
+        assert len(pcs) == count and len(holes) == count*2
         polygons, transforms = [], []
         for e in pcs:
             v = np.array([(p[0], p[1]) for p in e.get_points()])
@@ -77,7 +79,7 @@ def main():
                     break
             assert matching is not None, "unapproved mirror, scale or geometry change"
             poly = polygon(e); low, high = np.min(poly, axis=0), np.max(poly, axis=0)
-            assert low[0]>=5-1e-6 and low[1]>=5-1e-6 and high[0]<=150+1e-6 and high[1]<=149+1e-6
+            assert low[0]>=5-1e-6 and low[1]>=5-1e-6 and high[0]<=width-5+1e-6 and high[1]<=height-5+1e-6
             assert abs(area(poly)-area(original_poly)) < 0.005
             polygons.append(poly)
             transforms.append(matching)
@@ -98,11 +100,16 @@ def main():
         frame = list(model.query('LWPOLYLINE[layer=="PANEL_FRAME"]'))
         assert len(frame)==1
         frame_bounds = bbox.extents(frame)
-        assert abs(frame_bounds.size.x-155)<1e-7 and abs(frame_bounds.size.y-154)<1e-7
+        assert abs(frame_bounds.size.x-width)<1e-7 and abs(frame_bounds.size.y-height)<1e-7
+        if staggered:
+            angles = [round(math.degrees(math.atan2(r[1, 0], r[0, 0]))) % 360 for r, _ in transforms]
+            assert angles.count(0) == angles.count(180) == 9
+            ordered = sorted(zip(pcs, angles), key=lambda item: min(p[0] for p in item[0].get_points()))
+            assert all(a[1] != b[1] for a, b in zip(ordered, ordered[1:]))
         distance = min(clearance(a, b) for i, a in enumerate(polygons) for b in polygons[:i])
         # Arc and spline sampling error is under 0.001 mm per outline.
         assert distance >= 1.998, distance
-        print(f"PASS {target.name}: 155×154 mm, 10 PCS, 20 slots, sampled clearance {distance:.5f} mm, no crossing/containment, rigid copies and margins")
+        print(f"PASS {target.name}: {width}×{height} mm, {count} PCS, {count*2} slots, sampled clearance {distance:.5f} mm, no crossing/containment, rigid copies and margins")
     inserts = [e for e in reference.modelspace().query("INSERT") if e.dxf.name=="232"]
     assert len(inserts)==18
     print(f"Reference only: {len(inserts)} PCS inserts, rotations {[sum(round(e.dxf.rotation)%360==a for e in inserts) for a in (0,180)]}.")
