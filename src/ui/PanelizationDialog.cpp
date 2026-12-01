@@ -588,6 +588,7 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     auto* sourceWidget=new QWidget;auto* sourceLayout=new QVBoxLayout(sourceWidget);
     auto* copyCanvas=new PanelCanvas(std::make_shared<Document>(source));copyCanvas->grid=false;sourceCanvas_=copyCanvas;sourceCanvas_->setObjectName("panelSourceCanvas");sourceLayout->addWidget(sourceCanvas_,1);
     auto* confirm=new QPushButton("确认选中轮廓（支持分段直线 / 圆弧）");confirm->setObjectName("panelConfirmContour");sourceLayout->addWidget(confirm);connect(confirm,&QPushButton::clicked,this,[this]{confirmContour();});
+    auto* splineApprox=check("允许样条近似参与外轮廓（需核对）","panelSplineApprox");splineApprox->setToolTip("将未修改的顶层 DXF SPLINE 转成受控误差折线，仅用于拼版，不修改原图；生成前必须人工核对。误差取 0.0005 mm 与连接公差的较小值，间距须留余量。块中样条与周期/不夹持样条不支持。");sourceLayout->addWidget(splineApprox);
     auto* cleanup=new QHBoxLayout;sourceLayout->addLayout(cleanup);
     auto* erase=new QPushButton("删除选中内容（仅此副本）");erase->setObjectName("panelDeleteSource");cleanup->addWidget(erase);connect(erase,&QPushButton::clicked,this,[this]{sourceCanvas_->deleteSelection();});
     auto* undo=new QPushButton("撤销清理");cleanup->addWidget(undo);connect(undo,&QPushButton::clicked,this,[this]{if(sourceCanvas_->document->undo())sourceCanvas_->synchronize();});
@@ -619,9 +620,9 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     connect(pairOffset,&QCheckBox::toggled,this,[renderPair]{renderPair();});connect(pairMarks,&QCheckBox::toggled,this,[renderPair]{renderPair();});connect(pairOffsetDistance,&QDoubleSpinBox::valueChanged,this,[renderPair]{renderPair();});
     connect(pairBuild,&QPushButton::clicked,this,[this,pairGap,pairCanvas,pairStatus,pairState,renderPair]{
         if(optimizing_||(material_&&material_->busy())){pairStatus->setText("请等待当前后台任务完成。");return;}int index=contours_->currentIndex();if(index<0||index>=candidates_.size()){pairStatus->setText("请先确认单 PCS 闭合外轮廓。");return;}
-        try{auto source=candidates_[index];auto current=options();auto box=contour::bounds(source);double width=std::max(10.,(box.width()+box.height()+pairGap->value()*2+10)*2),height=width;
-            engineering::panel::Options o;o.fixedPanel=true;o.panelWidth=width;o.panelHeight=height;o.left=o.right=o.bottom=o.top=2;o.minimumGap=pairGap->value();o.gapX=o.minimumGap;o.gapY=o.minimumGap;o.rails=false;o.automaticBridges=false;o.innerContours=current.innerContours;o.rotation=90;o.tolerance=current.tolerance;
-            engineering::panel::NestSettings s;s.quarterTurn=false;s.maxPieces=2;s.maxChecks=10000;s.maxMilliseconds=5000;auto found=engineering::panel::alternatingRows(source,o,s);if(found.pieces!=2)throw std::runtime_error(found.message.toUtf8().constData());auto generated=engineering::panel::generate(source,found.options,true);
+        try{auto source=candidates_[index];auto current=options();
+            engineering::panel::Options o;o.minimumGap=pairGap->value();o.rails=false;o.automaticBridges=false;o.innerContours=current.innerContours;o.rotation=current.rotation;o.tolerance=current.tolerance;
+            engineering::panel::NestSettings s;s.quarterTurn=nestQuarter_->isChecked();s.maxPieces=2;s.maxChecks=20000;s.maxMilliseconds=5000;auto found=engineering::panel::autoPairPanel(source,o,s);if(found.pieces!=2)throw std::runtime_error(found.message.toUtf8().constData());auto generated=engineering::panel::generate(source,found.options,true);
             pairState->pcs=generated.pcs;pairState->inners.clear();for(const auto& group:generated.inners)pairState->inners+=group;pairStatus->setText(QString("已生成 2 PCS、%1 条内部槽；实际最小净距 %2 mm。双轮廓和短线仅预览，不是连接筋或刀路。").arg(pairState->inners.size()).arg(value(generated.minimumGap,4)));renderPair();if(pairCanvas->isVisible())pairCanvas->fitDrawing();
         }catch(const std::exception& e){pairState->pcs.clear();pairState->inners.clear();*pairCanvas->document=Document{};pairCanvas->synchronize();pairStatus->setText("对拼未生成："+errorText(e));}
     });
@@ -630,7 +631,7 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     auto* autoPanel=new QPushButton("生成拼版图");autoPanel->setObjectName("panelAutoSearch");autoPanel->setToolTip("默认生成两块正反对拼；也可选择整张 SET 自动排版。只使用当前单板，不读取参考图。");quickActions->addWidget(autoPanel,1);
     connect(quickNest,&QPushButton::clicked,this,[this]{startNest();});
     connect(autoPanel,&QPushButton::clicked,this,[this]{startAutoPanel();});
-    auto* modeHint=new QLabel("默认按当前单板生成两块正反对拼。输入对拼净距后点击“生成拼版图”；选择整张 SET 时还需输入固定尺寸。双轮廓和短线仅供预览。");modeHint->setObjectName("panelAutoHint");modeHint->setWordWrap(true);panelLayout->addWidget(modeHint);
+    auto* modeHint=new QLabel("按当前单板搜索 180° 正反对拼，同时优化 X / Y 错位，支持 S / Z 型异形嵌套。输入净距后点击“生成拼版图”；整张 SET 模式还需输入固定尺寸。双轮廓和短线仅供预览。");modeHint->setObjectName("panelAutoHint");modeHint->setWordWrap(true);panelLayout->addWidget(modeHint);
     auto* panelCanvas=new PanelCanvas(std::make_shared<Document>());panelCanvas->previewOnly=true;preview_=panelCanvas;preview_->grid=false;preview_->setObjectName("panelPreviewCanvas");panelLayout->addWidget(preview_,1);
     auto* displayOptions=new QHBoxLayout;panelLayout->addLayout(displayOptions);
     auto* showOffset=check("显示双轮廓（仅预览）","panelPreviewOffsetEnabled",false);displayOptions->addWidget(showOffset);
@@ -756,6 +757,8 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     connect(cornerAux,&QPushButton::clicked,this,[this]{addCornerAuxFeatures();});
     tolerance_=number("panelTolerance",0.001,0.000001);tolerance_->setMaximum(0.1);form->addRow("连接 / 融合弦高公差",tolerance_);
     connect(contours_,&QComboBox::currentIndexChanged,this,[clearPair]{clearPair();});connect(innerSlots_,&QCheckBox::toggled,this,[clearPair]{clearPair();});connect(tolerance_,&QDoubleSpinBox::valueChanged,this,[clearPair]{clearPair();});
+    connect(splineApprox,&QCheckBox::toggled,this,[this,clearPair]{clearPair();automaticPanel();});
+    connect(tolerance_,&QDoubleSpinBox::valueChanged,this,[this,splineApprox]{if(splineApprox->isChecked())automaticPanel();});
     precision_=new QSpinBox;precision_->setObjectName("panelPrecision");precision_->setRange(0,6);precision_->setValue(3);form->addRow("尺寸小数位",precision_);
     content_=new QComboBox;content_->setObjectName("panelContent");content_->addItems({"PCS + 工艺边 + 连接筋（设计图）","融合边界（含内部加工槽）"});form->addRow("图纸内容",content_);
     auto* advanced=new QCheckBox("显示高级参数和其他算法");advanced->setObjectName("panelAdvancedOptions");advanced->setToolTip("显示固定 SET、工艺边、辅助图形、连接筋及额外算法设置。默认隐藏，不会改变现有参数。");form->insertRow(2,advanced);
@@ -983,7 +986,10 @@ void PanelizationDialog::confirmContour() {
         if(!std::isfinite(original_.mmPerUnit()))throw std::runtime_error("图纸单位不受支持，请先在文件菜单确认实际单位。");
         automaticCandidates_=false;
         auto selected=sourceCanvas_->document->selected(sourceCanvas_->selection);
+        bool approximated=findChild<QCheckBox*>("panelSplineApprox")->isChecked();
+        if(approximated){auto edges=io::DxfAdapter::panelSplineEdges(*sourceCanvas_->document,selected,std::min(0.0005,tolerance_->value()));approximated=!edges.isEmpty();selected.erase(std::remove_if(selected.begin(),selected.end(),[](const Entity& e){return e.kind==Kind::SplinePreview;}),selected.end());selected+=edges;}
         auto candidates=contour::assemble(selected,tolerance_->value()/original_.mmPerUnit());
+        if(approximated)for(auto& e:candidates)e.sourceAttributes="panel-spline-approx";
         setCandidates(candidates);
     } catch(const std::exception& e){result_.reset();refreshing_=true;candidates_.clear();contours_->clear();refreshing_=false;*preview_->document=Document{};preview_->synchronize();status_->setText(errorText(e));if(material_)material_->setCurrentSet(std::nullopt);}
 }
@@ -991,7 +997,7 @@ void PanelizationDialog::setCandidates(QVector<Entity> candidates) {
     double scale=original_.mmPerUnit();if(!std::isfinite(scale)||scale<=0)scale=1;
     for(auto& e:candidates){for(auto& p:e.points)p*=scale;e.radius*=scale;e.height*=scale;e.textBoxWidth*=scale;e.constantWidth=0;e.widths.clear();e.id=0;e.color={};}
     refreshing_=true;candidates_=std::move(candidates);contours_->clear();placements_->setRowCount(0);layoutMode_->setCurrentIndex(0);
-    for(int i=0;i<candidates_.size();++i){auto b=contour::bounds(candidates_[i]);contours_->addItem(QString("轮廓 %1 · %2 × %3 mm · 面积 %4%5").arg(i+1).arg(value(b.width(),6),value(b.height(),6),value(candidates_[i].area(),3)).arg(candidates_[i].sourceAttributes=="panel-auto-approx"?" · 折线近似":""));}
+    for(int i=0;i<candidates_.size();++i){auto b=contour::bounds(candidates_[i]);contours_->addItem(QString("轮廓 %1 · %2 × %3 mm · 面积 %4%5").arg(i+1).arg(value(b.width(),6),value(b.height(),6),value(candidates_[i].area(),3)).arg(candidates_[i].sourceAttributes=="panel-auto-approx"?" · 折线近似":candidates_[i].sourceAttributes=="panel-spline-approx"?" · 样条近似":""));}
     refreshing_=false;regenerate();if(result_)tabs_->setCurrentIndex(1);
 }
 void PanelizationDialog::automaticPanel() {
@@ -1018,9 +1024,26 @@ void PanelizationDialog::automaticPanel() {
         }
         // Deterministic input order is essential for repeated near-coincident DXF projections.
         std::sort(input.begin(),input.end(),[](const Entity& a,const Entity& b){return a.id<b.id;});
-        setCandidates(contour::detect(input,tolerance_->value()/original_.mmPerUnit()));
+        bool approximated=findChild<QCheckBox*>("panelSplineApprox")->isChecked();
+        if(approximated){auto edges=io::DxfAdapter::panelSplineEdges(*sourceCanvas_->document,input,std::min(0.0005,tolerance_->value()));approximated=!edges.isEmpty();input.erase(std::remove_if(input.begin(),input.end(),[](const Entity& e){return e.kind==Kind::SplinePreview;}),input.end());input+=edges;}
+        auto candidates=contour::detect(input,tolerance_->value()/original_.mmPerUnit());
+        if(approximated)for(auto& e:candidates)e.sourceAttributes="panel-spline-approx";
+        setCandidates(candidates);
+        if(approximated)status_->setText(status_->text()+"\n样条按 0.0005 mm 受控误差近似为折线；请核对外形并为加工净距留余量。");
         if(result_&&candidates_.size()>1)status_->setText(status_->text()+"\n自动发现多个闭合轮廓，当前候选仅供预览；请选择与原单板一致的版本，不能按颜色认定最终版本。");
     } catch(const std::exception& e){result_.reset();candidates_.clear();refreshing_=true;contours_->clear();refreshing_=false;status_->setText(errorText(e));tabs_->setCurrentIndex(0);if(material_)material_->setCurrentSet(std::nullopt);}
+}
+bool PanelizationDialog::confirmOutputContour() {
+    if(contours_->currentIndex()<0||contours_->currentIndex()>=candidates_.size())return false;
+    const auto& selected=candidates_[contours_->currentIndex()];auto box=contour::bounds(selected);bool ambiguous=false;
+    if(automaticCandidates_)for(int i=0;i<candidates_.size();++i)if(i!=contours_->currentIndex()) {
+        auto other=contour::bounds(candidates_[i]);
+        if(geo::length(other.topLeft(),box.topLeft())<tolerance_->value()*4&&geo::length(other.bottomRight(),box.bottomRight())<tolerance_->value()*4
+           &&std::abs(selected.area()-candidates_[i].area())>tolerance_->value()*(selected.length()+candidates_[i].length()))ambiguous=true;
+    }
+    if(!ambiguous&&selected.sourceAttributes!="panel-auto-approx"&&selected.sourceAttributes!="panel-spline-approx")return true;
+    QString warning=selected.sourceAttributes=="panel-spline-approx"?"当前轮廓含样条折线近似（最大误差 0.0005 mm），不保留原始 SPLINE。":"原图存在相近候选，或当前轮廓经过折线区域合并。";
+    return QMessageBox::question(this,"确认自动识别外形",warning+QString("\n当前 %1 × %2 mm，面积 %3 mm²。请核对凹口、修改版、内部槽及原图方向；为加工净距留余量。\n确定使用当前外形生成或导出拼版？").arg(value(box.width(),6),value(box.height(),6),value(selected.area(),3)),QMessageBox::Yes|QMessageBox::No,QMessageBox::No)==QMessageBox::Yes;
 }
 void PanelizationDialog::accept() {
     try {
@@ -1028,17 +1051,7 @@ void PanelizationDialog::accept() {
         if(!result_)automaticPanel();
         if(!result_){QMessageBox::warning(this,"无法生成拼版",status_->text());return;}
         regenerate();if(!result_){QMessageBox::warning(this,"无法生成拼版",status_->text());return;}
-        if(automaticCandidates_&&contours_->currentIndex()>=0) {
-            const auto& selected=candidates_[contours_->currentIndex()];auto box=contour::bounds(selected);bool ambiguous=false;
-            for(int i=0;i<candidates_.size();++i)if(i!=contours_->currentIndex()) {
-                auto other=contour::bounds(candidates_[i]);
-                if(geo::length(other.topLeft(),box.topLeft())<tolerance_->value()*4&&geo::length(other.bottomRight(),box.bottomRight())<tolerance_->value()*4
-                   &&std::abs(selected.area()-candidates_[i].area())>tolerance_->value()*(selected.length()+candidates_[i].length()))ambiguous=true;
-            }
-            if((ambiguous||selected.sourceAttributes=="panel-auto-approx")&&QMessageBox::question(this,"确认自动识别外形",
-                QString("原图存在同尺寸不同形状的候选，或当前候选经过折线区域合并。\n当前 %1 × %2 mm，面积 %3 mm²。\n请核对凹口、修改版及原图方向；自动识别不能判断最终制造版本。\n确定使用当前预览外形生成拼版？").arg(value(box.width(),6),value(box.height(),6),value(selected.area(),3)),
-                QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
-        }
+        if(!confirmOutputContour())return;
         generated_=engineering::panel::drawing(*result_,options(),content_->currentIndex()==1,dimensions_->isChecked(),reference_->isChecked());
         generated_->protectedSourcePaths=original_.protectedSourcePaths;if(!original_.path.isEmpty())generated_->protectedSourcePaths.append(original_.path);generated_->protectedSourcePaths+=referenceSources_;
         QDialog::accept();
@@ -1166,6 +1179,7 @@ void PanelizationDialog::addCornerAuxFeatures() {
 void PanelizationDialog::exportFiles() {
     if(auto* mode=findChild<QComboBox*>("panelAutoMode");mode&&mode->currentIndex()==0&&!pairResultReady_){QMessageBox::warning(this,"尚未生成对拼","请先点击“生成拼版图”，等待两块正反对拼完成；默认阵列不能作为对拼导出。");return;}
     if(!result_){QMessageBox::warning(this,"没有有效拼版","请先确认正确外轮廓并修正参数。");return;}
+    if(!confirmOutputContour())return;
     QStringList formats;if(dxf_->isChecked())formats<<"dxf";if(pdf_->isChecked())formats<<"pdf";if(dwg_->isChecked())formats<<"dwg";
     if(formats.isEmpty()){QMessageBox::warning(this,"选择格式","请至少选择一种输出格式。");return;}
     auto file=QFileDialog::getSaveFileName(this,"选择输出文件基名（各格式共用）",original_.title+"-panel.dxf","拼版文件 (*.dxf *.pdf *.dwg)");if(file.isEmpty())return;

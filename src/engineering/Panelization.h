@@ -83,6 +83,10 @@ struct NestSettings {
 };
 OptimizeResult nest(const Entity& source,const Options& fixedOptions,const NestSettings& settings={},
                     const std::function<bool()>& cancelled={});
+// Two-axis contact search for an opposite-rotation pair, followed by repetition
+// of the verified pair cells. Unlike alternatingRows, the pair may shift in Y.
+OptimizeResult offsetPairs(const Entity& source,const Options& fixedOptions,const NestSettings& settings={},
+                           const std::function<bool()>& cancelled={});
 // Repeating rows of alternating 180-degree PCS, with every second row reversed.
 // The two horizontal pitches are derived from the actual outlines, not boxes.
 OptimizeResult alternatingRows(const Entity& source,const Options& fixedOptions,

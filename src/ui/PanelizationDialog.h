@@ -83,6 +83,7 @@ private:
     void cancelOptimizeAndWait();
     void confirmContour();
     void automaticPanel();
+    bool confirmOutputContour();
     void setCandidates(QVector<Entity> candidates);
     void regenerate();
     void updatePreview();

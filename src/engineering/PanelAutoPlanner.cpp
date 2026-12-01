@@ -20,9 +20,9 @@ OptimizeResult autoPairPanel(const Entity& source,const Options& input,const Nes
     if(!std::isfinite(searchExtent)||searchExtent>1e6)fail("对拼外形或净距超过搜索范围。");
     Options search=input;search.fixedPanel=true;search.independent=false;search.placements.clear();search.fitCount=false;search.explicitPitch=false;
     search.panelWidth=search.panelHeight=searchExtent;search.left=search.right=search.bottom=search.top=2;
-    search.rotation=90;search.gapX=search.gapY=search.minimumGap;search.rails=false;search.automaticBridges=false;search.frameRadius=0;
-    NestSettings budget=settings;budget.quarterTurn=false;budget.maxPieces=2;budget.maxChecks=std::min(settings.maxChecks,10000);budget.maxMilliseconds=std::min(settings.maxMilliseconds,5000);
-    auto found=alternatingRows(source,search,budget,cancelled);
+    search.gapX=search.gapY=search.minimumGap;search.rails=false;search.automaticBridges=false;search.frameRadius=0;
+    NestSettings budget=settings;budget.maxPieces=2;budget.maxChecks=std::min(settings.maxChecks,20000);budget.maxMilliseconds=std::min(settings.maxMilliseconds,5000);
+    auto found=offsetPairs(source,search,budget,cancelled);
     if(found.cancelled)return found;
     if(found.pieces!=2){found.pieces=0;found.message="未找到满足净距的两块正反对拼；请检查轮廓和净距。";return found;}
     auto pair=generate(source,found.options,true);auto box=pair.arrayBounds;
@@ -31,8 +31,8 @@ OptimizeResult autoPairPanel(const Entity& source,const Options& input,const Nes
     for(auto& p:result.placements)p.offset+=QPointF(result.left+safety-box.left(),result.bottom+safety-box.top());
     if(result.panelWidth>1e6||result.panelHeight>1e6)fail("对拼外框超过尺寸限制。");
     auto checked=generate(source,result,true);if(checked.pcs.size()!=2)fail("对拼校验失败。");
-    found.options=result;found.pieces=2;found.message=QString("正反对拼：2 PCS，最小净距 %1 mm；外框由预留自动计算，不含工艺边、连接筋与辅助孔。双轮廓和短线仅预览，须人工复核。")
-        .arg(value(checked.minimumGap,4));return found;
+    found.options=result;found.pieces=2;found.message=QString("正反对拼：2 PCS，最小净距 %1 mm；X/Y 双向错位搜索，外框由预留自动计算，不含工艺边、连接筋与辅助孔。%2双轮廓和短线仅预览，须人工复核。")
+        .arg(value(checked.minimumGap,4)).arg(found.truncated?"部分搜索达到预算，未穷举。":"");return found;
 }
 
 OptimizeResult autoPanelize(const Entity& source,const Options& input,const NestSettings& settings,const std::function<bool()>& cancelled){
@@ -56,20 +56,21 @@ OptimizeResult autoPanelize(const Entity& source,const Options& input,const Nest
     const double slack=std::max(0.00001,input.tolerance*0.05);regular.gapX=std::max(input.gapX,input.minimumGap+slack);regular.gapY=std::max(input.gapY,input.minimumGap+slack);
     auto first=int(geo::normalizeAngle(input.rotation));QVector<int> angles=settings.quarterTurn?QVector<int>{first,(first+90)%360}:QVector<int>{first};
     for(int angle:angles){if(stopped())break;regular.rotation=angle;++checked;publish(regular,"规则阵列");}
-    auto stage=[&](bool alternating,int maxChecks,int maxMilliseconds){
+    auto stage=[&](int method,int maxChecks,int maxMilliseconds){
         if(stopped()||maxChecks<1||maxMilliseconds<1)return;
         NestSettings local=settings;local.maxChecks=maxChecks;local.maxMilliseconds=maxMilliseconds;
         Options options=input;options.independent=false;options.placements.clear();options.fitCount=false;options.explicitPitch=false;
         if(input.explicitPitch)options.gapX=options.gapY=input.minimumGap;
-        try{auto result=alternating?alternatingRows(source,options,local,cancelled):nest(source,options,local,cancelled);
+        try{auto result=method==0?offsetPairs(source,options,local,cancelled):method==1?alternatingRows(source,options,local,cancelled):nest(source,options,local,cancelled);
             checked+=result.considered;rejected+=result.rejected;truncated|=result.truncated;
             if(result.cancelled)return;
-            if(result.pieces)publish(result.options,alternating?"交错异形":"异形套排");}
+            if(result.pieces)publish(result.options,method==0?"二维错位对拼":method==1?"交错异形":"异形套排");}
         catch(const std::exception&){++rejected;}
     };
-    const int alternatingBudget=settings.maxChecks/2;stage(true,alternatingBudget,std::min(settings.maxMilliseconds/2,int(settings.maxMilliseconds-timer.elapsed())));
+    stage(0,settings.maxChecks/3,std::min(settings.maxMilliseconds/3,int(settings.maxMilliseconds-timer.elapsed())));
+    const int alternatingBudget=settings.maxChecks/3;stage(1,alternatingBudget,std::min(settings.maxMilliseconds/3,int(settings.maxMilliseconds-timer.elapsed())));
     int remainingChecks=std::max(0,settings.maxChecks-checked);int remainingMs=std::max(0,int(settings.maxMilliseconds-timer.elapsed()));
-    stage(false,remainingChecks,remainingMs);
+    stage(2,remainingChecks,remainingMs);
     if(cancelled&&cancelled()){out={};out.cancelled=true;out.message="自动拼版已取消，未应用结果。";return out;}
     truncated|=timer.elapsed()>=settings.maxMilliseconds;out.considered=checked;out.rejected=rejected;out.truncated=truncated;
     if(out.pieces)out.message=QString("自动拼版：%1 PCS；最佳方案：%2；检查 %3 次。%4仅使用当前单板，不读取参考文件；有限搜索不保证全局最优，工艺需复核。")

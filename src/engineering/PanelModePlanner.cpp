@@ -1,5 +1,6 @@
 #include "PanelModePlanner.h"
 #include "core/ContourOperations.h"
+#include <QElapsedTimer>
 #include <algorithm>
 #include <stdexcept>
 
@@ -33,7 +34,15 @@ ModeComparison compareModes(const Entity& source,const Options& base,const fpc::
             }else{
                 process.explicitPitch=false;
                 if(base.explicitPitch)process.gapY=process.minimumGap;
-                if(mode==LayoutStrategy::Alternating)found=alternatingRows(source,process,settings,cancelled);
+                if(mode==LayoutStrategy::Alternating){
+                    QElapsedTimer timer;timer.start();auto local=settings;local.maxChecks=std::max(1,settings.maxChecks/2);local.maxMilliseconds=std::max(1,settings.maxMilliseconds/2);
+                    found=offsetPairs(source,process,local,cancelled);
+                    int checks=settings.maxChecks-found.considered,ms=int(settings.maxMilliseconds-timer.elapsed());
+                    if(!found.cancelled&&checks>0&&ms>0){local.maxChecks=checks;local.maxMilliseconds=ms;auto rows=alternatingRows(source,process,local,cancelled);
+                        int considered=found.considered+rows.considered,rejected=found.rejected+rows.rejected;bool truncated=found.truncated||rows.truncated;
+                        if(rows.cancelled||rows.pieces>found.pieces)found=rows;
+                        found.considered=considered;found.rejected=rejected;found.truncated=truncated;}
+                }
                 else {auto config=settings;config.fillSingles=true;config.pairSeedOnly=mode==LayoutStrategy::PairFill;
                     if(config.pairSeedOnly){config.quarterTurn=false;config.denseLattice=false;}
                     found=nest(source,process,config,cancelled);}

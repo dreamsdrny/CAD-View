@@ -291,6 +291,37 @@ private slots:
         qInfo()<<"Production mark drawing:"<<d.entities.size()<<"entities,"<<hatchCount<<"solid hatches";
         for(const auto& warning:d.warnings)qInfo().noquote()<<warning;
     }
+    void gapBoundsPruningMatchesExhaustiveArcs() {
+        // Compare the acceleration against the same exact arc/segment routines
+        // without pruning, including negative bulges and curved extrema.
+        quint32 seed=1234567;auto random=[&](){seed=1664525u*seed+1013904223u;return double(seed%20001)/1000.-10.;};
+        for(int iteration=0;iteration<100;++iteration){
+            Entity a,b;a.kind=b.kind=Kind::Polyline;a.closed=b.closed=true;
+            for(int i=0;i<8;++i){a.points.append({random(),random()});b.points.append({random()+15,random()+5});a.bulges.append(i%3==0?random()/10:0);b.bulges.append(i%2==0?random()/10:0);}
+            double exhaustive=std::numeric_limits<double>::infinity();
+            for(int i=0;i<8;++i)for(int j=0;j<8;++j){auto a0=a.points[i],a1=a.points[(i+1)%8],b0=b.points[j],b1=b.points[(j+1)%8];
+                auto aa=geo::bulgeArc(a0,a1,a.bulges[i]),bb=geo::bulgeArc(b0,b1,b.bulges[j]);std::optional<geo::Closest> c;
+                if(aa&&bb)c=geo::closestArcs(*aa,*bb);else if(aa)c=geo::closestArcSegment(*aa,b0,b1);else if(bb)c=geo::closestArcSegment(*bb,a0,a1);else c=geo::closestSegments(a0,a1,b0,b1);
+                if(c)exhaustive=std::min(exhaustive,c->distance);
+            }
+            auto actual=measure::gap(a,b);QVERIFY(actual);QVERIFY(std::abs(actual->edgeDistance-exhaustive)<1e-8);
+        }
+    }
+    void boundedSplinePanelApproximationIsExplicit() {
+        QByteArray source="0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n8\n71\n2\n72\n6\n73\n3\n40\n0\n40\n0\n40\n0\n40\n1\n40\n1\n40\n1\n"
+            "41\n1\n41\n0.5\n41\n1\n10\n0\n20\n0\n30\n0\n10\n1\n20\n2\n30\n0\n10\n2\n20\n0\n30\n0\n0\nENDSEC\n0\nEOF\n";
+        auto d=io::DxfAdapter::parse(source);auto preview=d.entities.values();QCOMPARE(preview.size(),1);QVERIFY(preview.first().readOnly);
+        auto edges=io::DxfAdapter::panelSplineEdges(d,preview,0.0005);QCOMPARE(edges.size(),1);QCOMPARE(edges.first().kind,Kind::Polyline);QVERIFY(!edges.first().readOnly);QVERIFY(!edges.first().closed);
+        QCOMPARE(edges.first().points.first(),QPointF(0,0));QCOMPARE(edges.first().points.last(),QPointF(2,0));
+        for(int i=0;i<=1000;++i){double t=i/1000.,a=(1-t)*(1-t),b=t*(1-t),c=t*t,w=a+b+c;QPointF p((b+2*c)/w,2*b/w);double best=1e9;
+            for(int j=1;j<edges.first().points.size();++j)best=std::min(best,geo::length(p,geo::project(p,edges.first().points[j-1],edges.first().points[j])));
+            QVERIFY(best<=0.000501);}
+        QCOMPARE(d.entities.values(),preview);QVERIFY(io::DxfAdapter::serialize(d).contains("0\nSPLINE\n"));
+        auto changed=preview;changed.first().points[0]+=QPointF(1,0);QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::panelSplineEdges(d,changed,0.0005),std::runtime_error);
+        auto nested=preview;nested.first().sourceKey="12/0";QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::panelSplineEdges(d,nested,0.0005),std::runtime_error);
+        QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::panelSplineEdges(d,preview,0),std::runtime_error);
+        auto closed=source;closed.replace("70\n8\n71\n2","70\n9\n71\n2");auto closedDoc=io::DxfAdapter::parse(closed);QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::panelSplineEdges(closedDoc,closedDoc.entities.values(),0.0005),std::runtime_error);
+    }
     void importedTextAndDimensionPreviews() {
         auto source=textDimensionFixture();auto d=io::DxfAdapter::parse(source);
         QCOMPARE(d.entities.size(),4);int texts=0,lines=0;

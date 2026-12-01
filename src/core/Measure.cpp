@@ -11,6 +11,16 @@ bool roundKind(Kind kind) {return kind==Kind::Circle||kind==Kind::Arc;}
 geo::Arc asArc(const Entity& e) {return {e.points[0],e.radius,e.kind==Kind::Circle?0:e.start,e.kind==Kind::Circle?360:e.sweep};}
 
 struct Segment { QPointF a,b; std::optional<geo::Arc> arc; };
+QRectF segmentBounds(const Segment& segment) {
+    double xmin=std::min(segment.a.x(),segment.b.x()),xmax=std::max(segment.a.x(),segment.b.x());
+    double ymin=std::min(segment.a.y(),segment.b.y()),ymax=std::max(segment.a.y(),segment.b.y());
+    if(segment.arc)for(double angle:{0.,90.,180.,270.})if(geo::angleOnArc(angle,segment.arc->start,segment.arc->sweep)){
+        auto p=geo::arcPointAt(*segment.arc,angle);xmin=std::min(xmin,p.x());xmax=std::max(xmax,p.x());ymin=std::min(ymin,p.y());ymax=std::max(ymax,p.y());
+    }
+    // Expand slightly so floating-point error can never prune an actual minimum.
+    double slack=1e-10*std::max({1.,std::abs(xmin),std::abs(xmax),std::abs(ymin),std::abs(ymax)});
+    return QRectF(QPointF(xmin-slack,ymin-slack),QPointF(xmax+slack,ymax+slack));
+}
 QVector<Segment> segmentsOf(const Entity& e) {
     QVector<Segment> result;
     if(e.kind==Kind::Line) {
@@ -118,11 +128,15 @@ std::optional<Gap> gap(const Entity& first,const Entity& second) {
         if(qint64(first.points.size())*second.points.size()>10000000)return std::nullopt;
         auto xs=segmentsOf(first),ys=segmentsOf(second);
         if(qint64(xs.size())*ys.size()>10000000)return std::nullopt;
+        QVector<QRectF> xboxes,yboxes;xboxes.reserve(xs.size());yboxes.reserve(ys.size());
+        for(const auto& s:xs)xboxes.append(segmentBounds(s));
+        for(const auto& s:ys)yboxes.append(segmentBounds(s));
         std::optional<geo::Closest> best;
         Segment winnerFirst{},winnerSecond{};
-        for(const auto& x:xs) for(const auto& y:ys) {
-            auto c=segmentGap(x,y);
-            if(c&&(!best||c->distance<best->distance)) {best=c;winnerFirst=x;winnerSecond=y;}
+        for(qsizetype i=0;i<xs.size();++i)for(qsizetype j=0;j<ys.size();++j) {
+            if(best&&geo::boxGap(xboxes[i],yboxes[j])>best->distance)continue;
+            auto c=segmentGap(xs[i],ys[j]);
+            if(c&&(!best||c->distance<best->distance)) {best=c;winnerFirst=xs[i];winnerSecond=ys[j];}
         }
         if(!best) return std::nullopt;
         Gap result;

@@ -596,6 +596,62 @@ Tags dimensionBlock(const Entity& e,QString name,int units) {
 Tags newLayer(const Layer& l) {return {tag(0,"LAYER"),tag(100,"AcDbSymbolTableRecord"),tag(100,"AcDbLayerTableRecord"),tag(2,l.name),tag(70,l.locked?4.:0.),tag(62,l.visible?7.:-7.),tag(6,"CONTINUOUS"),tag(420,double(l.color.rgb()&0xffffff)),tag(370,std::round(l.lineweight*100))};}
 QByteArray encode(const Tags& t){QByteArray out;for(const auto& p:t){out+=QByteArray::number(p.code);out+='\n';out+=p.raw;out+='\n';}return out;}
 }
+QVector<Entity> DxfAdapter::panelSplineEdges(const Document& document,const QVector<Entity>& selected,double maxDeviationMm) {
+    if(!std::isfinite(maxDeviationMm)||maxDeviationMm<0.000001||maxDeviationMm>0.1)fail("样条近似误差必须为 0.000001–0.1 mm。");
+    double scale=document.mmPerUnit();if(!std::isfinite(scale)||scale<=0)fail("样条图纸单位无效。");
+    QHash<QString,Entity> wanted;
+    for(const auto& e:selected)if(e.kind==Kind::SplinePreview){
+        if(!e.sourceKey.endsWith("/preview")||!document.baseline.contains(e.sourceKey)||document.baseline.value(e.sourceKey)!=e)fail("仅支持未修改的顶层 DXF 样条；不支持块中的样条或已修改预览。");
+        wanted.insert(e.sourceKey.section('/',0,0),e);
+    }
+    if(wanted.isEmpty())return {};
+    if(document.sourceDxf.isEmpty())fail("没有样条原始 DXF 数据，不能用显示预览代替精度控制。");
+    auto recs=records(parseTags(document.sourceDxf));QVector<Entity> output;
+    const double tolerance=maxDeviationMm/scale;
+    struct H {double x,y,w;};
+    auto blend=[](const H& a,const H& b,double t){return H{a.x*(1-t)+b.x*t,a.y*(1-t)+b.y*t,a.w*(1-t)+b.w*t};};
+    for(const auto& r:recs){
+        if(!wanted.contains(r.key))continue;
+        if(r.type!="SPLINE"||!model(r)||!planar(r.tags))fail("样条记录不是受支持的二维顶层 SPLINE。");
+        const auto& t=r.tags;int degree=intNum(t,71),count=intNum(t,73),knotCount=intNum(t,72);
+        if((intNum(t,70)&3)||degree<1||degree>8||count<=degree||count>1000||knotCount!=count+degree+1)fail("样条必须是非周期、非闭合且带 1000 个以内控制点的 1–8 次曲线。");
+        QVector<QPointF> points;QVector<double> knots,weights;
+        for(const auto& p:t){if(p.code==10)points.append({num(Tags{p},10),0});else if(p.code==20&&!points.isEmpty())points.last().setY(num(Tags{p},20));else if(p.code==30&&num(Tags{p},30)!=0)fail("不支持三维样条。");else if(p.code==40)knots.append(num(Tags{p},40));else if(p.code==41)weights.append(num(Tags{p},41));}
+        if(points.size()!=count||knots.size()!=knotCount||(!weights.isEmpty()&&weights.size()!=count)||!std::is_sorted(knots.cbegin(),knots.cend())||knots[degree]>=knots[count])fail("样条控制点、权重或节点向量无效。");
+        for(int i=0;i<=degree;++i)if(knots[i]!=knots[degree]||knots[count+i]!=knots[count])fail("仅支持端点夹持的样条，不能保证其他端点的近似误差。");
+        QVector<H> controls;for(int i=0;i<count;++i){double w=weights.isEmpty()?1:weights[i];if(!std::isfinite(w)||w<=0||!geo::finite(points[i]))fail("样条权重和控制点必须有效且权重为正。");controls.append({points[i].x()*w,points[i].y()*w,w});}
+        // Knot insertion converts each span to a rational Bezier curve. Its
+        // positive-weight convex hull bounds the deviation from a chord.
+        QVector<double> interior;for(int i=degree+1;i<count;++i)if(knots[i]>knots[degree]&&knots[i]<knots[count]&&(interior.isEmpty()||interior.last()!=knots[i]))interior.append(knots[i]);
+        for(double u:interior){
+            int multiplicity=std::count(knots.cbegin(),knots.cend(),u);if(multiplicity>degree)fail("样条存在不连续节点，无法拼接。");
+            while(multiplicity<degree){
+                int n=controls.size()-1,k=int(std::upper_bound(knots.cbegin(),knots.cend(),u)-knots.cbegin())-1;QVector<H> next(n+2);
+                for(int i=0;i<=k-degree;++i)next[i]=controls[i];
+                for(int i=k-multiplicity;i<=n;++i)next[i+1]=controls[i];
+                for(int i=k-degree+1;i<=k-multiplicity;++i){double denom=knots[i+degree]-knots[i];if(denom<=0)fail("样条节点退化。");next[i]=blend(controls[i-1],controls[i],(u-knots[i])/denom);}
+                knots.insert(k+1,u);controls=std::move(next);++multiplicity;
+                if(controls.size()>20000)fail("样条分段超出计算预算。");
+            }
+        }
+        Entity edge=wanted.value(r.key);edge.kind=Kind::Polyline;edge.readOnly=false;edge.closed=false;edge.points.clear();edge.bulges.clear();edge.widths.clear();edge.constantWidth=0;edge.sourceAttributes="panel-spline-approx";
+        auto euclidean=[&](const H& h){if(!std::isfinite(h.w)||h.w<=0)fail("样条权重退化。");QPointF p(h.x/h.w,h.y/h.w);if(!geo::finite(p))fail("样条坐标无效。");return p;};
+        std::function<void(const QVector<H>&,int)> flatten=[&](const QVector<H>& bezier,int depth){
+            auto a=euclidean(bezier.first()),b=euclidean(bezier.last());double error=0;
+            for(const auto& h:bezier){auto p=euclidean(h);error=std::max(error,geo::length(p,geo::project(p,a,b)));}
+            if(error<=tolerance){if(edge.points.isEmpty())edge.points.append(a);if(geo::length(edge.points.last(),b)>geo::epsilon)edge.points.append(b);return;}
+            if(depth>=30||edge.points.size()>20000)fail("样条近似超出精度或顶点预算；请简化图形或增大公差。");
+            QVector<H> work=bezier,left{work.first()},right{work.last()};
+            while(work.size()>1){QVector<H> next;for(int i=0;i+1<work.size();++i)next.append(blend(work[i],work[i+1],0.5));work=std::move(next);left.append(work.first());right.prepend(work.last());}
+            flatten(left,depth+1);flatten(right,depth+1);
+        };
+        for(int span=degree;span<controls.size();++span)if(knots[span]<knots[span+1]){QVector<H> bezier;for(int i=span-degree;i<=span;++i)bezier.append(controls[i]);flatten(bezier,0);}
+        if(edge.points.size()<2||edge.points.size()>20000)fail("样条近似无有效曲线或顶点过多。");
+        output.append(edge);wanted.remove(r.key);
+    }
+    if(!wanted.isEmpty())fail("无法找到全部样条原始记录，不能安全近似。");
+    return output;
+}
 Document DxfAdapter::read(const QString& path,const DxfReadOptions& options) {
     QFile file(path);if(!file.open(QIODevice::ReadOnly))fail(file.errorString());
     if(file.size()>options.maxBytes)fail("DXF 文件超过大小限制。");

@@ -14,6 +14,60 @@ class PanelizationTests : public QObject {
     Q_OBJECT
     Entity shape() const {Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{65.3,0},{65.3,14.4},{48,14.4},{48,22.9},{36,22.9},{36,12.1},{0,12.1}};return e;}
 private slots:
+    void actual847SplineAndTenPiecesNoReference() {
+        auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_847");if(path.isEmpty())QSKIP("real 847 input required");
+        auto d=io::DxfAdapter::read(path);auto input=d.entities.values();std::sort(input.begin(),input.end(),[](const Entity& a,const Entity& b){return a.id<b.id;});
+        auto converted=io::DxfAdapter::panelSplineEdges(d,input,0.0005);QCOMPARE(converted.size(),21);
+        auto prefix=qEnvironmentVariable("CAD_TEST_PANEL_OUT_847");if(!prefix.isEmpty()){Document edges;edges.units=4;for(auto e:converted){for(auto& p:e.points)p*=d.mmPerUnit();e.id=0;e.sourceKey.clear();edges.load(e);}io::DxfAdapter::write(edges,prefix+"-splines.dxf");}
+        input.erase(std::remove_if(input.begin(),input.end(),[](const Entity& e){return e.kind==Kind::SplinePreview;}),input.end());input+=converted;
+        auto loops=contour::detect(input,0.001/d.mmPerUnit());QVERIFY(!loops.isEmpty());Document detected;detected.units=4;
+        for(auto e:loops){for(auto& p:e.points)p*=d.mmPerUnit();e.radius*=d.mmPerUnit();e.id=0;e.sourceKey.clear();detected.load(e);}
+        if(!prefix.isEmpty())io::DxfAdapter::write(detected,prefix+"-contours.dxf");
+        Entity source=loops.first();for(auto& p:source.points)p*=d.mmPerUnit();source.radius*=d.mmPerUnit();
+        Options o;o.fixedPanel=true;o.panelWidth=155;o.panelHeight=154;o.minimumGap=2.0;o.gapX=o.gapY=2;o.rails=false;o.automaticBridges=false;o.innerContours.clear();
+        for(int i=1;i<loops.size();++i){auto slot=loops[i];for(auto& p:slot.points)p*=d.mmPerUnit();slot.radius*=d.mmPerUnit();if(contour::bounds(source).contains(contour::bounds(slot))&&slot.area()<source.area()*0.25)o.innerContours.append(slot);}
+        QCOMPARE(o.innerContours.size(),2);auto box=contour::bounds(source);QVERIFY(std::abs(box.width()-15.2179)<0.002);QVERIFY(std::abs(box.height()-116.892)<0.002);
+        auto best=autoPanelize(source,o);QVERIFY2(best.pieces>=10,qPrintable(best.message));auto layout=generate(source,best.options,true);
+        QCOMPARE(layout.pcs.size(),10);QCOMPARE(layout.inners.size(),10);QVERIFY(layout.minimumGap>=2.0);for(const auto& holes:layout.inners)QCOMPARE(holes.size(),2);
+        QSet<int> angles;for(const auto& p:best.options.placements)angles.insert(p.rotation);QVERIFY(angles.size()>1);
+        if(!prefix.isEmpty())io::DxfAdapter::write(drawing(layout,best.options,false,true,false),prefix+"-auto.dxf");
+    }
+    void actual906OffsetPairNoReference() {
+        auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_906");if(path.isEmpty())QSKIP("real single board required");
+        auto document=io::DxfAdapter::read(path);auto entities=document.entities.values();std::sort(entities.begin(),entities.end(),[](const Entity& a,const Entity& b){return a.id<b.id;});auto loops=contour::detect(entities,0.001/document.mmPerUnit());
+        Document detected;detected.units=4;
+        for(auto e:loops){for(auto& p:e.points)p*=document.mmPerUnit();e.radius*=document.mmPerUnit();detected.load(e);}
+        auto output=qEnvironmentVariable("CAD_TEST_PANEL_OUT_906");if(!output.isEmpty())io::DxfAdapter::write(detected,output+"-contours.dxf");
+        QVERIFY(!detected.entities.isEmpty());auto source=loops.first();for(auto& p:source.points)p*=document.mmPerUnit();source.radius*=document.mmPerUnit();
+        auto bounds=contour::bounds(source);QVERIFY(std::abs(bounds.width()-71.6619)<0.001);QVERIFY(std::abs(bounds.height()-65.4030)<0.001);
+        Options o;o.minimumGap=2.9;o.rails=false;o.automaticBridges=false;auto pair=autoPairPanel(source,o);QVERIFY2(pair.pieces==2,qPrintable(pair.message));auto result=generate(source,pair.options,true);
+        QVERIFY(result.minimumGap>=2.9);QVERIFY(result.arrayBounds.width()*result.arrayBounds.height()<6400);
+        auto delta=pair.options.placements[1].offset-pair.options.placements[0].offset;QVERIFY(std::abs(delta.x())>1);QVERIFY(std::abs(delta.y())>1);
+        for(const auto& e:result.pcs){QCOMPARE(e.points.size(),source.points.size());QCOMPARE(e.bulges,source.bulges);QVERIFY(std::abs(e.area()-source.area())<1e-6);}
+        if(!output.isEmpty())io::DxfAdapter::write(drawing(result,pair.options,false,true,false),output+"-pair.dxf");
+        o.fixedPanel=true;o.panelWidth=91.64682;o.panelHeight=182.539585;o.left=o.right=o.bottom=o.top=5;o.minimumGap=2.5;
+        auto full=offsetPairs(source,o);QVERIFY2(full.pieces>=4,qPrintable(full.message));auto layout=generate(source,full.options,true);qInfo()<<"906 full"<<layout.arrayBounds<<layout.minimumGap<<full.message;
+        QVERIFY(layout.minimumGap>=2.5);QCOMPARE(full.pairs,2);
+        if(!output.isEmpty())io::DxfAdapter::write(drawing(layout,full.options,false,true,false),output+"-set.dxf");
+        auto automatic=autoPanelize(source,o);QVERIFY2(automatic.pieces>=4,qPrintable(automatic.message));QCOMPARE(generate(source,automatic.options,true).pcs.size(),automatic.pieces);
+        if(!output.isEmpty())io::DxfAdapter::write(drawing(generate(source,automatic.options,true),automatic.options,false,true,false),output+"-auto.dxf");
+    }
+    void twoAxisPairsValidateLimitsSlotsAndCancellation() {
+        Entity s;s.kind=Kind::Polyline;s.closed=true;s.points={{0,0},{8,0},{8,7},{5,7},{5,9},{10,9},{10,11},{3,11},{3,5},{6,5},{6,2},{0,2}};
+        Entity slot;slot.kind=Kind::Polyline;slot.closed=true;slot.points={{0.5,0.5},{1.5,0.5},{1.5,1.5},{0.5,1.5}};
+        Options o;o.fixedPanel=true;o.panelWidth=40;o.panelHeight=40;o.left=1;o.right=2;o.bottom=3;o.top=4;o.minimumGap=0.3;o.rails=false;o.automaticBridges=false;o.innerContours={slot};
+        NestSettings budget;budget.maxChecks=5000;budget.maxMilliseconds=3000;budget.maxPieces=6;budget.quarterTurn=false;o.rotation=90;
+        auto pair=offsetPairs(s,o,budget);QVERIFY2(pair.pieces>0,qPrintable(pair.message));QVERIFY(pair.pieces<=6);QCOMPARE(pair.pieces%2,0);auto result=generate(s,pair.options,true);QVERIFY(result.minimumGap>=o.minimumGap);
+        for(int i=0;i<result.pcs.size();++i){QCOMPARE(result.inners[i].size(),1);QVERIFY(pair.options.placements[i].rotation==90||pair.options.placements[i].rotation==270);QVERIFY(contour::region(result.pcs[i]).contains(contour::region(result.inners[i][0])));}
+        auto stopped=offsetPairs(s,o,budget,[]{return true;});QVERIFY(stopped.cancelled);QCOMPARE(stopped.pieces,0);QVERIFY(stopped.options.placements.isEmpty());
+        int calls=0;stopped=offsetPairs(s,o,budget,[&]{return ++calls>200;});QVERIFY(stopped.cancelled);QCOMPARE(stopped.pieces,0);
+        auto tiny=budget;tiny.maxChecks=1;tiny.maxMilliseconds=1;auto limited=offsetPairs(s,o,tiny);QVERIFY(limited.considered<=1);QVERIFY(limited.truncated);if(limited.pieces)QCOMPARE(generate(s,limited.options,true).pcs.size(),limited.pieces);
+        auto invalid=o;invalid.fixedPanel=false;QVERIFY_EXCEPTION_THROWN(offsetPairs(s,invalid,budget),std::runtime_error);
+        invalid=o;invalid.rails=true;QVERIFY_EXCEPTION_THROWN(offsetPairs(s,invalid,budget),std::runtime_error);
+        invalid=o;invalid.bridges={{{0,0},{1,1},1}};QVERIFY_EXCEPTION_THROWN(offsetPairs(s,invalid,budget),std::runtime_error);
+        auto invalidBudget=budget;invalidBudget.maxPieces=401;QVERIFY_EXCEPTION_THROWN(offsetPairs(s,o,invalidBudget),std::runtime_error);
+        invalid=o;invalid.aux={{AuxFeature::Kind::MarkSquare,{20,20},39}};auto blocked=offsetPairs(s,invalid,budget);QCOMPARE(blocked.pieces,0);
+    }
     void referenceFreeAutoPlannerValidatesAndCancels() {
         Entity square;square.kind=Kind::Polyline;square.closed=true;square.points={{0,0},{10,0},{10,8},{0,8}};
         Options o;o.fixedPanel=true;o.panelWidth=42;o.panelHeight=30;o.left=o.right=o.bottom=o.top=1;o.minimumGap=0.5;o.gapX=o.gapY=0.5;o.rails=false;o.automaticBridges=false;

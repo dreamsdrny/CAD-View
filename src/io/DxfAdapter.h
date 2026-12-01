@@ -25,5 +25,8 @@ public:
     // atomic replacement. It must throw on conflict.
     static void write(const Document& document,const QString& path,const std::function<void()>& beforeCommit={});
     static bool sourceLayerInUse(const Document& document,const QString& layer);
+    // Explicit bounded-error panelization conversion of unchanged top-level
+    // SPLINE records. Does not make their ordinary drawing previews editable.
+    static QVector<Entity> panelSplineEdges(const Document& document,const QVector<Entity>& selected,double maxDeviationMm);
 };
 }

@@ -95,6 +95,14 @@ OptimizeResult nest(const Entity& input,const Options& base,const NestSettings& 
         QVector<PcsPlacement> list;for(int y=0;y<rows&&list.size()<settings.maxPieces;++y)for(int x=0;x<cols&&list.size()<settings.maxPieces;++x){QPointF offset=work.topLeft()+QPointF(x*dx,y*dy);if(!obstacles.isEmpty()&&!allowed(shifted(s,offset),{}))continue;list.append({offset,angle,0});}
         publish(list);if(stopped())break;
     }
+    // Seed the general nesting search with a continuous two-axis pair search.
+    // Coarse vertex contacts alone miss S/Z pairs whose X and Y both need tuning.
+    if(settings.maxChecks>=20&&settings.maxMilliseconds>=20&&!stopped()){
+        NestSettings local=settings;local.maxChecks=std::max(1,settings.maxChecks/4);local.maxMilliseconds=std::max(1,settings.maxMilliseconds/4);
+        auto paired=offsetPairs(input,base,local,cancelled);out.considered+=paired.considered;out.rejected+=paired.rejected;out.truncated|=paired.truncated;
+        if(paired.cancelled)out.cancelled=true;
+        else if(paired.pieces)publish(paired.options.placements);
+    }
     QVector<Pair> pairs;
     const int pairBudget=std::max(1,settings.maxChecks/3);
     const int pairStartChecks=out.considered;
