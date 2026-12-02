@@ -353,7 +353,15 @@ private slots:
         auto saved=io::DxfAdapter::serialize(d);
         QVERIFY(saved.contains("0\nDIMENSION\n"));QVERIFY(saved.contains("3\n{\\C1;First\\P\n"));
         QCOMPARE(io::DxfAdapter::parse(saved).entities.size(),4);
-        auto e=d.entities.begin().value(),changed=e;changed.translate({1,0});d.commit("invalid",{e},{changed});
+        // QHash iteration order is seed-randomised, so taking begin() picked a
+        // different entity on each run and made this assertion flaky. Pick the
+        // lowest-id read-only text without the supported DIMENSION text editor.
+        // A dimension label is intentionally movable; using it here does not
+        // exercise the prohibited preview edit at all.
+        Entity e;for(auto it=d.entities.cbegin();it!=d.entities.cend();++it)
+            if(it.value().readOnly&&it.value().kind==Kind::Text&&it.value().dimensionTextKey.isEmpty()&&(e.points.isEmpty()||it.key()<e.id))e=it.value();
+        QVERIFY(!e.points.isEmpty());
+        auto changed=e;changed.translate({1,0});d.commit("invalid",{e},{changed});
         QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::serialize(d),std::runtime_error);
         io::DxfReadOptions options;options.maxExpandedEntities=1;
         QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::parse(source,options),std::runtime_error);

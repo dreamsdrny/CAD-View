@@ -5,12 +5,24 @@
 namespace cad::contour {
 // Geometric bounds, excluding stroke width, text, and display padding.
 QRectF bounds(const Entity& entity);
+// Report of what a contour repair had to change. A stitched gap is a straight
+// segment the drawing did not contain, so the caller must surface every entry
+// and require confirmation before the outline may drive manufacturing.
+struct Repair {
+    QVector<QPair<QPointF,QPointF>> stitches; // bridged open ends, drawing units
+    int degenerate=0;                         // edges shorter than the join tolerance
+    int branches=0;                           // vertices where detail lines met the contour
+    QRectF extent;                            // bbox of all measurable input geometry
+};
 // Join ONLY explicitly selected line/arc/polyline edges. Ambiguous junctions fail.
-QVector<Entity> assemble(const QVector<Entity>& edges, double joinTolerance=0.001);
+// stitchLength>0 additionally bridges open ends up to that length (drawing units).
+QVector<Entity> assemble(const QVector<Entity>& edges, double joinTolerance=0.001,
+                         double stitchLength=0, Repair* repair=nullptr);
 // Discover closed faces in a drawing/selection; ignore annotations, holes-only
 // circles, dangling edges and duplicate projections. Returns candidates, not
 // an approval of an ambiguous manufacturing revision.
-QVector<Entity> detect(const QVector<Entity>& entities,double joinTolerance=0.001);
+QVector<Entity> detect(const QVector<Entity>& entities,double joinTolerance=0.001,
+                       double stitchLength=0, Repair* repair=nullptr);
 void validate(const Entity& loop, double tolerance=0.001);
 QPainterPath region(const Entity& loop, double tolerance=0.001);
 // Explicit preview geometry only. Offset is tessellated and may fail for

@@ -209,9 +209,12 @@ QVector<Scheme> compare(const Material& m,const QVector<SetSpec>& sets) {
 SetSpec fromPanel(QString name,const panel::Result& r,const panel::Options& options) {
     SetSpec s;s.name=std::move(name);s.width=r.panelBounds.width();s.height=r.panelBounds.height();s.units=r.pcs.size();s.unitArea=r.source.area();s.left=options.left;s.right=options.right;s.bottom=options.bottom;s.top=options.top;
     s.hasGeometry=true;s.source=r.source;s.options=options;
-    // Source in a SET snapshot is normalised; all PCS-local internal contours
-    // must share that origin when the detailed WPNL is regenerated.
-    for(auto& in:s.options.innerContours)in.translate(-r.sourceOrigin);
+    // `r.source` already carries the normalisation and any approved mirror, so
+    // the snapshot must not re-apply either: internal contours are stored in the
+    // same frame the result used, and the mirror flags are cleared to keep a
+    // regenerated SET identical to the one that was verified.
+    s.options.innerContours=r.inner;
+    s.options.mirrorX=s.options.mirrorY=false;
     return s;
 }
 SearchResult search(const Material& m,const Entity& pcs,const panel::Options& process,const SearchOptions& settings,const std::function<bool()>& cancelled,const std::function<void(int,int)>& progress) {
@@ -219,7 +222,7 @@ SearchResult search(const Material& m,const Entity& pcs,const panel::Options& pr
     if(settings.maxRows<1||settings.maxColumns<1||settings.maxRows>400||settings.maxColumns>400||settings.minPieces<1||settings.maxPieces<settings.minPieces||settings.maxPieces>400||settings.maxResults<1||settings.maxResults>50)fail("自动搜索范围无效：PCS 最多 400，保留方案最多 50。");
     for(double v:{settings.minSetWidth,settings.minSetHeight,settings.maxSetWidth,settings.maxSetHeight})if(!std::isfinite(v)||v<0||v>100000)fail("SET 工艺尺寸上下限无效。");
     if(settings.maxSetWidth<=0||settings.maxSetHeight<=0||settings.minSetWidth>settings.maxSetWidth||settings.minSetHeight>settings.maxSetHeight)fail("SET 尺寸上限必须大于零且不小于下限。");
-    if(process.rails&&std::min({process.left,process.right,process.bottom,process.top})+1e-9<process.railWidth+process.railClearance)fail("SET 工艺边预留不足，先在拼版界面调整工艺边宽度/净距。");
+    if(process.rails&&!panel::railMarginsFit(process,1e-9))fail("SET 带工艺边那一侧的预留不足，先在拼版界面调整工艺边宽度/净距。");
     SearchResult output;QVector<Scheme> proposals;QSet<QString> seen;QElapsedTimer timer;timer.start();qsizetype proposalPlacements=0;
     QVector<int> angles=settings.allowPcsQuarterTurn?QVector<int>{0,90}:QVector<int>{int(geo::normalizeAngle(process.rotation))};
     int maxRows=settings.automaticCounts?settings.maxPieces:settings.maxRows,maxCols=settings.automaticCounts?settings.maxPieces:settings.maxColumns;

@@ -21,14 +21,17 @@ OptimizeResult offsetPairs(const Entity& source,const Options& base,const NestSe
     if(base.rotation%90||!std::isfinite(base.tolerance)||base.tolerance<1e-6||base.tolerance>0.1)fail("旋转角度或几何公差无效。");
     if(settings.maxPieces<1||settings.maxPieces>400||settings.maxChecks<1||settings.maxChecks>200000||settings.maxMilliseconds<1||settings.maxMilliseconds>120000)fail("二维错位对拼搜索预算无效。");
     for(double n:{base.left,base.right,base.bottom,base.top,base.minimumGap})if(!std::isfinite(n)||n<0||n>1e6)fail("四边预留和净距无效。");
-    if(base.rails){if(!std::isfinite(base.railWidth)||!std::isfinite(base.railClearance)||base.railWidth<=2*base.tolerance||base.railClearance<0)fail("工艺边宽度或净距无效。");for(double margin:{base.left,base.right,base.bottom,base.top})if(margin+base.tolerance<base.railWidth+base.railClearance)fail("四边预留必须覆盖工艺边宽度 + PCS 到工艺边净距。");}
+    if(base.rails){if(!std::isfinite(base.railWidth)||!std::isfinite(base.railClearance)||base.railWidth<=2*base.tolerance||base.railClearance<0)fail("工艺边宽度或净距无效。");if(!railMarginsFit(base,base.tolerance))fail("带工艺边那一边的预留必须覆盖工艺边宽度 + PCS 到工艺边净距。");}
     contour::validate(source,base.tolerance);
     QRectF work(base.left,base.bottom,base.panelWidth-base.left-base.right,base.panelHeight-base.bottom-base.top);
     if(work.width()<=0||work.height()<=0)fail("四边预留占满 SET 工作区。");
     OptimizeResult out;QElapsedTimer timer;timer.start();
     auto stop=[&]{if(cancelled&&cancelled()){out.cancelled=true;return true;}if(out.considered>=settings.maxChecks||timer.elapsed()>=settings.maxMilliseconds){out.truncated=true;return true;}return false;};
     const double safety=std::max(0.00001,base.tolerance*0.05),gap=base.minimumGap+safety;
-    auto shape=[&](int angle){auto e=source;e.id=0;e.sourceKey.clear();e.sourceAttributes.clear();e.widths.clear();e.constantWidth=0;e.rotate({},angle);e.translate(-contour::bounds(e).topLeft());return Shape{e,contour::region(e,base.tolerance),contour::bounds(e)};};
+    auto shape=[&](int angle){auto e=source;e.id=0;e.sourceKey.clear();e.sourceAttributes.clear();e.widths.clear();e.constantWidth=0;
+        if(base.mirrorX)e.mirror({0,0},{0,1});
+        if(base.mirrorY)e.mirror({0,0},{1,0});
+        e.rotate({},angle);e.translate(-contour::bounds(e).topLeft());return Shape{e,contour::region(e,base.tolerance),contour::bounds(e)};};
     auto clear=[&](const Shape& a,const Shape& b){
         if(stop())return false;
         ++out.considered;

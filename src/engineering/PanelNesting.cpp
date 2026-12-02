@@ -20,7 +20,7 @@ struct Pair {QVector<PcsPlacement> placements;QSizeF size;double area=0;};
 OptimizeResult nest(const Entity& input,const Options& base,const NestSettings& settings,const std::function<bool()>& cancelled) {
     if(!base.fixedPanel||!std::isfinite(base.panelWidth)||!std::isfinite(base.panelHeight)||base.panelWidth<=0||base.panelHeight<=0||base.panelWidth>1e6||base.panelHeight>1e6)fail("异形套排需要有效固定 SET 尺寸。");
     if(!base.bridges.isEmpty())fail("异形套排不能复用旧手动筋，请先清空，套排后重新确认。");
-    if(base.rotation%90!=0)fail("异形套排仅支持直角旋转，不支持镜像。");
+    if(base.rotation%90!=0)fail("异形套排仅支持直角旋转；镜像需使用“PCS 左右 / 上下镜像”开关。");
     if(!std::isfinite(base.tolerance)||base.tolerance<1e-6||base.tolerance>0.1)fail("异形套排公差需为 0.000001–0.1 mm。");
     if(settings.maxPieces<1||settings.maxPieces>400||settings.maxChecks<1||settings.maxChecks>200000||settings.maxMilliseconds<1||settings.maxMilliseconds>120000)fail("异形套排预算无效。");
     for(double v:{base.left,base.right,base.bottom,base.top,base.minimumGap})if(!std::isfinite(v)||v<0||v>1e6)fail("异形套排预留和净距无效。");
@@ -33,7 +33,10 @@ OptimizeResult nest(const Entity& input,const Options& base,const NestSettings& 
     double gap=base.minimumGap+std::max(1e-6,base.tolerance*0.05);
     QVector<int> angles=settings.quarterTurn?QVector<int>{0,90,180,270}:QVector<int>{int(geo::normalizeAngle(base.rotation)),int(geo::normalizeAngle(base.rotation+180))};
     QVector<Shape> shapes;
-    for(int angle:angles){Entity e=input;e.id=0;e.sourceKey.clear();e.sourceAttributes.clear();e.widths.clear();e.constantWidth=0;e.rotate({},angle);auto b=contour::bounds(e);e.translate(-b.topLeft());shapes.append({e,contour::region(e,base.tolerance),contour::bounds(e)});}
+    for(int angle:angles){Entity e=input;e.id=0;e.sourceKey.clear();e.sourceAttributes.clear();e.widths.clear();e.constantWidth=0;
+        if(base.mirrorX)e.mirror({0,0},{0,1});
+        if(base.mirrorY)e.mirror({0,0},{1,0});
+        e.rotate({},angle);auto b=contour::bounds(e);e.translate(-b.topLeft());shapes.append({e,contour::region(e,base.tolerance),contour::bounds(e)});}
     QVector<Shape> obstacles;
     if(base.aux.size()>200)fail("单个 SET 辅助图形最多 200 个。");
     // With automatic avoidance the features are placed after nesting, so they

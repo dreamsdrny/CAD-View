@@ -25,7 +25,19 @@ struct Options {
     double frameRadius=0;
     double left=5,right=5,bottom=5,top=5,railWidth=3,railClearance=2;
     bool rails=true,automaticBridges=true;
+    // Many FPC SETs carry material rails on two opposite sides only, with the
+    // PCS edges forming the other two sides. Sides without a rail must not be
+    // required to hold railWidth + railClearance.
+    bool railLeft=true,railRight=true,railTop=true,railBottom=true;
+    // Mirroring the confirmed outline. Off by default: a mirrored PCS reverses
+    // the manufacturing direction, so it is only used when the target panel was
+    // built that way and the user has approved it.
+    bool mirrorX=false,mirrorY=false;
     double bridgeWidth=1,tolerance=0.001;
+    // Supplier tabs are often hourglass-shaped: the two long sides curve
+    // inward so the milled outline leaves a flexible waist instead of a full
+    // rectangular bar. Off by default keeps the existing rectangular bridges.
+    bool bridgeWaist=false;
     int precision=3;
     QVector<Bridge> bridges; // Must keep minimumGap from internal slots and aux.
     QVector<AuxFeature> aux;
@@ -37,6 +49,11 @@ struct Options {
     // slots. They repeat with every placement and become holes in the fused
     // boundary; they never drive PCS-to-PCS spacing on their own.
     QVector<Entity> innerContours;
+    // Remaining geometry of the confirmed PCS (circuit, pads, components,
+    // stiffener hatching). Unlike innerContours this is never validated as
+    // material: it repeats with every placement on PANEL_ARTWORK as a
+    // non-manufacturing reference so an arrayed supplier drawing stays readable.
+    QVector<Entity> sourceArtwork;
     bool independent=false;
     QVector<PcsPlacement> placements;
     bool operator==(const Options&) const = default;
@@ -44,7 +61,13 @@ struct Options {
 struct Result {
     Entity source;
     QPointF sourceOrigin; // Original model origin removed from source, in mm.
+    // Internal contours in the same normalised frame as `source`, including the
+    // mirror transform. Snapshots reuse these instead of re-deriving a transform
+    // that is no longer a pure translation.
+    QVector<Entity> inner;
     QVector<Entity> pcs,rails,bridges,fused;
+    QVector<Bridge> bridgeDefinitions; // parallel to bridges; exact editable centre lines, including waisted tabs
+    QVector<Entity> artwork; // every placed copy of options.sourceArtwork
     Entity frame; // rounded / square SET outline, used when rails are off
     QVector<Entity> aux; // validated panel-level tooling holes, fiducials and marks
     // Features relocated by the automatic avoidance search; index is 1-based.
@@ -58,6 +81,9 @@ struct Result {
     QStringList warnings;
 };
 Result generate(const Entity& source,const Options& options,bool manufacturing=true);
+// True when every side that actually carries a rail has enough edge allowance
+// for railWidth + railClearance. `slack` is the tolerance used for rounding.
+bool railMarginsFit(const Options& options,double slack);
 // Finite candidate search within an explicitly fixed SET; each published
 // candidate passes the same implemented geometry checks as Generate; these do
 // not establish fabrication/assembly approval.
@@ -72,6 +98,9 @@ OptimizeResult optimize(const Entity& source,const Options& fixedOptions,
                         const std::function<bool()>& cancelled={},int maxCandidates=1500,int maxMilliseconds=20000);
 struct NestSettings {
     bool quarterTurn=true,fillSingles=true;
+    // For the explicit alternating-row mode, prefer larger longitudinal
+    // staggering when the same number of verified pieces fit in the SET.
+    bool preferLongitudinalStagger=false;
     // Require a verified pair seed before filling; prevents a simple grid from
     // being published as a pair-combination strategy.
     bool pairSeedOnly=false;
@@ -94,7 +123,11 @@ OptimizeResult alternatingRows(const Entity& source,const Options& fixedOptions,
 // Bounded, reference-free portfolio: independently validates a regular
 // fallback, alternating rows, and irregular nesting before ranking candidates.
 OptimizeResult autoPanelize(const Entity& source,const Options& fixedOptions,
-                           const NestSettings& settings={},const std::function<bool()>& cancelled={});
+                            const NestSettings& settings={},const std::function<bool()>& cancelled={});
+// Count-first, fixed-boundary lattice search. Derives pitches from the work
+// envelope and real outline contacts; never consumes manual pitches/gapX/gapY.
+OptimizeResult contactLattice(const Entity& source,const Options& fixedOptions,
+                              const NestSettings& settings={},const std::function<bool()>& cancelled={});
 // A reference-free, two-piece 180-degree pair. Its surrounding frame is
 // derived for display/output only; it does not supply manufacturing rails.
 OptimizeResult autoPairPanel(const Entity& source,const Options& options,
@@ -105,5 +138,6 @@ OptimizeResult autoPairPanel(const Entity& source,const Options& options,
 // that the reference and source represent the same manufacturing revision.
 Options referenceLayout(const Entity& source,const Options& current,const Document& reference,double maxShapeDeviation=0);
 // Fresh, millimetre document: source DXF annotations/unsupported records are never copied.
-Document drawing(const Result& result,const Options& options,bool fused=false,bool dimensions=true,bool reference=false);
+// Optional outer offset is a visual reference only, never a manufacturing path.
+Document drawing(const Result& result,const Options& options,bool fused=false,bool dimensions=true,bool reference=false,double visualOffset=0,bool artwork=false);
 }

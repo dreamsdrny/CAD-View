@@ -3,7 +3,7 @@
 #include <functional>
 
 namespace cad::engineering::panel {
-enum class LayoutStrategy { Regular, Alternating, PairFill, MultiDirection, CompareAll };
+enum class LayoutStrategy { Regular, Alternating, PairFill, MultiDirection, CompareAll, Current, Automatic };
 struct ModeCandidate {
     LayoutStrategy strategy=LayoutStrategy::Regular;
     QString name,message;
@@ -17,7 +17,10 @@ struct ModeComparison {
     bool cancelled=false;
 };
 // Material describes the WPNL being filled with SETs, not raw stock.
-// Each candidate is independently generated and manufacturing-validated.
+// Each candidate is independently generated and manufacturing-validated. Explicit
+// pitch / independent inputs also retain a separately labelled current-layout
+// row; regular mode fits counts at the specified pitch instead of reading pitch
+// values as clearances. Failed rows retain the validator's reason.
 ModeComparison compareModes(const Entity& source,const Options& options,const fpc::Material& material,
                             LayoutStrategy strategy,const NestSettings& settings={},
                             const std::function<bool()>& cancelled={});

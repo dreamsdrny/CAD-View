@@ -20,14 +20,17 @@ OptimizeResult alternatingRows(const Entity& input,const Options& base,const Nes
     if(base.rotation%90||!std::isfinite(base.tolerance)||base.tolerance<1e-6||base.tolerance>0.1)fail("旋转角度或几何公差无效。");
     if(settings.maxPieces<1||settings.maxPieces>400||settings.maxChecks<1||settings.maxChecks>200000||settings.maxMilliseconds<1||settings.maxMilliseconds>120000)fail("交错排版搜索预算无效。");
     for(double n:{base.left,base.right,base.bottom,base.top,base.minimumGap,base.gapX,base.gapY})if(!std::isfinite(n)||n<0||n>1e6)fail("预留及间距必须是有效非负数。");
-    if(base.rails){if(!std::isfinite(base.railWidth)||!std::isfinite(base.railClearance)||base.railWidth<=2*base.tolerance||base.railClearance<0)fail("工艺边宽度或净距无效。");for(double margin:{base.left,base.right,base.bottom,base.top})if(margin+base.tolerance<base.railWidth+base.railClearance)fail("四边预留必须覆盖工艺边宽度 + PCS 到工艺边净距；请调整参数或关闭整体工艺框架。");}
+    if(base.rails){if(!std::isfinite(base.railWidth)||!std::isfinite(base.railClearance)||base.railWidth<=2*base.tolerance||base.railClearance<0)fail("工艺边宽度或净距无效。");if(!railMarginsFit(base,base.tolerance))fail("带工艺边那一边的预留必须覆盖工艺边宽度 + PCS 到工艺边净距；请调整参数或关闭工艺框架。");}
     contour::validate(input,base.tolerance);
     QRectF work(base.left,base.bottom,base.panelWidth-base.left-base.right,base.panelHeight-base.bottom-base.top);
     if(work.width()<=0||work.height()<=0)fail("四边预留占满 SET 工作区。");
     OptimizeResult out;QElapsedTimer timer;timer.start();
     auto stop=[&]{if(cancelled&&cancelled()){out.cancelled=true;return true;}if(out.considered>=settings.maxChecks||timer.elapsed()>=settings.maxMilliseconds){out.truncated=true;return true;}return false;};
     const double gap=base.minimumGap+std::max(0.00001,base.tolerance*0.05);
-    auto shape=[&](int angle){Entity e=input;e.id=0;e.sourceKey.clear();e.sourceAttributes.clear();e.widths.clear();e.constantWidth=0;e.rotate({},angle);e.translate(-contour::bounds(e).topLeft());return Shape{e,contour::region(e,base.tolerance),contour::bounds(e)};};
+    auto shape=[&](int angle){Entity e=input;e.id=0;e.sourceKey.clear();e.sourceAttributes.clear();e.widths.clear();e.constantWidth=0;
+        if(base.mirrorX)e.mirror({0,0},{0,1});
+        if(base.mirrorY)e.mirror({0,0},{1,0});
+        e.rotate({},angle);e.translate(-contour::bounds(e).topLeft());return Shape{e,contour::region(e,base.tolerance),contour::bounds(e)};};
     QVector<Shape> obstacles;
     if(base.aux.size()>200)fail("单个 SET 辅助图形最多 200 个。");
     if(!base.auxAutoAvoid)for(const auto& f:base.aux){
@@ -57,7 +60,7 @@ OptimizeResult alternatingRows(const Entity& input,const Options& base,const Nes
         return upper+std::max(0.00001,base.tolerance*0.05);
     };
     QVector<int> angles=settings.quarterTurn?QVector<int>{0,90,180,270}:QVector<int>{int(geo::normalizeAngle(base.rotation)),int(geo::normalizeAngle(base.rotation+180))};
-    double bestArea=std::numeric_limits<double>::infinity();
+    double bestArea=std::numeric_limits<double>::infinity(),bestStagger=-1;
     const double arrayClearance=std::max(base.minimumGap,base.gapX);
     const int rowPhases=obstacles.isEmpty()?1:5;
     const double phases[]{0.5,0.,1.,0.25,0.75};
@@ -71,6 +74,9 @@ OptimizeResult alternatingRows(const Entity& input,const Options& base,const Nes
         double available=std::min(h,work.height()-h);
         QVector<double> shifts{0};
         if(available>base.tolerance)for(double f:{1.,0.75,0.5,0.25}){shifts.append(available*f);shifts.append(-available*f);}
+        // Prefer useful high-stagger candidates early when time is limited;
+        // ties still undergo full manufactured-geometry validation below.
+        if(settings.preferLongitudinalStagger)std::stable_sort(shifts.begin(),shifts.end(),[](double a,double b){return std::abs(a)>std::abs(b);});
         for(double shift:shifts){
         if(stop())break;
         double aY=std::max(0.,-shift),bY=std::max(0.,shift),height=h+std::abs(shift);
@@ -120,8 +126,14 @@ OptimizeResult alternatingRows(const Entity& input,const Options& base,const Nes
                 if(!ok||stop()||list.isEmpty())continue;
                 Options o=base;o.independent=true;o.fitCount=false;o.placements=list;o.bridges.clear();
                 try{auto r=generate(input,o,false);double occupied=r.arrayBounds.width()*r.arrayBounds.height();
-                    if(r.pcs.size()<out.pieces||(r.pcs.size()==out.pieces&&occupied>=bestArea-1e-8))continue;
-                    generate(input,o,true);if(stop())break;out.options=o;out.pieces=r.pcs.size();out.fillers=out.pieces;bestArea=occupied;
+                    bool better=r.pcs.size()>out.pieces;
+                    if(r.pcs.size()==out.pieces){
+                        if(settings.preferLongitudinalStagger&&out.pieces>=2)
+                            better=std::abs(shift)>bestStagger+base.tolerance||(std::abs(std::abs(shift)-bestStagger)<=base.tolerance&&occupied<bestArea-1e-8);
+                        else better=occupied<bestArea-1e-8;
+                    }
+                    if(!better)continue;
+                    generate(input,o,true);if(stop())break;out.options=o;out.pieces=r.pcs.size();out.fillers=out.pieces;bestArea=occupied;bestStagger=std::abs(shift);
                 }catch(const std::exception&){++out.rejected;}
             }
         }
@@ -131,8 +143,8 @@ OptimizeResult alternatingRows(const Entity& input,const Options& base,const Nes
     }
     if(out.cancelled){out.pieces=0;out.options.placements.clear();out.message="交错异形排版已取消，未应用。";}
     else if(!out.pieces)out.message="未找到满足 SET、预留、净距及辅助图形的交错排法；请检查参数。";
-    else out.message=QString("交错异形排版：%1 PCS；相邻 PCS 旋转 180°，支持纵向错位咬合，真实轮廓净距已校验。%2有限搜索，连接筋和工艺须复核。")
-        .arg(out.pieces).arg(out.truncated?"已达预算，未穷举。":"");
+    else out.message=QString("交错异形排版：%1 PCS；相邻 PCS 旋转 180°，纵向错位 %2 mm，真实轮廓净距已校验。%3%4有限搜索，连接筋和工艺须复核。")
+        .arg(out.pieces).arg(value(bestStagger,3)).arg(settings.preferLongitudinalStagger?"同数量优先较大纵向错位。":"").arg(out.truncated?"已达预算，未穷举。":"");
     return out;
 }
 }

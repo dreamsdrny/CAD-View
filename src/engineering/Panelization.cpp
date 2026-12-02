@@ -40,13 +40,36 @@ Entity auxShape(const AuxFeature& feature,QPointF position) {
     return a;
 }
 double auxMargin(const AuxFeature& feature){return feature.kind==AuxFeature::Kind::MarkSquare?feature.size/2:feature.size;}
-Entity bridgeShape(const Bridge& bridge,double tolerance) {
+Entity bridgeShape(const Bridge& bridge,double tolerance,bool waist=false) {
     auto d=bridge.b-bridge.a;double length=geo::length(bridge.a,bridge.b);
     if(!std::isfinite(bridge.width)||bridge.width<=2*tolerance||length<=tolerance||!geo::finite(bridge.a)||!geo::finite(bridge.b))fail("连接筋宽度/端点无效，宽度需大于两倍融合公差。");
-    auto u=d/length,n=QPointF(-u.y(),u.x())*bridge.width/2;
+    auto u=d/length;double h=bridge.width/2;auto n=QPointF(-u.y(),u.x())*h;
     auto a=bridge.a-u*(tolerance*4),b=bridge.b+u*(tolerance*4);
-    Entity e;e.kind=Kind::Polyline;e.closed=true;e.layer="PANEL_BRIDGE";e.points={a+n,b+n,b-n,a-n};return e;
+    Entity e;e.kind=Kind::Polyline;e.closed=true;e.layer="PANEL_BRIDGE";e.points={a+n,b+n,b-n,a-n};
+    e.bulges={0,0,0,0};
+    if(waist) {
+        // Both long sides curve toward the tab centre line, leaving a flexible
+        // hourglass waist like the milled tabs on supplier panels. For a chord L
+        // and sagitta s the polyline bulge is tan(theta/4) = 2s/L. A positive
+        // bulge bows to the right of the direction of travel, which is toward
+        // the centre line for both the a+n->b+n and the b-n->a-n side.
+        double span=geo::length(a,b),sagitta=std::min(h*0.9,span/8),k=2*sagitta/span;
+        if(k>1e-12)e.bulges={k,0,k,0};
+    }
+    return e;
 }
+// A rail only constrains the edge it sits on: a panel with left/right rails
+// must not be rejected because its top/bottom allowance is small.
+bool railSidedMarginFits(bool enabled,double margin,double width,double clearance,double slack) {
+    return !enabled||margin+slack>=width+clearance;
+}
+}
+bool railMarginsFit(const Options& o,double slack) {
+    if(!o.rails)return true;
+    return railSidedMarginFits(o.railLeft,o.left,o.railWidth,o.railClearance,slack)
+        &&railSidedMarginFits(o.railRight,o.right,o.railWidth,o.railClearance,slack)
+        &&railSidedMarginFits(o.railBottom,o.bottom,o.railWidth,o.railClearance,slack)
+        &&railSidedMarginFits(o.railTop,o.top,o.railWidth,o.railClearance,slack);
 }
 Result generate(const Entity& source,const Options& o,bool manufacturing) {
     if(!o.independent&&(o.rows<1||o.columns<1||o.rows>400||o.columns>400))fail("行列数需为 1–400，且总数不超过 400 PCS。");
@@ -54,7 +77,7 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
     for(double n:{o.gapX,o.gapY,o.pitchX,o.pitchY,o.rowOffset,o.minimumGap,o.panelWidth,o.panelHeight,o.left,o.right,o.bottom,o.top,o.railWidth,o.railClearance,o.bridgeWidth,o.tolerance})
         if(!std::isfinite(n)||std::abs(n)>1e6)fail("拼版参数不是有限有效数值或超过限制。");
     if(o.gapX<0||o.gapY<0||o.minimumGap<0||std::min({o.left,o.right,o.bottom,o.top,o.railClearance})<0)fail("间距/四边预留不能为负数；交错紧排请使用步距模式。");
-    if(o.rotation%90!=0)fail("第一版仅支持 0/90/180/270° 旋转，不支持镜像。");
+    if(o.rotation%90!=0)fail("仅支持 0/90/180/270° 旋转；镜像需使用“PCS 左右 / 上下镜像”开关。");
     if(o.rails&&(o.railWidth<=0||o.railWidth<=2*o.tolerance))fail("工艺边宽度需大于两倍融合公差。");
     if(source.readOnly)fail("不能使用只读预览作为 PCS 模板。");
     if(o.tolerance<1e-6||o.tolerance>0.1)fail("融合公差需在 0.000001–0.1 mm 范围内。");
@@ -68,12 +91,21 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
     }
     Result r;r.source=source;r.source.id=0;r.source.sourceKey.clear();r.source.sourceAttributes.clear();
     r.source.layer="PANEL_PCS";r.source.color={};r.source.widths.clear();r.source.constantWidth=0;
-    auto original=contour::bounds(r.source);r.sourceOrigin=original.topLeft();r.source.translate(-original.topLeft());r.pcsBounds=contour::bounds(r.source);
+    auto original=contour::bounds(r.source);r.sourceOrigin=original.topLeft();r.source.translate(-original.topLeft());
+    // Mirroring is applied about the PCS's own normalised frame, then the frame
+    // is re-anchored. Internal contours follow the identical transform below, so
+    // a mirrored template and its slots stay in the same coordinate system.
+    if(o.mirrorX)r.source.mirror({0,0},{0,1});
+    if(o.mirrorY)r.source.mirror({0,0},{1,0});
+    const QPointF mirrorShift=contour::bounds(r.source).topLeft();
+    if(o.mirrorX||o.mirrorY)r.source.translate(-mirrorShift);
+    r.pcsBounds=contour::bounds(r.source);
     auto oriented=r.source;oriented.rotate({},o.rotation);auto box=contour::bounds(oriented);
     const QPointF orientedOrigin=box.topLeft();oriented.translate(-orientedOrigin);box=contour::bounds(oriented);
     // Internal slots / windows share the outer contour's normalisation and every
     // placement transform, so they repeat exactly with the PCS.
     QVector<Entity> innerNormalized,innerOriented;
+    QVector<Entity> innerOriginal; // kept in the model frame for the slot checks
     QVector<QPainterPath> innerRegions;
     auto sourceRegion=contour::region(source,o.tolerance);
     qsizetype innerVertices=0;
@@ -96,12 +128,12 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
         // r.source has already been normalised; compare both contours in the
         // original coordinate system instead. PCS display widths do not define
         // the actual physical board boundary.
-        auto originalOuter=r.source;originalOuter.translate(original.topLeft());
+        auto originalOuter=source;
         auto edge=measure::gap(originalOuter,in);
         if(!edge||!region.subtracted(sourceRegion).isEmpty()||!sourceRegion.contains(region)||edge->edgeDistance<=slotBoundaryMargin)
             fail(QString("内部槽 / 窗口 %1 未完整位于 PCS 材料内部，或距外轮廓不大于 %2 mm；请检查凹口和边界。").arg(innerNormalized.size()+1).arg(value(slotBoundaryMargin,6)));
         for(int i=0;i<innerNormalized.size();++i){
-            auto previous=innerNormalized[i];previous.translate(original.topLeft());
+            auto previous=innerOriginal[i];
             slotBudget+=qint64(previous.points.size())*in.points.size();
             if(slotBudget>10000000)fail("内部槽相互检查超过计算预算，请减少或简化轮廓。");
             auto separation=measure::gap(previous,in);
@@ -109,9 +141,38 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
                 fail(QString("内部槽 / 窗口 %1 与 %2 重叠、包含、相接或间距不大于 %3 mm。").arg(i+1).arg(innerNormalized.size()+1).arg(value(slotBoundaryMargin,6)));
         }
         innerRegions.append(region);
-        in.translate(-original.topLeft());innerVertices+=in.points.size();
+        innerOriginal.append(in);
+        in.translate(-original.topLeft());
+        if(o.mirrorX)in.mirror({0,0},{0,1});
+        if(o.mirrorY)in.mirror({0,0},{1,0});
+        if(o.mirrorX||o.mirrorY)in.translate(-mirrorShift);
+        innerVertices+=in.points.size();
         auto io_=in;io_.rotate({},o.rotation);io_.translate(-orientedOrigin);
         innerNormalized.append(in);innerOriented.append(io_);
+    }
+    r.inner=innerNormalized;
+    // Arrayed original artwork follows exactly the outer contour's transform.
+    // It is never validated as material: it is reference geometry that lets a
+    // supplier-style panel stay readable without claiming to be manufacturable.
+    if(o.sourceArtwork.size()>20000)fail("阵列原图图形超过 20000 个，请缩小选区。");
+    QVector<Entity> artworkNormalized,artworkOriented;
+    qsizetype artworkVertices=0;
+    for(auto a:o.sourceArtwork) {
+        for(auto p:a.points)if(!geo::finite(p))fail("阵列原图图形包含无效坐标。");
+        for(double b:a.bulges)if(!std::isfinite(b))fail("阵列原图图形包含无效 bulge。");
+        a.id=0;a.sourceKey.clear();a.sourceAttributes.clear();a.color={};a.widths.clear();a.constantWidth=0;
+        // Not marked readOnly: DXF writing rejects read-only preview objects,
+        // and this geometry is meant to be saved with the panel. Its layer name
+        // and the in-drawing notice carry the "reference, not manufacturing"
+        // meaning instead.
+        a.layer="PANEL_ARTWORK";
+        a.translate(-original.topLeft());
+        if(o.mirrorX)a.mirror({0,0},{0,1});
+        if(o.mirrorY)a.mirror({0,0},{1,0});
+        if(o.mirrorX||o.mirrorY)a.translate(-mirrorShift);
+        artworkVertices+=a.points.size();
+        auto ao=a;ao.rotate({},o.rotation);ao.translate(-orientedOrigin);
+        artworkNormalized.append(a);artworkOriented.append(ao);
     }
     double dx=o.explicitPitch?o.pitchX:box.width()+o.gapX,dy=o.explicitPitch?o.pitchY:box.height()+o.gapY;
     if(!o.independent&&(dx<=o.tolerance||dy<=o.tolerance))fail("阵列步距必须为正数。");
@@ -121,15 +182,22 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
         double availableW=o.panelWidth-o.left-o.right,availableH=o.panelHeight-o.bottom-o.top;
         if(availableW<=0||availableH<=0)fail("固定大板尺寸小于四边预留。");
         if(o.fitCount&&!o.independent) {
-            r.rows=int(std::clamp(std::floor((availableH-box.height())/dy+1+1e-9),0.,400.));
+            // Use the same tolerance as the final boundary check. A measured
+            // 38.500758 mm outline at 40.5 pitch fits five rows in a declared
+            // 200.5 mm SET within 0.001 mm; fit-count must not drop that last row
+            // when generate(manual-count) already accepts it.
+            r.rows=int(std::clamp(std::floor((availableH-box.height()+o.tolerance)/dy+1+1e-9),0.,400.));
             double offset=r.rows>1?std::abs(o.rowOffset):0;
-            r.columns=int(std::clamp(std::floor((availableW-box.width()-offset)/dx+1+1e-9),0.,400.));
+            r.columns=int(std::clamp(std::floor((availableW-box.width()-offset+o.tolerance)/dx+1+1e-9),0.,400.));
             if(r.rows<1||r.columns<1)fail("固定大板中无法容纳一个 PCS（已扣除边距和交错偏移）。");
         }
     }
     qint64 count=o.independent?o.placements.size():qint64(r.rows)*r.columns;
     if(count>400)fail("单次拼版最多 400 PCS，请减小数量。");
     if(count*(source.points.size()+innerVertices)>200000)fail("拼版超过 200000 个几何顶点，请减少 PCS 数量或整理外轮廓 / 内部槽。");
+    // Artwork is reference geometry, so it gets its own larger vertex budget and
+    // must never push the manufacturing geometry over its limit.
+    if(count*artworkVertices>2000000)fail("阵列原图超过 2000000 个几何顶点，请减少 PCS 数量或关闭“阵列原图全部图形”。");
     auto placeInner=[&](const QVector<Entity>& base,bool flip,QPointF shift,QPointF grid) {
         QVector<Entity> out;out.reserve(base.size());
         for(auto e:base){if(flip){e.rotate({},180);e.translate(shift);}e.translate(grid);out.append(e);}
@@ -146,6 +214,7 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
             QVector<Entity> is;is.reserve(innerNormalized.size());
             for(auto in:innerNormalized){in.rotate({},p.rotation);in.translate(anchor);is.append(in);}
             r.inners.append(is);
+            for(auto a:artworkNormalized){a.rotate({},p.rotation);a.translate(anchor);r.artwork.append(a);}
         }
     } else for(int row=0;row<r.rows;++row)for(int col=0;col<r.columns;++col) {
         auto e=oriented;
@@ -153,6 +222,7 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
         if(flip){e.rotate({},180);shift=-contour::bounds(e).topLeft();e.translate(shift);}
         QPointF grid{col*dx+(row%2?o.rowOffset:0),row*dy};e.translate(grid);r.pcs.append(e);
         r.inners.append(placeInner(innerOriented,flip,shift,grid));
+        r.artwork+=placeInner(artworkOriented,flip,shift,grid);
     }
     QVector<QPointF> extrema;
     for(const auto& e:r.pcs){auto b=contour::bounds(e);extrema+={b.topLeft(),b.bottomRight()};}
@@ -163,7 +233,8 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
     QPointF position(o.left+(width-o.left-o.right-array.width())/2,o.bottom+(height-o.bottom-o.top-array.height())/2);
     // The array centring shift must move internal slots exactly like the outer.
     if(!o.independent){QPointF centering=position-array.topLeft();for(auto& e:r.pcs)e.translate(centering);
-        for(auto& group:r.inners)for(auto& in:group)in.translate(centering);}
+        for(auto& group:r.inners)for(auto& in:group)in.translate(centering);
+        for(auto& a:r.artwork)a.translate(centering);}
     r.arrayBounds=o.independent?array:QRectF(position,array.size());r.panelBounds={0,0,width,height};
     if(o.frameRadius>std::min(width,height)/2-1e-9)fail("SET 外框圆角超过短边的一半，请减小圆角。");
     r.frame=roundedRectangle(r.panelBounds,"PANEL_FRAME",o.frameRadius);
@@ -273,10 +344,20 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
     if(!manufacturing)return r; // Planning ranks validated PCS layouts, without expensive rail/bridge union.
     if(o.rails) {
         double rw=o.railWidth;
-        for(double margin:{o.left,o.right,o.bottom,o.top})if(margin+o.tolerance<rw+o.railClearance)fail("四边预留必须覆盖工艺边宽度 + PCS 到工艺边净距。");
-        if(width<=2*rw||height<=2*rw)fail("工艺边宽度超过大板尺寸。");
-        r.rails={rectangle({0,0,width,rw},"PANEL_RAIL"),rectangle({0,height-rw,width,rw},"PANEL_RAIL"),
-                 rectangle({0,rw,rw,height-2*rw},"PANEL_RAIL"),rectangle({width-rw,rw,rw,height-2*rw},"PANEL_RAIL")};
+        if(!railMarginsFit(o,o.tolerance))fail("带工艺边那一边的预留必须覆盖工艺边宽度 + PCS 到工艺边净距。");
+        if(o.railLeft&&o.railRight&&width<=2*rw)fail("左右工艺边宽度之和超过大板宽度。");
+        if(o.railTop&&o.railBottom&&height<=2*rw)fail("上下工艺边宽度之和超过大板高度。");
+        // A rail spans the whole side it belongs to and is shortened only where
+        // a perpendicular rail already occupies that corner, so a panel with
+        // left/right rails alone gets two full-height strips.
+        double y0=o.railBottom?rw:0,y1=o.railTop?height-rw:height;
+        QVector<Entity> list;
+        if(o.railBottom)list.append(rectangle({0,0,width,rw},"PANEL_RAIL"));
+        if(o.railTop)list.append(rectangle({0,height-rw,width,rw},"PANEL_RAIL"));
+        if(o.railLeft)list.append(rectangle({0,y0,rw,y1-y0},"PANEL_RAIL"));
+        if(o.railRight)list.append(rectangle({width-rw,y0,rw,y1-y0},"PANEL_RAIL"));
+        if(list.isEmpty())fail("已启用工艺边但四条边都被取消，请至少保留一条边。");
+        r.rails=list;
     }
     QVector<Entity> shapes=r.pcs;shapes+=r.rails;
     QVector<QPainterPath> regions=r.regions;
@@ -284,8 +365,11 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
     QVector<int> parent(shapes.size());for(int i=0;i<parent.size();++i)parent[i]=i;
     auto root=[&](int i){while(parent[i]!=i)i=parent[i];return i;};
     auto unite=[&](int a,int b){parent[root(a)]=root(b);};
-    // Four rail pieces form a frame even when they touch only at shared edges.
-    for(int i=r.pcs.size()+1;i<shapes.size();++i)unite(r.pcs.size(),i);
+    // Rail pieces that actually meet form one frame; rails on opposite sides
+    // with no perpendicular rail between them stay separate groups, so an
+    // unconnected PCS is still reported honestly.
+    for(int i=r.pcs.size();i<shapes.size();++i)for(int j=i+1;j<shapes.size();++j)
+        if(geo::boxGap(contour::bounds(shapes[i]),contour::bounds(shapes[j]))<=4*o.tolerance)unite(i,j);
     // Check proposed bridges against slots and auxiliary features before they
     // join material. The configured minimumGap is also the bridge-to-feature
     // clearance; it is a geometric rule, not a substitute for a DFM review.
@@ -312,8 +396,14 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
     };
     int skippedAutomatic=0;
     auto addBridge=[&](Bridge bridge,bool automatic) {
-        auto e=bridgeShape(bridge,o.tolerance);auto path=contour::region(e,o.tolerance);
-        if(!r.panelBounds.adjusted(-o.tolerance,-o.tolerance,o.tolerance,o.tolerance).contains(path.boundingRect()))fail("连接筋超出 SET 外边界，请调整端点或筋宽。");
+        auto e=bridgeShape(bridge,o.tolerance,o.bridgeWaist);auto path=contour::region(e,o.tolerance);
+        if(!r.panelBounds.adjusted(-o.tolerance,-o.tolerance,o.tolerance,o.tolerance).contains(path.boundingRect())) {
+            // A shortest contact can lie at an exposed board corner: widening
+            // it into a tab would protrude past SET. An automatic suggestion
+            // must be skipped, not invalidate an otherwise feasible layout.
+            if(automatic){++skippedAutomatic;return false;}
+            fail("连接筋超出 SET 外边界，请调整端点或筋宽。");
+        }
         auto conflict=bridgeConflict(e,path);
         if(!conflict.isEmpty()){
             if(automatic){++skippedAutomatic;return false;}
@@ -330,7 +420,7 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
         bool distinct=false;for(int i:contacts)if(root(i)!=root(contacts.first()))distinct=true;
         if(!automatic&&!distinct)r.warnings.append("一条手动连接筋连接到已连通区域，请确认是否需要。");
         for(int i:contacts)unite(contacts.first(),i);
-        r.bridges.append(e);return true;
+        r.bridges.append(e);r.bridgeDefinitions.append(bridge);return true;
     };
     if(o.bridges.size()>1000)fail("手动连接筋超过 1000 条，请减少数量。");
     for(const auto& bridge:o.bridges)addBridge(bridge,false);
@@ -346,13 +436,25 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
             if(o.independent&&j<r.pcs.size()&&geo::boxGap(contour::bounds(shapes[i]),contour::bounds(shapes[j]))>std::max(r.pcsBounds.width(),r.pcsBounds.height())*1.5)continue;
             pairBudget+=qint64(shapes[i].points.size())*shapes[j].points.size();
             if(pairBudget>10000000)fail("连接筋建议超过计算预算，请减少数量/简化轮廓或手动放置连接筋。");
-            if(auto gap=measure::gap(shapes[i],shapes[j]))candidates.append({i,j,*gap});
+            auto gap=measure::gap(shapes[i],shapes[j]);if(!gap)continue;
+            // Regions that already meet need no bridge: a zero-length tab is
+            // invalid geometry, and the two pieces are one material group.
+            // This is how a PCS abutting its process rail is fixed.
+            if(gap->edgeDistance<=4*o.tolerance||geo::length(gap->a,gap->b)<=4*o.tolerance) {
+                unite(i,j);continue;
+            }
+            candidates.append({i,j,*gap});
         }
         std::sort(candidates.begin(),candidates.end(),[](const Candidate& a,const Candidate& b){return a.gap.edgeDistance<b.gap.edgeDistance;});
         for(const auto& c:candidates)if(root(c.a)!=root(c.b))addBridge({c.gap.a,c.gap.b,o.bridgeWidth},true);
     }
-    if(skippedAutomatic)r.warnings.append(QString("已跳过 %1 条与辅助图形或内部槽冲突的自动连接筋候选；需复核连接方式。").arg(skippedAutomatic));
-    if(o.rails)for(int i=0;i<r.pcs.size();++i)if(root(i)!=root(r.pcs.size())) {r.warnings.append("存在未连接工艺边的 PCS；融合图不代表一体框架，请增加连接筋。");break;}
+    if(skippedAutomatic)r.warnings.append(QString("已跳过 %1 条超出 SET 或与辅助图形 / 内部槽冲突的自动连接筋候选；需复核连接方式。").arg(skippedAutomatic));
+    if(o.rails&&!r.rails.isEmpty())for(int i=0;i<r.pcs.size();++i) {
+        // Any rail counts: a panel with left/right rails only has two separate
+        // rail groups, and a PCS joined to either one is connected.
+        bool joined=false;for(int j=r.pcs.size();j<shapes.size();++j)if(root(i)==root(j)){joined=true;break;}
+        if(!joined){r.warnings.append("存在未连接工艺边的 PCS；融合图不代表一体框架，请增加连接筋。");break;}
+    }
     QPainterPath material;
     for(const auto& path:regions)material=material.isEmpty()?path:material.united(path);
     for(const auto& e:r.bridges)material=material.united(contour::region(e,o.tolerance));
@@ -380,6 +482,7 @@ OptimizeResult optimize(const Entity& source,const Options& base,const std::func
     struct Candidate { Options options; int count; double occupied; };
     double bestOccupied=std::numeric_limits<double>::infinity();
     QVector<Candidate> proposals;QSet<QString> seen;OptimizeResult out;QElapsedTimer timer;timer.start();
+    QString firstRejection;
     double area=source.area();
     const int maxPieces=int(std::clamp(std::floor(availableW*availableH/std::max(area,1e-12)+1e-8),1.,400.));
     auto stopped=[&](){if(cancelled&&cancelled()){out.cancelled=true;return true;}if(timer.elapsed()>=maxMilliseconds){out.truncated=true;return true;}return false;};
@@ -401,7 +504,7 @@ OptimizeResult optimize(const Entity& source,const Options& base,const std::func
         if(stopped()||out.considered>=maxCandidates)return;
         ++out.considered;
         try{auto r=generate(source,o,false);if(stopped())return;auto manufactured=generate(source,o,true);double occupied=manufactured.arrayBounds.width()*manufactured.arrayBounds.height();if(manufactured.pcs.size()>out.pieces||(manufactured.pcs.size()==out.pieces&&occupied+1e-7<bestOccupied)){out.options=o;out.options.rows=manufactured.rows;out.options.columns=manufactured.columns;out.options.fitCount=false;out.pieces=manufactured.pcs.size();bestOccupied=occupied;}}
-        catch(const std::exception&){++out.rejected;}
+        catch(const std::exception& e){++out.rejected;if(firstRejection.isEmpty())firstRejection=QString::fromUtf8(e.what());}
     };
     if(!base.fitCount)verify(base);
     for(int angle:{0,90,180,270}){
@@ -487,17 +590,22 @@ OptimizeResult optimize(const Entity& source,const Options& base,const std::func
         verify(candidate.options);
     }
     if(out.cancelled)out.message="搜索已取消，未应用结果。";
-    else if(out.pieces)out.message=QString("自动优化：%1 PCS；校验 %2 个候选，拒绝 %3 个。%4有限候选搜索，不保证全局最优；无镜像，连接筋需复核。%5")
-        .arg(out.pieces).arg(out.considered).arg(out.rejected).arg(out.truncated?"达到搜索预算，未穷举。":"").arg(out.options.automaticBridges?"":"自动连接筋已关闭，需手动确认 PCS 固定方式。");
+    else if(out.pieces)out.message=QString("自动优化：%1 PCS；校验 %2 个候选，拒绝 %3 个。%4有限候选搜索，不保证全局最优；%5连接筋需复核。%6")
+        .arg(out.pieces).arg(out.considered).arg(out.rejected).arg(out.truncated?"达到搜索预算，未穷举。":"")
+        .arg(out.options.mirrorX||out.options.mirrorY?"已按镜像模板（制造方向已反转，需工程确认）：":"未镜像，")
+        .arg(out.options.automaticBridges?"":"自动连接筋已关闭，需手动确认 PCS 固定方式。");
     else out.message=QString("未找到已验证可行方案（校验 %1 个）。%2请检查 SET 尺寸、预留、净距和工艺边。")
         .arg(out.considered).arg(out.truncated?"达到搜索预算，未穷举。":"");
+    if(!out.pieces&&!firstRejection.isEmpty())out.message+="\n首个方案校验失败："+firstRejection;
     return out;
 }
-Document drawing(const Result& r,const Options& o,bool fused,bool dimensions,bool reference) {
+Document drawing(const Result& r,const Options& o,bool fused,bool dimensions,bool reference,double visualOffset,bool artwork) {
+    if(!std::isfinite(visualOffset)||visualOffset<0||visualOffset>10)fail("显示参考线偏置距离必须为 0–10 mm。");
     Document d;d.units=4;d.title="PCB-FPC 拼版";
     for(auto [name,color]:QVector<QPair<QString,QString>>{{"PANEL_PCS","#56d9bd"},{"PANEL_SLOT","#8196a6"},{"PANEL_RAIL","#ffce73"},{"PANEL_BRIDGE","#e59cff"},{"PANEL_FUSED","#56d9bd"},
             {"PANEL_TOOLING","#ff5555"},{"PANEL_FIDUCIAL","#7ea7ff"},{"PANEL_MARK","#c4b5fd"},
-            {"PANEL_REFERENCE","#8196a6"},{"PANEL_FRAME","#e0bd52"},{"PANEL_DIM_PCS","#c4b5fd"},{"PANEL_DIM_ARRAY","#8fc8e8"},{"PANEL_DIM_SET","#ffce73"},{"PANEL_INFO","#8fc8e8"},{"PANEL_PLACEMENT","#8196a6"}})
+            {"PANEL_REFERENCE","#8196a6"},{"PANEL_FRAME","#e0bd52"},{"PANEL_DIM_PCS","#c4b5fd"},{"PANEL_DIM_ARRAY","#8fc8e8"},{"PANEL_DIM_SET","#ffce73"},{"PANEL_INFO","#8fc8e8"},{"PANEL_PLACEMENT","#8196a6"},
+            {"PANEL_ARTWORK","#6bd6a4"}})
         d.layers.insert(name,Layer{name,QColor(color)});
     auto add=[&](const QVector<Entity>& list){for(auto e:list){e.id=0;e.sourceKey.clear();e.sourceAttributes.clear();d.load(e);}};
     QVector<Entity> inners;for(const auto& list:r.inners)inners+=list;
@@ -506,7 +614,40 @@ Document drawing(const Result& r,const Options& o,bool fused,bool dimensions,boo
     if(fused)add(r.fused);else{add(r.pcs);add(inners);add(r.rails);add(r.bridges);}
     if(!o.rails&&r.frame.points.size())d.load(r.frame);
     add(r.aux);
+    // Arrayed original geometry is reference only: it is never part of the
+    // fused boundary and never drives spacing, rails or bridges. The notice is
+    // written into the drawing so a recipient sees it even with layer names
+    // hidden in another CAD application.
+    if(artwork&&!r.artwork.isEmpty()) {
+        add(r.artwork);
+        Entity notice;notice.kind=Kind::Text;notice.layer="PANEL_INFO";
+        notice.height=std::clamp(std::min(r.panelBounds.width(),r.panelBounds.height())/100,0.5,1.5);
+        notice.points={{r.panelBounds.left(),r.panelBounds.bottom()-notice.height*3}};
+        notice.text=QString("PANEL_ARTWORK = ARRAYED ORIGINAL GEOMETRY, REFERENCE ONLY, NOT GERBER / CUT DATA (%1 PLACEMENTS)").arg(r.pcs.size());
+        d.load(notice);
+    }
     if(fused&&reference){auto list=r.pcs;for(auto& e:list)e.layer="PANEL_REFERENCE";list+=inners;add(list);}
+    if(visualOffset>0) {
+        if(r.pcs.isEmpty()||(!o.independent&&r.columns<1)||(o.independent&&o.placements.size()!=r.pcs.size()))fail("参考线缺少有效的 PCS 放置数据。");
+        // This is deliberately separate from PCS and fused/cutter geometry.
+        // A rounded stroke supplies a visually useful approximation; it does not
+        // reproduce the supplier's drawings or define the manufacturing path.
+        auto offsets=contour::previewOuterOffset(r.source,visualOffset,o.tolerance);
+        d.layers.insert("PANEL_VISUAL_OFFSET_NOT_FOR_CUT",Layer{"PANEL_VISUAL_OFFSET_NOT_FOR_CUT",QColor("#ff9b52")});
+        // Also put the warning in the drawing itself so a recipient sees it
+        // even when the layer names are hidden in another CAD application.
+        Entity warning;warning.kind=Kind::Text;warning.layer="PANEL_VISUAL_OFFSET_NOT_FOR_CUT";warning.height=std::clamp(std::min(r.panelBounds.width(),r.panelBounds.height())/100,0.5,1.5);
+        warning.points={{r.panelBounds.left(),r.panelBounds.bottom()+warning.height*2}};warning.text="VISUAL OFFSET REFERENCE ONLY - NOT A CUTTING PATH";d.load(warning);
+        qint64 vertices=0;
+        for(int i=0;i<r.pcs.size();++i) {
+            int angle=o.rotation;
+            if(o.independent)angle=o.placements.value(i).rotation;
+            else {int row=i/r.columns,col=i%r.columns;if((o.alternateRows&&(row%2))!=(o.alternateColumns&&(col%2)))angle+=180;}
+            auto rotated=r.source;rotated.rotate({},angle);auto delta=contour::bounds(r.pcs[i]).topLeft()-contour::bounds(rotated).topLeft();
+            for(auto offset:offsets){vertices+=offset.points.size();if(vertices>200000)fail("输出参考偏置线超过顶点预算；请减小拼版数量。");
+                offset.rotate({},angle);offset.translate(delta);offset.id=0;offset.sourceKey.clear();offset.sourceAttributes.clear();offset.layer="PANEL_VISUAL_OFFSET_NOT_FOR_CUT";d.load(offset);}
+        }
+    }
     if(o.independent&&dimensions)for(int i=0;i<o.placements.size();++i){const auto& p=o.placements[i];Entity label;label.kind=Kind::Text;label.layer="PANEL_PLACEMENT";label.height=std::clamp(std::min(r.pcsBounds.width(),r.pcsBounds.height())/25,0.5,1.5);label.points={contour::bounds(r.pcs[i]).center()};label.text=QString("%1 [%2 deg] %3").arg(i+1).arg(p.rotation).arg(p.group?QString("PAIR %1").arg(p.group):QString("SINGLE"));d.load(label);}
     if(dimensions) {
         double h=std::clamp(std::min(r.panelBounds.width(),r.panelBounds.height())/30,1.2,3.0);
@@ -520,9 +661,11 @@ Document drawing(const Result& r,const Options& o,bool fused,bool dimensions,boo
         dims(r.arrayBounds,"PANEL_DIM_ARRAY","ARRAY",h*6);
         dims(r.panelBounds,"PANEL_DIM_SET","SET",h*10);
         Entity info;info.kind=Kind::Text;info.layer="PANEL_INFO";info.height=h;info.points={{0,r.panelBounds.height()+h*3}};
-        info.text=o.independent?QString("INDEPENDENT NESTED %1 PCS / SET; mm; min gap %2; PCS outline area %3%; NO MIRROR").arg(r.pcs.size()).arg(value(r.minimumGap,3),value(r.utilization,2)):
-            QString("%1 ROW x %2 COL = %3 PCS / SET; mm; min gap %4; PCS area utilization %5%; ROT %6 deg%7; NO MIRROR")
-            .arg(r.rows).arg(r.columns).arg(r.pcs.size()).arg(value(r.minimumGap,3),value(r.utilization,2)).arg(o.rotation).arg(o.alternateRows||o.alternateColumns?" / alternating +180":"");d.load(info);
+        QString mirror=o.mirrorX&&o.mirrorY?"MIRROR X + Y - REVIEW MANUFACTURING DIRECTION":
+            o.mirrorX?"MIRROR X - REVIEW MANUFACTURING DIRECTION":o.mirrorY?"MIRROR Y - REVIEW MANUFACTURING DIRECTION":"NO MIRROR";
+        info.text=o.independent?QString("INDEPENDENT NESTED %1 PCS / SET; mm; min gap %2; PCS outline area %3%; %4").arg(r.pcs.size()).arg(value(r.minimumGap,3),value(r.utilization,2),mirror):
+            QString("%1 ROW x %2 COL = %3 PCS / SET; mm; min gap %4; PCS area utilization %5%; ROT %6 deg%7; %8")
+            .arg(r.rows).arg(r.columns).arg(r.pcs.size()).arg(value(r.minimumGap,3),value(r.utilization,2)).arg(o.rotation).arg(o.alternateRows||o.alternateColumns?" / alternating +180":"").arg(mirror);d.load(info);
     }
     d.currentLayer=fused?"PANEL_FUSED":"PANEL_PCS";d.markUnsaved();return d;
 }

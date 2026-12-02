@@ -3,17 +3,92 @@
 #include "core/Editing.h"
 #include "core/Measure.h"
 #include "engineering/Panelization.h"
+#include "engineering/PanelSizeEstimate.h"
+#include "engineering/FpcMaterialPlanner.h"
 #include "io/DxfAdapter.h"
 #include <QtTest>
 #include <QFile>
 #include <QTemporaryDir>
+#include <limits>
 
 using namespace cad;
 using namespace cad::engineering::panel;
 class PanelizationTests : public QObject {
     Q_OBJECT
     Entity shape() const {Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{65.3,0},{65.3,14.4},{48,14.4},{48,22.9},{36,22.9},{36,12.1},{0,12.1}};return e;}
+    static Entity line(QPointF a,QPointF b){Entity e;e.kind=Kind::Line;e.points={a,b};return e;}
+    static QSet<QPair<double,double>> vertexSet(const Entity& e){QSet<QPair<double,double>> s;
+        for(const auto& p:e.points){s.insert({std::round(p.x()*1e6),std::round(p.y()*1e6)});}
+        return s;}
 private slots:
+    void contactSearchFindsAlternatingGainWithoutManualSteps() {
+        Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,4},{4,4},{4,10},{0,10}};
+        Options o;o.fixedPanel=true;o.panelWidth=26;o.panelHeight=10;o.left=o.right=o.bottom=o.top=0;
+        o.rails=false;o.automaticBridges=false;o.minimumGap=1;
+        NestSettings s;s.quarterTurn=false;s.maxMilliseconds=2000;s.maxChecks=5000;
+        auto best=contactLattice(e,o,s);QVERIFY2(best.pieces==2,qPrintable(best.message));
+        QVERIFY(best.options.alternateRows||best.options.alternateColumns);
+        auto checked=generate(e,best.options);QVERIFY(checked.minimumGap>=1);QCOMPARE(checked.pcs.size(),2);
+        auto regular=o;regular.fitCount=true;regular.gapX=regular.gapY=1;QCOMPARE(generate(e,regular).pcs.size(),1);
+    }
+    void automaticFixedSetIgnoresManualPitchAndCounts() {
+        Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};
+        Options o;o.fixedPanel=true;o.panelWidth=64;o.panelHeight=34;o.left=o.right=o.bottom=o.top=1;
+        o.minimumGap=1;o.rails=false;o.automaticBridges=false;o.rows=o.columns=1;
+        o.explicitPitch=true;o.pitchX=o.pitchY=9999;o.gapX=o.gapY=9999;
+        NestSettings budget;budget.maxChecks=10000;budget.maxMilliseconds=2000;budget.quarterTurn=false;
+        auto best=autoPanelize(e,o,budget);QVERIFY2(best.pieces>=9,qPrintable(best.message));
+        auto checked=generate(e,best.options);QCOMPARE(checked.pcs.size(),best.pieces);QVERIFY(checked.minimumGap>=1-1e-8);
+        QVERIFY(!best.options.mirrorX&&!best.options.mirrorY);
+        auto stopped=contactLattice(e,o,budget,[]{return true;});QVERIFY(stopped.cancelled);QCOMPARE(stopped.pieces,0);
+    }
+    void actual905AutomaticWithoutPitchOrCounts() {
+        auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_905");if(path.isEmpty())QSKIP("real 905 input required");
+        auto d=io::DxfAdapter::read(path);QVector<Entity> outline;
+        for(const auto& e:d.entities)if(!e.readOnly&&e.layer.contains("OUTLIN",Qt::CaseInsensitive)&&(e.kind==Kind::Line||e.kind==Kind::Arc))outline.append(e);
+        auto loops=contour::detect(outline,0.001/d.mmPerUnit(),3.005/d.mmPerUnit());QVERIFY(!loops.isEmpty());auto source=loops.first();
+        for(auto& p:source.points)p*=d.mmPerUnit();
+        source.radius*=d.mmPerUnit();
+        Options o;o.fixedPanel=true;o.panelWidth=269.04;o.panelHeight=200.5;o.left=o.right=8.04;o.bottom=o.top=0;
+        o.rails=true;o.railTop=o.railBottom=false;o.railWidth=8.04;o.railClearance=0;o.minimumGap=1.4;
+        o.mirrorX=true;o.rows=o.columns=1;o.gapX=o.gapY=999;o.pitchX=o.pitchY=999;o.explicitPitch=false;
+        auto best=autoPanelize(source,o);qInfo()<<best.message;
+        QVERIFY2(best.pieces>=10,qPrintable(best.message));auto result=generate(source,best.options);QCOMPARE(result.pcs.size(),best.pieces);
+        QVERIFY(result.minimumGap+1e-8>=1.4);QCOMPARE(result.rails.size(),2);QVERIFY(best.options.mirrorX);
+        qInfo()<<"905 automatic"<<best.pieces<<"pitch"<<best.options.pitchX<<best.options.pitchY;
+        auto prefix=qEnvironmentVariable("CAD_TEST_PANEL_OUT_905");if(!prefix.isEmpty())io::DxfAdapter::write(drawing(result,best.options),prefix+"-automatic.dxf");
+    }
+    void selectionSizeAllowsOpenLinesAndIgnoresNonGeometry() {
+        Entity line;line.kind=Kind::Line;line.points={{-3,4},{17,4}};
+        Entity upright=line;upright.points={{17,4},{17,14}};
+        Entity text;text.kind=Kind::Text;text.points={{-1000,2000}};text.text="PCS";
+        Entity hatch=text;hatch.kind=Kind::Hatch;
+        Entity preview=upright;preview.readOnly=true;preview.points={{-900,0},{900,0}};
+        auto m=measureSelection({line,upright,text,hatch,preview},25.4);
+        QCOMPARE(m.measured,2);QCOMPARE(m.ignored,3);
+        QVERIFY(std::abs(m.bounds.width()-508)<1e-9);QVERIFY(std::abs(m.bounds.height()-254)<1e-9);
+        QVERIFY_EXCEPTION_THROWN(measureSelection({},1),std::runtime_error);
+        QVERIFY_EXCEPTION_THROWN(measureSelection({text,hatch},1),std::runtime_error);
+        QVERIFY_EXCEPTION_THROWN(measureSelection({line},1),std::runtime_error);
+        QVERIFY_EXCEPTION_THROWN(measureSelection({line,upright},std::numeric_limits<double>::quiet_NaN()),std::runtime_error);
+        line.points[0].setX(std::numeric_limits<double>::infinity());QVERIFY_EXCEPTION_THROWN(measureSelection({line,upright},1),std::runtime_error);
+    }
+    void selectionSizeIncludesAnalyticArcExtremaNotStroke() {
+        Entity arc;arc.kind=Kind::Arc;arc.points={{0,0}};arc.radius=10;arc.start=20;arc.sweep=140;arc.constantWidth=100;
+        auto m=measureSelection({arc},1);QVERIFY(std::abs(m.bounds.bottom()-10)<1e-9);QVERIFY(std::abs(m.bounds.width()-20*std::cos(20*geo::pi/180))<1e-9);
+        Entity curve;curve.kind=Kind::Polyline;curve.points={{0,0},{20,0}};curve.bulges={-1};curve.constantWidth=100;
+        m=measureSelection({curve},1);QVERIFY(std::abs(m.bounds.width()-20)<1e-9);QVERIFY(std::abs(m.bounds.height()-10)<1e-9);
+    }
+    void sizeEstimateSeparatesExpansionConnectionsAndMargins() {
+        SizeEstimateOptions o;o.rows=2;o.columns=3;o.gapX=2;o.gapY=3;o.expandX=0.5;o.expandY=1;o.left=4;o.right=6;o.bottom=5;o.top=7;
+        auto r=estimateSize({20,10},o);QCOMPARE(r.pcs,QSizeF(20,10));QCOMPARE(r.expanded,QSizeF(21,12));QCOMPARE(r.array,QSizeF(67,27));QCOMPARE(r.set,QSizeF(77,39));QCOMPARE(r.pieces,6);
+        o.rotation=90;r=estimateSize({20,10},o);QCOMPARE(r.pcs,QSizeF(10,20));QCOMPARE(r.set,QSizeF(47,59));
+        o.rows=o.columns=1;r=estimateSize({20,10},o);QCOMPARE(r.set,QSizeF(21,34)); // no inter-PCS gap for one piece
+        o.gapX=-1;QVERIFY_EXCEPTION_THROWN(estimateSize({20,10},o),std::runtime_error);o.gapX=2;
+        o.rows=o.columns=21;QVERIFY_EXCEPTION_THROWN(estimateSize({20,10},o),std::runtime_error);o.rows=o.columns=1;
+        o.rotation=45;QVERIFY_EXCEPTION_THROWN(estimateSize({20,10},o),std::runtime_error);o.rotation=0;
+        QVERIFY_EXCEPTION_THROWN(estimateSize({0,10},o),std::runtime_error);
+    }
     void actual847EighteenStaggeredPieces() {
         auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_847");if(path.isEmpty())QSKIP("real 847 input required");
         auto d=io::DxfAdapter::read(path);auto input=d.entities.values();std::sort(input.begin(),input.end(),[](const Entity& a,const Entity& b){return a.id<b.id;});
@@ -31,6 +106,47 @@ private slots:
         QCOMPARE(forward,reverse);QVERIFY(std::abs(y0-y180)>10);
         for(const auto& holes:result.inners)QCOMPARE(holes.size(),2);
         auto prefix=qEnvironmentVariable("CAD_TEST_PANEL_OUT_847");if(!prefix.isEmpty())io::DxfAdapter::write(drawing(result,best.options,false,true,false),prefix+"-18pcs.dxf");
+    }
+    void actual847LongitudinalReferenceStyle() {
+        auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_847");if(path.isEmpty())QSKIP("real 847 input required");
+        auto d=io::DxfAdapter::read(path);auto input=d.entities.values();std::sort(input.begin(),input.end(),[](const Entity& a,const Entity& b){return a.id<b.id;});
+        auto converted=io::DxfAdapter::panelSplineEdges(d,input,0.0005);
+        input.erase(std::remove_if(input.begin(),input.end(),[](const Entity& e){return e.kind==Kind::SplinePreview;}),input.end());input+=converted;
+        auto loops=contour::detect(input,0.001/d.mmPerUnit());QVERIFY(!loops.isEmpty());
+        for(auto& e:loops){for(auto& p:e.points)p*=d.mmPerUnit();e.radius*=d.mmPerUnit();}
+        auto source=loops.first();Options o;o.fixedPanel=true;o.panelWidth=250;o.panelHeight=152.982423;o.left=o.right=o.bottom=o.top=5;
+        o.minimumGap=2;o.gapX=2;o.gapY=2;o.rails=false;o.automaticBridges=false;o.frameRadius=2;
+        for(int i=1;i<loops.size();++i)if(contour::bounds(source).contains(contour::bounds(loops[i]))&&loops[i].area()<source.area()*0.25)o.innerContours.append(loops[i]);
+        QCOMPARE(o.innerContours.size(),2);
+        NestSettings s;s.quarterTurn=false;s.maxPieces=18;s.preferLongitudinalStagger=true;
+        auto best=alternatingRows(source,o,s);qInfo()<<best.message;QVERIFY2(best.pieces==18,qPrintable(best.message));
+        auto result=generate(source,best.options,true);QVERIFY(result.minimumGap>=2);
+        auto placements=best.options.placements;std::sort(placements.begin(),placements.end(),[](const auto& a,const auto& b){return a.offset.x()<b.offset.x();});
+        for(int i=0;i<placements.size();++i){QCOMPARE(placements[i].rotation%180,0);if(i)QCOMPARE((placements[i].rotation-placements[i-1].rotation+360)%360,180);}
+        const double stagger=std::abs(placements[0].offset.y()-placements[1].offset.y());
+        qInfo()<<"847 reference-style stagger"<<stagger<<"gap"<<result.minimumGap;
+        // Reference 20261113 is approximately 26.325 mm. Do not hard-code it in
+        // the planner: assert only that this is the high-stagger pattern.
+        QVERIFY(stagger>25&&stagger<28);
+        auto plain=drawing(result,best.options,false,false,false);auto visual=drawing(result,best.options,false,false,false,0.5);
+        int references=0,warnings=0;for(const auto& e:visual.entities)if(e.layer=="PANEL_VISUAL_OFFSET_NOT_FOR_CUT"){references+=e.kind==Kind::Polyline;warnings+=e.kind==Kind::Text;}
+        QCOMPARE(references,18);QCOMPARE(warnings,1);QCOMPARE(visual.entities.size(),plain.entities.size()+19);
+        QVERIFY_EXCEPTION_THROWN(drawing(result,best.options,false,false,false,11),std::runtime_error);
+        auto prefix=qEnvironmentVariable("CAD_TEST_PANEL_OUT_847");if(!prefix.isEmpty())io::DxfAdapter::write(visual,prefix+"-reference-style.dxf");
+    }
+    void visualOffsetOutputIsOptionalAndTransformationSafe() {
+        Entity source;source.kind=Kind::Polyline;source.closed=true;source.points={{3,4},{13,4},{13,10},{8,10},{8,14},{3,14}};
+        Options o;o.fixedPanel=true;o.panelWidth=60;o.panelHeight=40;o.left=o.right=o.bottom=o.top=1;
+        o.minimumGap=1;o.rails=false;o.automaticBridges=false;o.independent=true;o.placements={{{2,2},0,0},{{20,2},180,0}};
+        auto result=generate(source,o,true);auto regular=drawing(result,o,false,false,false);auto visual=drawing(result,o,false,false,false,0.5);
+        int refs=0,warnings=0;for(const auto& e:regular.entities)QVERIFY(e.layer!="PANEL_VISUAL_OFFSET_NOT_FOR_CUT");
+        for(const auto& e:visual.entities)if(e.layer=="PANEL_VISUAL_OFFSET_NOT_FOR_CUT"){if(e.kind==Kind::Polyline){QVERIFY(e.closed);++refs;}else if(e.kind==Kind::Text&&e.text.contains("NOT A CUTTING PATH"))++warnings;}
+        QCOMPARE(refs,2);QCOMPARE(warnings,1);QCOMPARE(visual.entities.size(),regular.entities.size()+3);
+        auto fused=drawing(result,o,true,false,false,0.5);int fusedRefs=0;for(const auto& e:fused.entities)fusedRefs+=e.layer=="PANEL_VISUAL_OFFSET_NOT_FOR_CUT"&&e.kind==Kind::Polyline;QCOMPARE(fusedRefs,2);
+        QVERIFY_EXCEPTION_THROWN(drawing(result,o,false,false,false,-1),std::runtime_error);
+        QVERIFY_EXCEPTION_THROWN(drawing(result,o,false,false,false,11),std::runtime_error);
+        auto missing=o;missing.placements.clear();QVERIFY_EXCEPTION_THROWN(drawing(result,missing,false,false,false,0.5),std::runtime_error);
+        auto tooClose=o;tooClose.placements[1].offset={11,2};QVERIFY_EXCEPTION_THROWN(generate(source,tooClose,true),std::runtime_error);
     }
     void actual847SplineAndTenPiecesNoReference() {
         auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_847");if(path.isEmpty())QSKIP("real 847 input required");
@@ -559,6 +675,15 @@ private slots:
         o.fixedPanel=false;o.columns=2;o.explicitPitch=true;o.pitchX=10;o.pitchY=10;QVERIFY_EXCEPTION_THROWN(generate(shape(),o),std::runtime_error);
         o.explicitPitch=false;o.gapX=0.1;o.minimumGap=0.2;QVERIFY_EXCEPTION_THROWN(generate(shape(),o),std::runtime_error);
     }
+    void fitCountUsesTheSameBoundaryToleranceAsManualCount() {
+        Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10.000758},{0,10.000758}};
+        Options o;o.fixedPanel=true;o.rails=false;o.automaticBridges=false;o.left=o.right=o.bottom=o.top=0;
+        o.panelWidth=42;o.panelHeight=34;o.explicitPitch=true;o.pitchX=22;o.pitchY=12;o.rows=3;o.columns=2;
+        auto manual=generate(e,o);QCOMPARE(manual.pcs.size(),6);
+        o.fitCount=true;auto fitted=generate(e,o);QCOMPARE(fitted.pcs.size(),6);QCOMPARE(fitted.rows,3);
+        o.panelHeight=33.99;auto smaller=generate(e,o);QCOMPARE(smaller.rows,2);
+        o.panelWidth=41.99;smaller=generate(e,o);QCOMPARE(smaller.columns,1);
+    }
     void frameBridgesAndVoids() {
         Options o;auto r=generate(shape(),o);QVERIFY(!r.bridges.isEmpty());QVERIFY(r.fused.size()>1);
         QPainterPath material;material.setFillRule(Qt::OddEvenFill);
@@ -598,6 +723,283 @@ private slots:
         auto output=qEnvironmentVariable("CAD_TEST_PANEL_OUTPUT");
         if(!output.isEmpty()){io::DxfAdapter::write(design,output+"-design.dxf");io::DxfAdapter::write(fused,output+"-fused.dxf");}
         qInfo()<<"Source PCS:"<<b<<"ARRAY:"<<r.arrayBounds<<"SET:"<<r.panelBounds;
+    }
+    // Reproduce the S-860-000905 supplier panel from the untouched origin
+    // sheet: stitch the single drafting break, mirror the outline, and build
+    // the 2 x 5 interlocking array with left/right rails only.
+    void actual905SupplierPanelIsReproduced() {
+        auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_905");if(path.isEmpty())QSKIP("Set CAD_TEST_PANEL_SOURCE_905 to the 905 origin DXF.");
+        auto d=io::DxfAdapter::read(path);const double mm=d.mmPerUnit();
+        QVERIFY(std::abs(mm-25.4)<1e-9);
+        QVector<Entity> outline;
+        for(const auto& e:d.entities)if(!e.readOnly&&e.layer.contains("OUTLIN",Qt::CaseInsensitive)&&(e.kind==Kind::Line||e.kind==Kind::Arc))outline.append(e);
+        QVERIFY(outline.size()>100);
+        // Without stitching the outer contour silently loses the left lobe: the
+        // largest closed face stops 15 mm short of the real board edge.
+        contour::Repair unstitched;auto incomplete=contour::detect(outline,0.001/25.4,0,&unstitched);
+        QVERIFY(!incomplete.isEmpty());QCOMPARE(unstitched.stitches.size(),0);
+        auto brokenBox=contour::bounds(incomplete.first());
+        QVERIFY2(std::abs(brokenBox.width()*mm-117.5)<0.05,qPrintable(QString("unrepaired width %1 mm").arg(brokenBox.width()*mm)));
+        // 3.005 mm covers the measured 3.000 mm break at x=8.758 and stays far
+        // below any real notch on this board.
+        contour::Repair repair;auto candidates=contour::detect(outline,0.001/25.4,3.005/25.4,&repair);
+        QCOMPARE(repair.stitches.size(),1);
+        QVERIFY(!candidates.isEmpty());
+        auto source=candidates.first();
+        for(auto& p:source.points)p*=mm;
+        source.radius*=mm;
+        auto box=contour::bounds(source);
+        QVERIFY2(std::abs(box.width()-132.5)<0.002&&std::abs(box.height()-38.5)<0.002,qPrintable(QString("PCS %1 x %2 mm").arg(box.width()).arg(box.height())));
+        QVERIFY2(!source.sourceAttributes.contains("panel-auto-approx"),"the repaired outline must keep its real arcs");
+        qInfo()<<"905 repaired PCS"<<box<<"area"<<source.area()<<"edges"<<source.points.size()<<"stitch"
+               <<repair.stitches.first().first*mm<<repair.stitches.first().second*mm;
+        Options o;
+        o.rows=5;o.columns=2;o.mirrorX=true;
+        o.explicitPitch=true;o.pitchX=120;o.pitchY=40.5;
+        o.fixedPanel=true;o.panelWidth=269.04;o.panelHeight=200.50;
+        o.left=8.04;o.right=8.50;o.bottom=0;o.top=0;
+        o.rails=true;o.railLeft=true;o.railRight=true;o.railTop=false;o.railBottom=false;
+        o.railWidth=8.04;o.railClearance=0;o.automaticBridges=true;o.bridgeWidth=1;
+        o.minimumGap=1.4;o.gapX=o.gapY=1.5;
+        Result r;
+        try{r=generate(source,o,true);}
+        catch(const std::exception& e){QFAIL(QString("generate failed: %1").arg(QString::fromUtf8(e.what())).toUtf8().constData());}
+        QCOMPARE(r.pcs.size(),10);
+        QVERIFY(std::abs(r.panelBounds.width()-269.04)<0.002&&std::abs(r.panelBounds.height()-200.50)<0.002);
+        QVERIFY(std::abs(r.arrayBounds.width()-252.50)<0.002&&std::abs(r.arrayBounds.height()-200.50)<0.002);
+        QVERIFY(std::abs(r.pcsBounds.width()-132.5)<0.002&&std::abs(r.pcsBounds.height()-38.5)<0.002);
+        // The bounding boxes overlap by 12.5 mm in X; the real outlines keep
+        // 1.5001 mm between columns and 2.000 mm between rows.
+        QVERIFY2(std::abs(r.minimumGap-1.5001)<0.01,qPrintable(QString("minimum gap %1").arg(r.minimumGap)));
+        QCOMPARE(r.rails.size(),2);
+        for(const auto& rail:r.rails)QVERIFY(std::abs(contour::bounds(rail).height()-200.50)<0.002);
+        QVERIFY(!r.bridges.isEmpty());
+        // Every piece must really be mirrored: relative to its own bounding box
+        // a placed PCS equals the template with X reversed, and differs from the
+        // unmirrored template.
+        auto normalised=source;normalised.translate(-box.topLeft());
+        double w=contour::bounds(normalised).width();
+        QSet<QPair<double,double>> asMirrored,asOriginal;
+        for(const auto& p:normalised.points){
+            asOriginal.insert({std::round(p.x()*1e3),std::round(p.y()*1e3)});
+            asMirrored.insert({std::round((w-p.x())*1e3),std::round(p.y()*1e3)});}
+        QVERIFY(asMirrored!=asOriginal);
+        for(const auto& pcs:r.pcs) {
+            auto b=contour::bounds(pcs);QVERIFY(std::abs(b.width()-132.5)<0.002);
+            QSet<QPair<double,double>> placed;for(const auto& p:pcs.points)
+                placed.insert({std::round((p.x()-b.left())*1e3),std::round((p.y()-b.top())*1e3)});
+            QCOMPARE(placed,asMirrored);
+        }
+        // Column pitch is exactly 120 mm and row pitch exactly 40.5 mm.
+        QSet<double> lefts,tops;for(const auto& pcs:r.pcs){lefts.insert(std::round(contour::bounds(pcs).left()*1e3));tops.insert(std::round(contour::bounds(pcs).top()*1e3));}
+        QVector<double> columnX(lefts.begin(),lefts.end()),rowY(tops.begin(),tops.end());
+        std::sort(columnX.begin(),columnX.end());std::sort(rowY.begin(),rowY.end());
+        QCOMPARE(columnX.size(),2);QVERIFY(std::abs(columnX[1]-columnX[0]-120000.0)<2.0);
+        // Five distinct rows, each exactly 40.5 mm apart, with the bounding
+        // boxes overlapping 12.5 mm in X while the real outlines keep 1.5 mm.
+        QCOMPARE(rowY.size(),5);
+        for(int i=1;i<rowY.size();++i)QVERIFY(std::abs(rowY[i]-rowY[i-1]-40500.0)<2.0);
+        auto design=drawing(r,o,false,true,false,0,false);
+        int outlines=0;for(const auto& e:design.entities)if(e.layer=="PANEL_PCS")++outlines;
+        QCOMPARE(outlines,10);
+        auto output=qEnvironmentVariable("CAD_TEST_PANEL_OUT_905");
+        if(!output.isEmpty())io::DxfAdapter::write(design,output+"-panel.dxf");
+        // Optional independent cross-check against the supplier's finished panel.
+        auto reference=qEnvironmentVariable("CAD_TEST_PANEL_REF_905");if(reference.isEmpty())return;
+        auto rd=io::DxfAdapter::read(reference);const double rmm=rd.mmPerUnit();
+        QVector<Entity> routline;
+        for(const auto& e:rd.entities)if(!e.readOnly&&e.layer.contains("OUTLIN",Qt::CaseInsensitive)&&(e.kind==Kind::Line||e.kind==Kind::Arc))routline.append(e);
+        contour::Repair rrepair;auto rc=contour::detect(routline,0.001/rmm,3.005/rmm,&rrepair);
+        QVERIFY(!rc.isEmpty());auto rbox=contour::bounds(rc.first());
+        // The supplier sheet declares inches but is drawn in millimetres, so the
+        // reference is compared in its own coordinate values.
+        Q_UNUSED(rmm);
+        QVERIFY2(std::abs(rbox.width()-132.5)<0.05&&std::abs(rbox.height()-38.5)<0.05,qPrintable(QString("reference PCS %1 x %2").arg(rbox.width()).arg(rbox.height())));
+        QSet<double> refLefts,refTops;QRectF refAll;
+        for(const auto& e:rc){auto b=contour::bounds(e);
+            if(std::abs(b.width()-132.5)<0.05&&std::abs(b.height()-38.5)<0.05){
+                refLefts.insert(std::round(b.left()*1e3));refTops.insert(std::round(b.top()*1e3));refAll=refAll.united(b);}}
+        QVector<double> refColumns(refLefts.begin(),refLefts.end()),refRows(refTops.begin(),refTops.end());
+        std::sort(refColumns.begin(),refColumns.end());std::sort(refRows.begin(),refRows.end());
+        QCOMPARE(refColumns.size(),2);QVERIFY(std::abs(refColumns[1]-refColumns[0]-120000.0)<10.0);
+        QVERIFY(refRows.size()>=2);QVERIFY(std::abs(std::abs(refRows[1]-refRows[0])-40500.0)<10.0);
+        QVERIFY2(std::abs(refAll.width()-252.5)<0.05&&std::abs(refAll.height()-200.5)<0.05,qPrintable(QString("reference array %1 x %2").arg(refAll.width()).arg(refAll.height())));
+    }
+    // A drafting break in the outer contour must be repairable without changing
+    // the tolerance that protects every real junction.
+    void stitchingClosesOnlyDeclaredBreaks() {
+        Entity square;square.kind=Kind::Polyline;square.closed=true;square.points={{0,0},{10,0},{10,10},{0,10}};
+        QVector<Entity> broken{
+            line({0,0},{10,0}),line({10,0},{10,10}),line({10,10},{0,10}),
+            line({0,10},{0,6}),line({0,4},{0,0})};
+        contour::Repair quiet;
+        QVERIFY_EXCEPTION_THROWN(contour::assemble(broken,0.001,0,&quiet),std::runtime_error);
+        QCOMPARE(quiet.stitches.size(),0);
+        contour::Repair repair;
+        auto loops=contour::assemble(broken,0.001,2.001,&repair);
+        QCOMPARE(loops.size(),1);QCOMPARE(contour::bounds(loops.first()),QRectF(0,0,10,10));
+        QCOMPARE(repair.stitches.size(),1);
+        QCOMPARE(repair.stitches.first().first,QPointF(0,6));QCOMPARE(repair.stitches.first().second,QPointF(0,4));
+        // Too short a stitch must not close the break, and must not invent a loop.
+        contour::Repair tight;QVERIFY_EXCEPTION_THROWN(contour::assemble(broken,0.001,1.999,&tight),std::runtime_error);
+        QCOMPARE(tight.stitches.size(),0);
+        // detect keeps the same guarantee and reports the measurable extent.
+        contour::Repair found;auto candidates=contour::detect(broken,0.001,2.001,&found);
+        QVERIFY(!candidates.isEmpty());QCOMPARE(contour::bounds(candidates.first()),QRectF(0,0,10,10));
+        QCOMPARE(found.stitches.size(),1);QCOMPARE(found.extent,QRectF(0,0,10,10));
+        // A notch is not a break: stitching must not swallow a real 4 mm opening
+        // when the user only allows 2 mm.
+        QVector<Entity> notch{line({0,0},{10,0}),line({10,0},{10,10}),line({10,10},{7,10}),line({3,10},{0,10}),line({0,10},{0,0})};
+        contour::Repair notches;QVERIFY_EXCEPTION_THROWN(contour::assemble(notch,0.001,2.0,&notches),std::runtime_error);
+        QCOMPARE(notches.stitches.size(),0);
+        // Dropping a micro-edge and stitching a break in the same selection
+        // must keep the edge / placeholder arrays aligned; otherwise the loop
+        // walk reads a shifted neighbour and builds a wrong contour.
+        QVector<Entity> mixed{line({0,0},{10,0}),line({10,0},{10,10}),line({10,10},{0,10}),
+                              line({0,10},{0,6}),line({0,4},{0,0}),
+                              line({30,30},{30.0004,30}),line({30.0004,30},{30.0002,30.0004}),line({30.0002,30.0004},{30,30})};
+        contour::Repair both;
+        auto repaired=contour::assemble(mixed,0.001,2.001,&both);
+        QCOMPARE(repaired.size(),1);QCOMPARE(contour::bounds(repaired.first()),QRectF(0,0,10,10));
+        QCOMPARE(both.stitches.size(),1);QVERIFY(both.degenerate>=1);
+        for(const auto& loop:repaired)contour::validate(loop,0.001);
+    }
+    // Sub-tolerance detail strokes used to abort the whole selection with a
+    // message that told the user to lower the tolerance instead of fixing the
+    // real defect; they are now dropped and reported.
+    void subToleranceStrokesAreDroppedAndReported() {
+        QVector<Entity> selection{line({0,0},{10,0}),line({10,0},{10,10}),line({10,10},{0,10}),line({0,10},{0,0}),
+                                  line({20,20},{20.0004,20}),line({20.0004,20},{20.0002,20.0004}),line({20.0002,20.0004},{20,20})};
+        contour::Repair repair;
+        auto loops=contour::assemble(selection,0.001,0,&repair);
+        QCOMPARE(loops.size(),1);QCOMPARE(contour::bounds(loops.first()),QRectF(0,0,10,10));
+        QVERIFY(repair.degenerate>=1);
+        QCOMPARE(repair.extent,QRectF(0,0,20.0004,20.0004));
+        // The branch diagnosis stays available and now names the real problem.
+        // The spur shares the vertex (5,0) with both bottom segments, which is
+        // how the 905 sheet's stiffener hatching meets the real outline.
+        QVector<Entity> branched{line({0,0},{5,0}),line({5,0},{10,0}),line({10,0},{10,10}),line({10,10},{0,10}),line({0,10},{0,0}),line({5,0},{5,20})};
+        contour::Repair branch;
+        try{contour::assemble(branched,0.001,0,&branch);QFAIL("a branch must not silently become a contour");}
+        catch(const std::exception& e){auto message=QString::fromUtf8(e.what());
+            QVERIFY2(message.contains("分叉"),qPrintable(message));QVERIFY(message.contains("(5.000000, 0.000000)"));}
+        QVERIFY(branch.branches>=1);
+    }
+    void mirroredTemplateReversesOutlineAndSurvivesSnapshots() {
+        Entity l;l.kind=Kind::Polyline;l.closed=true;l.points={{0,0},{10,0},{10,4},{4,4},{4,10},{0,10}};
+        // One piece with no margins or centring offset keeps the coordinates
+        // directly comparable with the mirrored template.
+        Options o;o.rails=false;o.automaticBridges=false;o.rows=1;o.columns=1;o.left=o.right=o.bottom=o.top=0;
+        auto plain=generate(l,o);QVERIFY(!o.mirrorX&&!o.mirrorY);
+        o.mirrorX=true;auto mirrored=generate(l,o);
+        QCOMPARE(contour::bounds(mirrored.pcs.first()),contour::bounds(plain.pcs.first()));
+        QVERIFY(std::abs(mirrored.pcs.first().area()-plain.pcs.first().area())<1e-9);
+        auto expected=vertexSet(l);QCOMPARE(expected.size(),6);
+        QSet<QPair<double,double>> mirroredSet;for(const auto& p:mirrored.pcs.first().points)
+            mirroredSet.insert({std::round((10-p.x())*1e6),std::round(p.y()*1e6)});
+        QCOMPARE(mirroredSet,expected);
+        // The mirror must really have happened, not just be a relabelling.
+        QVERIFY(vertexSet(mirrored.pcs.first())!=expected);
+        QVERIFY(std::abs(geo::signedArea(mirrored.pcs.first().points)-geo::signedArea(plain.pcs.first().points))>1e-9);
+        // A snapshot already contains the mirror, so regenerating it must not
+        // mirror a second time and silently return the original direction.
+        auto spec=engineering::fpc::fromPanel("mirrored SET",mirrored,o);
+        QVERIFY(!spec.options.mirrorX&&!spec.options.mirrorY);
+        auto again=generate(spec.source,spec.options);
+        QCOMPARE(again.pcs.first().points,mirrored.pcs.first().points);
+        o.mirrorX=false;o.mirrorY=true;auto flipped=generate(l,o);
+        QVERIFY(std::abs(flipped.pcs.first().area()-plain.pcs.first().area())<1e-9);
+        QCOMPARE(contour::bounds(flipped.pcs.first()),contour::bounds(plain.pcs.first()));
+    }
+    // Supplier tabs are hourglass shaped; the waist must really curve inward
+    // and must still connect two material regions.
+    void waistedBridgesStillConnectAndRemoveMaterial() {
+        Entity square;square.kind=Kind::Polyline;square.closed=true;square.points={{0,0},{20,0},{20,10},{0,10}};
+        // Two 20 x 10 pieces at a 4 mm gap are centred inside 54 x 20 mm, so the
+        // seam runs from x=25 to x=29 and a bridge there joins both pieces.
+        Options o;o.rows=1;o.columns=2;o.gapX=4;o.gapY=2;o.minimumGap=0.2;o.rails=false;o.automaticBridges=false;
+        o.bridges={{{25,5},{29,5},2}};
+        auto rect=generate(square,o,true);
+        QCOMPARE(rect.bridges.size(),1);
+        for(double b:rect.bridges.first().bulges)QVERIFY(std::abs(b)<1e-12);
+        double rectArea=rect.bridges.first().area();
+        o.bridgeWaist=true;auto waist=generate(square,o,true);
+        QCOMPARE(waist.bridges.size(),1);
+        auto e=waist.bridges.first();
+        QCOMPARE(e.bulges.size(),4);
+        QVERIFY(e.bulges[0]>1e-9&&e.bulges[2]>1e-9);
+        QVERIFY(std::abs(e.bulges[1])<1e-12&&std::abs(e.bulges[3])<1e-12);
+        QVERIFY2(e.area()<rectArea-1e-9,qPrintable(QString("waist %1 rect %2").arg(e.area()).arg(rectArea)));
+        // The waist keeps both ends at full width so the tab still reaches the
+        // material on each side, and the fused boundary stays a single region.
+        QVERIFY(std::abs(contour::bounds(e).width()-4.008)<0.001);
+        QVERIFY(std::abs(contour::bounds(e).height()-2.0)<1e-9);
+        QCOMPARE(waist.fused.size(),rect.fused.size());
+        for(const auto& f:waist.fused)contour::validate(f,o.tolerance);
+        // A tab thinner than twice the fusion tolerance cannot be milled, so it
+        // must be rejected instead of silently producing a broken bridge.
+        auto thin=o;thin.bridges={{{25,5},{29,5},2*o.tolerance}};
+        QVERIFY_EXCEPTION_THROWN(generate(square,thin,true),std::runtime_error);
+    }
+    void railsCanBeLimitedToTwoOppositeSides() {
+        Entity square;square.kind=Kind::Polyline;square.closed=true;square.points={{0,0},{40,0},{40,30},{0,30}};
+        Options o;o.fixedPanel=true;o.panelWidth=56;o.panelHeight=30;o.rows=1;o.columns=1;o.minimumGap=0;
+        o.left=8;o.right=8;o.bottom=0;o.top=0;o.rails=true;o.automaticBridges=false;o.railWidth=8;o.railClearance=0;
+        o.railTop=false;o.railBottom=false;
+        auto r=generate(square,o,true);
+        QCOMPARE(r.rails.size(),2);
+        for(const auto& rail:r.rails){QCOMPARE(contour::bounds(rail).height(),30.0);QCOMPARE(contour::bounds(rail).width(),8.0);}
+        QCOMPARE(contour::bounds(r.rails.first()).left(),0.0);
+        QCOMPARE(contour::bounds(r.rails.last()).right(),56.0);
+        QVERIFY(r.panelBounds.width()>=55.999&&r.panelBounds.width()<=56.001);
+        // All four rails still demand four margins; disabling a side releases it.
+        auto four=o;four.railTop=true;QVERIFY_EXCEPTION_THROWN(generate(square,four,true),std::runtime_error);
+        auto none=o;none.railLeft=false;none.railRight=false;QVERIFY_EXCEPTION_THROWN(generate(square,none,true),std::runtime_error);
+        // The rail/bridge search paths must agree with generate about this.
+        auto searched=o;searched.fixedPanel=true;searched.panelWidth=56;searched.panelHeight=30;
+        QVERIFY(railMarginsFit(searched,searched.tolerance));
+        searched.railTop=true;QVERIFY(!railMarginsFit(searched,searched.tolerance));
+    }
+    void arrayedArtworkFollowsEveryPlacementAndStaysReferenceOnly() {
+        Entity square;square.kind=Kind::Polyline;square.closed=true;square.points={{0,0},{10,0},{10,10},{0,10}};
+        Entity pad;pad.kind=Kind::Line;pad.points={{2,2},{4,4}};pad.layer="CIRCUIT";
+        Entity mark;mark.kind=Kind::Circle;mark.points={{6,3}};mark.radius=0.5;mark.layer="CIRCUIT";
+        Options o;o.rows=2;o.columns=2;o.gapX=o.gapY=2;o.minimumGap=0.2;o.rails=false;o.automaticBridges=false;
+        o.sourceArtwork={pad,mark};
+        auto r=generate(square,o,true);
+        QCOMPARE(r.artwork.size(),8);
+        // Reference geometry must still be writable into a DXF, so it is not a
+        // read-only preview object; the layer name carries its meaning.
+        for(const auto& e:r.artwork)QCOMPARE(e.layer,QString("PANEL_ARTWORK"));
+        // Artwork never becomes material: the fused boundary is unchanged.
+        auto without=o;without.sourceArtwork.clear();auto plain=generate(square,without,true);
+        QCOMPARE(r.fused.size(),plain.fused.size());
+        QCOMPARE(r.pcs.size(),plain.pcs.size());
+        auto withArt=drawing(r,o,false,false,false,0,true);auto withoutArt=drawing(r,o,false,false,false,0,false);
+        int references=0;for(const auto& e:withArt.entities)if(e.layer=="PANEL_ARTWORK")++references;
+        QCOMPARE(references,8);
+        for(const auto& e:withoutArt.entities)QVERIFY(e.layer!="PANEL_ARTWORK");
+        bool notices=false;for(const auto& e:withArt.entities)
+            if(e.kind==Kind::Text&&e.text.contains("NOT GERBER / CUT DATA")&&e.text.contains("4 PLACEMENTS"))notices=true;
+        QVERIFY2(notices,"the exported sheet must state that PANEL_ARTWORK is reference geometry");
+        // The document must survive a real DXF round trip, not only an in-memory one.
+        auto bytes=io::DxfAdapter::serialize(withArt);auto reloaded=io::DxfAdapter::parse(bytes);
+        int roundArtwork=0;for(const auto& e:reloaded.entities)if(e.layer=="PANEL_ARTWORK")++roundArtwork;
+        QCOMPARE(roundArtwork,8);
+        for(const auto& e:withoutArt.entities)QVERIFY(e.kind!=Kind::Text||!e.text.contains("NOT GERBER / CUT DATA"));
+        int plainArtwork=0;for(const auto& e:drawing(plain,without,false,false,false,0,true).entities)if(e.layer=="PANEL_ARTWORK")++plainArtwork;
+        QCOMPARE(plainArtwork,0);
+        // A mirrored template must carry its artwork to the mirrored side.
+        auto single=o;single.rows=1;single.columns=1;single.left=single.right=single.bottom=single.top=0;
+        auto flat=generate(square,single,true);auto flatMirrored=generate(square,[&]{auto m=single;m.mirrorX=true;return m;}(),true);
+        QCOMPARE(flat.artwork.size(),2);QCOMPARE(flatMirrored.artwork.size(),2);
+        auto padX=[](const Result& res){QVector<double> xs;for(const auto& e:res.artwork)if(e.kind==Kind::Line)for(const auto& p:e.points)xs.append(p.x());std::sort(xs.begin(),xs.end());return xs;};
+        auto before=padX(flat),after=padX(flatMirrored);
+        QCOMPARE(before.size(),2);QCOMPARE(after.size(),2);
+        QVERIFY2(std::abs(before[0]-2)<1e-9&&std::abs(before[1]-4)<1e-9,qPrintable(QString("plain %1 %2").arg(before[0]).arg(before[1])));
+        QVERIFY2(std::abs(after[0]-6)<1e-9&&std::abs(after[1]-8)<1e-9,qPrintable(QString("mirrored %1 %2").arg(after[0]).arg(after[1])));
+        // Every placement repeats it, so the 2 x 2 case has four copies.
+        QCOMPARE(r.artwork.size(),4*o.sourceArtwork.size());
     }
 };
 QTEST_GUILESS_MAIN(PanelizationTests)

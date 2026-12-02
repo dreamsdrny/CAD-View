@@ -12,6 +12,49 @@ class FpcMaterialTests : public QObject {
     Q_OBJECT
     Entity pcs() const {Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{65.3,0},{65.3,14.4},{48,14.4},{48,22.9},{36,22.9},{36,12.1},{0,12.1}};return e;}
 private slots:
+    void automaticModeComputesShipmentWithoutPitch() {
+        Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};
+        panel::Options o;o.fixedPanel=true;o.panelWidth=62;o.panelHeight=32;o.left=o.right=o.bottom=o.top=0;
+        o.rails=false;o.automaticBridges=false;o.minimumGap=1;o.explicitPitch=true;o.gapX=o.gapY=o.pitchX=o.pitchY=9999;
+        fpc::Material m;m.width=150;m.height=100;m.left=m.right=m.bottom=m.top=5;m.availablePanels=3;m.order=100;m.yieldPercent=90;
+        panel::NestSettings budget;budget.maxChecks=10000;budget.maxMilliseconds=2000;
+        auto result=panel::compareModes(e,o,m,panel::LayoutStrategy::Automatic,budget);QCOMPARE(result.candidates.size(),1);
+        const auto& c=result.candidates.first();QVERIFY2(c.valid,qPrintable(c.message));QVERIFY(c.result.pcs.size()>=9);QVERIFY(c.material);
+        QCOMPARE(c.material->metrics.piecesPerPanel,c.material->metrics.setsPerPanel*c.result.pcs.size());
+        QCOMPARE(c.material->metrics.availableShipment,qint64(std::floor(c.material->metrics.piecesPerPanel*3*0.9+1e-9)));
+    }
+    void modeComparisonPreservesPitchCurrentLayoutAndFailureReasons() {
+        Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{6,10},{6,8},{0,8}};
+        panel::Options o;o.fixedPanel=true;o.panelWidth=56;o.panelHeight=34;o.rows=o.columns=1;
+        o.explicitPitch=true;o.pitchX=o.gapX=22;o.pitchY=o.gapY=12;o.minimumGap=0.5;
+        o.mirrorX=true;o.railTop=o.railBottom=false;o.railWidth=3;o.railClearance=0;
+        o.left=o.right=3;o.top=o.bottom=0;
+        fpc::Material m;m.width=150;m.height=100;m.left=m.right=m.bottom=m.top=5;m.order=100;m.availablePanels=3;m.yieldPercent=90;
+        panel::NestSettings limits;limits.maxChecks=100;limits.maxMilliseconds=50;limits.quarterTurn=false;
+        auto compared=panel::compareModes(e,o,m,panel::LayoutStrategy::CompareAll,limits);
+        QCOMPARE(compared.candidates.size(),5);
+        const auto& current=compared.candidates[0];const auto& regular=compared.candidates[1];
+        QCOMPARE(current.strategy,panel::LayoutStrategy::Current);QVERIFY2(current.valid,qPrintable(current.message));
+        QCOMPARE(current.result.pcs.size(),1);QCOMPARE(current.options.rows,1);QCOMPARE(current.options.columns,1);
+        QVERIFY2(regular.valid,qPrintable(regular.message));QCOMPARE(regular.result.pcs.size(),6);
+        QCOMPARE(regular.options.rows,3);QCOMPARE(regular.options.columns,2);QVERIFY(!regular.options.fitCount);
+        QVERIFY(regular.options.explicitPitch);QCOMPARE(regular.options.pitchX,22.);QCOMPARE(regular.options.pitchY,12.);
+        QVERIFY(regular.options.gapX<1&&regular.options.gapY<1); // not the UI's pitch values
+        QVERIFY(regular.options.mirrorX);QVERIFY(!regular.options.railTop&&!regular.options.railBottom);
+        QVERIFY(regular.message.contains("镜像")&&regular.message.contains("步距"));QVERIFY(regular.material);
+        const auto& metrics=regular.material->metrics;
+        QCOMPARE(metrics.piecesPerPanel,metrics.setsPerPanel*6);QVERIFY(metrics.setsPerPanel>0);
+        QCOMPARE(metrics.availableShipment,qint64(std::floor(metrics.piecesPerPanel*3*0.9+1e-9)));
+        for(const auto& c:compared.candidates)if(c.valid)QCOMPARE(panel::generate(e,c.options,true).pcs.size(),c.result.pcs.size());
+        // A failed current layout must not abort comparison or lose its reason.
+        o.rows=10;auto failed=panel::compareModes(e,o,m,panel::LayoutStrategy::Regular,limits);
+        QCOMPARE(failed.candidates.size(),2);QVERIFY(!failed.candidates[0].valid);QVERIFY(!failed.candidates[0].message.isEmpty());
+        QVERIFY(failed.candidates[1].valid);QCOMPARE(failed.candidates[1].result.pcs.size(),6);
+        o.pitchX=1;failed=panel::compareModes(e,o,m,panel::LayoutStrategy::Regular,limits);
+        for(const auto& c:failed.candidates){QVERIFY(!c.valid);QVERIFY(!c.message.isEmpty());}
+        auto stopped=panel::compareModes(e,o,m,panel::LayoutStrategy::CompareAll,limits,[]{return true;});
+        QVERIFY(stopped.cancelled);QVERIFY(stopped.candidates.isEmpty());
+    }
     void modeComparisonChecksGeometryAndMaterialOutput() {
         Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{100,200},{112,200},{112,209},{138.841,209},{138.841,218},{112,218},{112,227.524},{100,227.524}};
         Entity slot;slot.kind=Kind::Polyline;slot.closed=true;slot.points={{102,202},{106,202},{106,206},{102,206}};

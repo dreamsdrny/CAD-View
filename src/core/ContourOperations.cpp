@@ -11,6 +11,42 @@ namespace cad::contour {
 namespace {
 void fail(QString message) { throw std::runtime_error(message.toUtf8().constData()); }
 struct Edge { QPointF a,b; double bulge=0; };
+// Open ends of the same connected piece that lie within stitchLength of each
+// other are the shape of a drafting break, not of a real notch: the two arc
+// tips stop short of each other. Greedy nearest pairing keeps the choice
+// deterministic, and every bridged segment is reported to the caller because
+// the drawing itself did not contain it.
+QVector<QPair<QPointF,QPointF>> stitchPlan(const QVector<QPointF>& nodes,const QVector<QPair<int,int>>& links,
+                                           double stitchLength,int minComponentEdges) {
+    QVector<QPair<QPointF,QPointF>> result;
+    if(stitchLength<=0||nodes.isEmpty())return result;
+    const int n=nodes.size();
+    QVector<QVector<int>> nbr(n);
+    // Dropped sub-tolerance strokes leave {-1,-1} placeholders; they are not
+    // links and must never be counted as component edges.
+    for(const auto& l:links){if(l.first<0||l.second<0||l.first>=n||l.second>=n||l.first==l.second)continue;nbr[l.first].append(l.second);nbr[l.second].append(l.first);}
+    QVector<int> comp(n,-1);int comps=0;
+    for(int s=0;s<n;++s){if(comp[s]>=0)continue;
+        QVector<int> stack{s};comp[s]=comps;
+        while(!stack.isEmpty()){int v=stack.last();stack.removeLast();for(int w:nbr[v])if(comp[w]<0){comp[w]=comps;stack.append(w);}}
+        ++comps;}
+    for(int c=0;c<comps;++c){
+        QVector<int> odd;int edgeCount=0;
+        for(int v=0;v<n;++v)if(comp[v]==c){edgeCount+=nbr[v].size();if(nbr[v].size()%2)odd.append(v);}
+        edgeCount/=2;
+        // A one- or two-edge sliver is a detail stroke, not a broken contour.
+        if(edgeCount<minComponentEdges||odd.size()<2||odd.size()%2)continue;
+        QVector<bool> used(odd.size(),false);
+        for(int i=0;i<odd.size();++i){if(used[i])continue;
+            int best=-1;double bestLength=stitchLength+1;
+            for(int j=i+1;j<odd.size();++j){if(used[j])continue;
+                double d=geo::length(nodes[odd[i]],nodes[odd[j]]);
+                if(d<=stitchLength&&d<bestLength){bestLength=d;best=j;}}
+            if(best<0)continue;
+            used[i]=used[best]=true;result.append({nodes[odd[i]],nodes[odd[best]]});}
+    }
+    return result;
+}
 QVector<QPointF> samples(const Entity& e,double tolerance) {
     geo::TessellationStatus status;
     auto points=e.outline(tolerance,&status,20001);
@@ -73,20 +109,24 @@ void validate(const Entity& e,double tolerance) {
         }
     }
 }
-QVector<Entity> assemble(const QVector<Entity>& input,double tolerance) {
+QVector<Entity> assemble(const QVector<Entity>& input,double tolerance,double stitchLength,Repair* repair) {
     if(input.isEmpty())fail("请先选择单 PCS 的外轮廓，不要选择整张工程图。");
     if(input.size()>10000)fail("选区超过 10000 个对象，请缩小到单 PCS 外形。");
     if(!std::isfinite(tolerance)||tolerance<=0)fail("连接公差必须为正数。");
+    if(!std::isfinite(stitchLength)||stitchLength<0||stitchLength>1e4)fail("断口缝合长度需为 0–10000 图形单位。");
     QVector<Edge> edges;QVector<Entity> result;
     auto add=[&](QPointF a,QPointF b,double bulge) {
         if(geo::length(a,b)<geo::epsilon)return;
         edges.append({a,b,bulge});
     };
+    QRectF extent;
     for(const auto& e:input) {
         for(auto p:e.points)if(!geo::finite(p))fail("轮廓包含无效坐标。");
         for(double b:e.bulges)if(!std::isfinite(b))fail("轮廓包含无效 bulge。");
         if(e.kind==Kind::Arc&&(!std::isfinite(e.radius)||!std::isfinite(e.start)||!std::isfinite(e.sweep)))fail("圆弧参数无效。");
         if(e.readOnly)fail("不能将只读标注/样条预览作为 PCS 轮廓，请只选实际外形线。");
+        if(e.kind==Kind::Line||e.kind==Kind::Arc||e.kind==Kind::Circle||e.kind==Kind::Polyline||e.kind==Kind::Rectangle)
+            extent=extent.united(contour::bounds(e));
         if(e.kind==Kind::Circle) {auto copy=e;copy.id=0;copy.sourceKey.clear();copy.sourceAttributes.clear();result.append(copy);}
         else if(e.kind==Kind::Line&&e.points.size()==2)add(e.points[0],e.points[1],0);
         else if(e.kind==Kind::Arc&&e.radius>0&&std::abs(e.sweep)>geo::epsilon&&std::abs(e.sweep)<360) {
@@ -107,16 +147,38 @@ QVector<Entity> assemble(const QVector<Entity>& input,double tolerance) {
         if(found>=0)return found;
         nodes.append(p);adjacent.append(QVector<int>{});return int(nodes.size()-1);
     };
+    // `ends`, `keep` and `edges` must stay index-parallel: the loop walk below
+    // reads ends[seed]/keep[seed], so a dropped edge has to leave a placeholder
+    // in every array instead of shortening one of them.
+    QVector<bool> keep(edges.size(),true);
+    ends.resize(edges.size());ends.fill({-1,-1});
     for(int i=0;i<edges.size();++i) {
+        // Decide before creating nodes: a stroke shorter than the join
+        // tolerance cannot be resolved at the precision the user declared, and
+        // failing here as "公差吞掉了短边" hid the real defect (a break or a
+        // branch) behind a message telling the user to do the opposite.
+        if(geo::length(edges[i].a,edges[i].b)<=tolerance){keep[i]=false;if(repair)++repair->degenerate;continue;}
         int a=node(edges[i].a),b=node(edges[i].b);
-        if(a==b)fail("连接公差吞掉了短边，请减小公差。");
-        ends.append({a,b});adjacent[a].append(i);adjacent[b].append(i);
+        if(a==b){keep[i]=false;if(repair)++repair->degenerate;continue;}
+        ends[i]={a,b};adjacent[a].append(i);adjacent[b].append(i);
     }
-    for(int i=0;i<nodes.size();++i)if(adjacent[i].size()!=2)
+    for(const auto& gap:stitchPlan(nodes,ends,stitchLength,3)) {
+        const int index=edges.size();
+        edges.append({gap.first,gap.second,0});keep.append(false);ends.append({-1,-1});
+        if(geo::length(gap.first,gap.second)<=tolerance)continue;
+        int a=node(gap.first),b=node(gap.second);
+        if(a==b)continue;
+        keep[index]=true;ends[index]={a,b};adjacent[a].append(index);adjacent[b].append(index);
+        if(repair)repair->stitches.append(gap);
+    }
+    // Degree 0 means every edge at that vertex was a sub-tolerance stroke.
+    for(int i=0;i<nodes.size();++i)if(adjacent[i].size()!=2&&adjacent[i].size()!=0)
+        {if(adjacent[i].size()>2&&repair)++repair->branches;
         fail(QString("轮廓%1：(%2, %3) 连接 %4 条边。请排除旧线/重复线，或补齐断口；不自动猜测连接。")
-             .arg(adjacent[i].size()<2?"有断口":"有分叉").arg(value(nodes[i].x(),6),value(nodes[i].y(),6)).arg(adjacent[i].size()));
+             .arg(adjacent[i].size()<2?"有断口":"有分叉").arg(value(nodes[i].x(),6),value(nodes[i].y(),6)).arg(adjacent[i].size()));}
+    if(repair)repair->extent=extent;
     QSet<int> used;
-    for(int seed=0;seed<edges.size();++seed)if(!used.contains(seed)) {
+    for(int seed=0;seed<edges.size();++seed)if(keep[seed]&&!used.contains(seed)) {
         Entity loop;loop.kind=Kind::Polyline;loop.closed=true;
         int start=ends[seed].first,current=start,index=seed;
         do {
@@ -169,12 +231,16 @@ QVector<Entity> previewOffsetMarkers(const Entity& e,const Entity& offset,double
     }
     return result;
 }
-QVector<Entity> detect(const QVector<Entity>& input,double tolerance) {
+QVector<Entity> detect(const QVector<Entity>& input,double tolerance,double stitchLength,Repair* repair) {
     if(!std::isfinite(tolerance)||tolerance<=0)fail("自动识别公差必须为正数。");
+    if(!std::isfinite(stitchLength)||stitchLength<0||stitchLength>1e4)fail("断口缝合长度需为 0–10000 图形单位。");
     QVector<Edge> edges;QVector<Entity> candidates;
     auto add=[&](QPointF a,QPointF b,double bulge){if(geo::finite(a)&&geo::finite(b)&&std::isfinite(bulge)&&geo::length(a,b)>tolerance)edges.append({a,b,bulge});};
+    QRectF extent;
     for(const auto& e:input) {
         if(e.readOnly)continue;
+        if(e.kind==Kind::Line||e.kind==Kind::Arc||e.kind==Kind::Circle||e.kind==Kind::Polyline||e.kind==Kind::Rectangle)
+            extent=extent.united(contour::bounds(e));
         if(e.kind==Kind::Circle){try{validate(e,tolerance);auto copy=e;copy.id=0;copy.sourceKey.clear();copy.sourceAttributes.clear();candidates.append(copy);}catch(const std::exception&){}continue;}
         if((e.kind==Kind::Polyline||e.kind==Kind::Rectangle)&&e.closed) {
             try{auto list=assemble({e},tolerance);for(auto loop:list){if(loop.area()>tolerance*tolerance*100)candidates.append(loop);}}catch(const std::exception&){}
@@ -199,6 +265,7 @@ QVector<Entity> detect(const QVector<Entity>& input,double tolerance) {
         int index=nodes.size();nodes.append(p);buckets[key(x,y)].append(index);return index;
     };
     struct Half {int a,b;double bulge,angle;};QVector<Half> half;QVector<QVector<int>> adjacent;QHash<QString,QVector<double>> unique;
+    auto angle=[&](int x,int y,double bulge){return geo::normalizeAngle(geo::angle(nodes[x],nodes[y])-2*std::atan(bulge)*180/geo::pi);};
     for(const auto& e:edges) {
         int a=node(e.a),b=node(e.b);if(a==b)continue;
         QString signature=key(std::min(a,b),std::max(a,b));double canonical=a<b?e.bulge:-e.bulge;bool duplicate=false;
@@ -206,10 +273,25 @@ QVector<Entity> detect(const QVector<Entity>& input,double tolerance) {
         if(duplicate)continue;
         unique[signature].append(canonical);
         while(adjacent.size()<nodes.size())adjacent.append(QVector<int>{});
-        auto angle=[&](int x,int y,double bulge){return geo::normalizeAngle(geo::angle(nodes[x],nodes[y])-2*std::atan(bulge)*180/geo::pi);};
         int index=half.size();half.append({a,b,e.bulge,angle(a,b,e.bulge)});half.append({b,a,-e.bulge,angle(b,a,-e.bulge)});
         adjacent[a].append(index);adjacent[b].append(index+1);
     }
+    // Bridge drafting breaks before pruning: an open contour would otherwise be
+    // trimmed as a dangling chain and the outer face would silently come out
+    // narrower than the real board.
+    if(stitchLength>0) {
+        QVector<QPair<int,int>> links;
+        for(qsizetype h=0;h<half.size();h+=2)links.append({half[h].a,half[h].b});
+        for(const auto& gap:stitchPlan(nodes,links,stitchLength,3)) {
+            int a=node(gap.first),b=node(gap.second);
+            if(a==b)continue;
+            while(adjacent.size()<nodes.size())adjacent.append(QVector<int>{});
+            int index=half.size();half.append({a,b,0,angle(a,b,0)});half.append({b,a,0,angle(b,a,0)});
+            adjacent[a].append(index);adjacent[b].append(index+1);
+            if(repair)repair->stitches.append(gap);
+        }
+    }
+    if(repair)repair->extent=extent;
     // Strip dangling diagram lines, crosshairs and leaders before face walking.
     QVector<bool> active(half.size(),true);QVector<int> degree(adjacent.size()),queue;
     for(int i=0;i<degree.size();++i){degree[i]=adjacent[i].size();if(degree[i]<2)queue.append(i);}

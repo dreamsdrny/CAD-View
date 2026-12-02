@@ -35,13 +35,18 @@ OptimizeResult autoPairPanel(const Entity& source,const Options& input,const Nes
         .arg(value(checked.minimumGap,4)).arg(found.truncated?"部分搜索达到预算，未穷举。":"");return found;
 }
 
-OptimizeResult autoPanelize(const Entity& source,const Options& input,const NestSettings& settings,const std::function<bool()>& cancelled){
+OptimizeResult autoPanelize(const Entity& source,const Options& fixedOptions,const NestSettings& settings,const std::function<bool()>& cancelled){
+    // Only manufacturing constraints survive at this boundary. Manual layout
+    // controls and previously published pitches cannot become search inputs.
+    Options input=fixedOptions;input.gapX=input.gapY=input.minimumGap;
+    input.pitchX=input.pitchY=1;input.rows=input.columns=1;input.rowOffset=0;
+    input.explicitPitch=input.fitCount=input.independent=input.alternateRows=input.alternateColumns=false;input.placements.clear();
     if(!input.fixedPanel||!std::isfinite(input.panelWidth)||!std::isfinite(input.panelHeight)||input.panelWidth<=0||input.panelHeight<=0||input.panelWidth>1e6||input.panelHeight>1e6)fail("自动拼版需要有效的固定 SET 宽高。");
     if(!input.bridges.isEmpty())fail("自动拼版不能复用手动连接筋，请先清空后重新确认。");
     if(settings.maxPieces<1||settings.maxPieces>400||settings.maxChecks<2||settings.maxChecks>200000||settings.maxMilliseconds<2||settings.maxMilliseconds>120000)fail("自动拼版搜索预算无效。");
     if(input.rotation%90||!std::isfinite(input.tolerance)||input.tolerance<1e-6||input.tolerance>0.1)fail("自动拼版旋转角度或几何公差无效。");
     for(double n:{input.left,input.right,input.bottom,input.top,input.minimumGap,input.gapX,input.gapY})if(!std::isfinite(n)||n<0||n>1e6)fail("四边预留和间距必须为有效非负数。");
-    if(input.rails){if(!std::isfinite(input.railWidth)||!std::isfinite(input.railClearance)||input.railWidth<=2*input.tolerance||input.railClearance<0)fail("工艺边宽度或净距无效。");for(double margin:{input.left,input.right,input.bottom,input.top})if(margin+input.tolerance<input.railWidth+input.railClearance)fail("四边预留必须覆盖工艺边宽度 + PCS 到工艺边净距；请调整参数或关闭整体工艺框架。");}
+    if(input.rails){if(!std::isfinite(input.railWidth)||!std::isfinite(input.railClearance)||input.railWidth<=2*input.tolerance||input.railClearance<0)fail("工艺边宽度或净距无效。");if(!railMarginsFit(input,input.tolerance))fail("带工艺边那一边的预留必须覆盖工艺边宽度 + PCS 到工艺边净距；请调整参数或关闭工艺框架。");}
     contour::validate(source,input.tolerance);
     if(input.panelWidth<=input.left+input.right||input.panelHeight<=input.bottom+input.top)fail("四边预留占满 SET 工作区。");
     OptimizeResult out;QElapsedTimer timer;timer.start();QString chosen;double bestArea=std::numeric_limits<double>::infinity();int checked=0,rejected=0;bool truncated=false;
@@ -53,22 +58,23 @@ OptimizeResult autoPanelize(const Entity& source,const Options& input,const Nest
         catch(const std::exception&){++rejected;}
     };
     Options regular=input;regular.independent=false;regular.placements.clear();regular.fitCount=true;regular.explicitPitch=false;regular.alternateRows=regular.alternateColumns=false;regular.rowOffset=0;
-    const double slack=std::max(0.00001,input.tolerance*0.05);regular.gapX=std::max(input.gapX,input.minimumGap+slack);regular.gapY=std::max(input.gapY,input.minimumGap+slack);
+    const double slack=std::max(0.00001,input.tolerance*0.05);regular.gapX=regular.gapY=input.minimumGap+slack;
     auto first=int(geo::normalizeAngle(input.rotation));QVector<int> angles=settings.quarterTurn?QVector<int>{first,(first+90)%360}:QVector<int>{first};
     for(int angle:angles){if(stopped())break;regular.rotation=angle;++checked;publish(regular,"规则阵列");}
     auto stage=[&](int method,int maxChecks,int maxMilliseconds){
         if(stopped()||maxChecks<1||maxMilliseconds<1)return;
         NestSettings local=settings;local.maxChecks=maxChecks;local.maxMilliseconds=maxMilliseconds;
         Options options=input;options.independent=false;options.placements.clear();options.fitCount=false;options.explicitPitch=false;
-        if(input.explicitPitch)options.gapX=options.gapY=input.minimumGap;
-        try{auto result=method==0?offsetPairs(source,options,local,cancelled):method==1?alternatingRows(source,options,local,cancelled):nest(source,options,local,cancelled);
+        options.gapX=options.gapY=input.minimumGap;
+        try{auto result=method==3?contactLattice(source,options,local,cancelled):method==0?offsetPairs(source,options,local,cancelled):method==1?alternatingRows(source,options,local,cancelled):nest(source,options,local,cancelled);
             checked+=result.considered;rejected+=result.rejected;truncated|=result.truncated;
             if(result.cancelled)return;
-            if(result.pieces)publish(result.options,method==0?"二维错位对拼":method==1?"交错异形":"异形套排");}
+            if(result.pieces)publish(result.options,method==3?"固定边界互扣 / 交替阵列":method==0?"二维错位对拼":method==1?"交错异形":"异形套排");}
         catch(const std::exception&){++rejected;}
     };
-    stage(0,settings.maxChecks/3,std::min(settings.maxMilliseconds/3,int(settings.maxMilliseconds-timer.elapsed())));
-    const int alternatingBudget=settings.maxChecks/3;stage(1,alternatingBudget,std::min(settings.maxMilliseconds/3,int(settings.maxMilliseconds-timer.elapsed())));
+    stage(3,settings.maxChecks/4,std::min(settings.maxMilliseconds/4,int(settings.maxMilliseconds-timer.elapsed())));
+    stage(1,settings.maxChecks/4,std::min(settings.maxMilliseconds/4,int(settings.maxMilliseconds-timer.elapsed())));
+    stage(0,settings.maxChecks/4,std::min(settings.maxMilliseconds/4,int(settings.maxMilliseconds-timer.elapsed())));
     int remainingChecks=std::max(0,settings.maxChecks-checked);int remainingMs=std::max(0,int(settings.maxMilliseconds-timer.elapsed()));
     stage(2,remainingChecks,remainingMs);
     if(cancelled&&cancelled()){out={};out.cancelled=true;out.message="自动拼版已取消，未应用结果。";return out;}

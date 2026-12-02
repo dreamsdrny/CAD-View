@@ -39,7 +39,12 @@ private:
     QComboBox *contours_,*rotation_,*content_;
     QSpinBox *rows_,*columns_,*precision_;
     QCheckBox *fixed_,*fit_,*alternate_,*alternateColumns_,*pitch_,*rails_,*autoBridges_,*dimensions_,*reference_,*dxf_,*dwg_,*pdf_;
+    QCheckBox *mirrorX_=nullptr,*mirrorY_=nullptr;
+    QCheckBox *railLeft_=nullptr,*railRight_=nullptr,*railTop_=nullptr,*railBottom_=nullptr;
+    QCheckBox *artwork_=nullptr;
+    QCheckBox *bridgeWaist_=nullptr;
     QDoubleSpinBox *width_,*height_,*gapX_,*gapY_,*offset_,*minimum_,*left_,*right_,*bottom_,*top_,*railWidth_,*railClearance_,*bridgeWidth_,*tolerance_;
+    QDoubleSpinBox *stitch_=nullptr;
     QDoubleSpinBox *frameRadius_=nullptr,*auxRadius_=nullptr,*auxInset_=nullptr;
     QTableWidget* bridges_;
     QTableWidget* aux_=nullptr;
@@ -63,6 +68,13 @@ private:
     QTimer* previewTimer_;
     std::optional<Document> generated_;
     QVector<Entity> candidates_;
+    // Measurable geometry of the current input, in millimetres: used to offer
+    // the remaining artwork for arraying and to detect a candidate that is
+    // smaller than the outline the user actually selected.
+    QVector<Entity> selectionGeometry_;
+    QRectF selectionExtent_;
+    QVector<QPair<QPointF,QPointF>> stitchedGaps_;
+    QString recognitionNote_;
     std::optional<engineering::panel::Result> result_;
     bool refreshing_=false;
     bool automaticCandidates_=false;
@@ -74,6 +86,7 @@ private:
     bool autoPairPresentation_=false;
     bool pairSearch_=false;
     bool pairResultReady_=false;
+    QVector<QVector<engineering::panel::Bridge>> bridgeUndo_;
     std::shared_ptr<std::atomic_bool> optimizeCancelled_;
     QFutureWatcher<engineering::panel::OptimizeResult> optimizeWatcher_;
     QPushButton *optimize_=nullptr,*cancelOptimize_=nullptr;
@@ -97,10 +110,20 @@ private:
     bool approximateSourceSplines(QVector<Entity>& input);
     bool contourIncomplete() const;
     QString incompleteContourMessage() const;
+    // Remember the measurable input so the remaining artwork can be offered
+    // and a candidate that is smaller than the selected outline can be caught.
+    void captureSelectionGeometry(const QVector<Entity>& input);
+    // True when the chosen candidate leaves part of the selected outline
+    // uncovered, i.e. the contour really is incomplete rather than merely
+    // smaller than an unrelated neighbouring drawing.
+    bool contourCoverageMissing() const;
+    QString coverageMessage() const;
     QString candidateRole(int index) const;
     void regenerate();
     void updatePreview();
     void addBridge(engineering::panel::Bridge bridge);
+    void editSuggestedBridges();
+    void moveBridge(int index,int handle,QPointF delta);
     void addAuxFeature(QPointF position,double size,int kind);
     void addCornerAuxFeatures();
     void applyMaterial(const engineering::fpc::SetSpec& set);
