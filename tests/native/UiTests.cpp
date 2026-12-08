@@ -1251,10 +1251,12 @@ private slots:
         autoMode->setChecked(true);
         QVERIFY(!rows->isEnabled());
         QCOMPARE(results->rowCount(),5); // five WPNL examples preloaded
-        QVERIFY2(summary->text().contains("Array 数量 × Array 面积 / Panel 面积"),qPrintable(summary->text()));
+        QVERIFY2(summary->text().contains("SET 数量 × SET 面积 / Panel 有效面积"),qPrintable(summary->text()));
         QVERIFY(!dialog.findChild<CadCanvas*>("panelEstimatePreview")->document->entities.isEmpty());
         // Replace the preset table with the hand-derived 200x150 case: 70 PCS.
         auto* panels=dialog.findChild<QTableWidget*>("panelEstimatePanels");QVERIFY(panels);
+        auto* gift=dialog.findChild<QDoubleSpinBox*>("panelEstimateGift");QVERIFY(gift);
+        gift->setValue(0); // mm-style nominal already effective
         panels->setRowCount(1);
         panels->setItem(0,0,new QTableWidgetItem("测试"));
         panels->setItem(0,1,new QTableWidgetItem("200"));
@@ -1266,6 +1268,14 @@ private slots:
         auto panelSize=dims(results->item(0,0)->text()),arraySize=dims(results->item(0,1)->text());
         double shown=QString(results->item(0,6)->text()).remove('%').toDouble();
         QVERIFY(std::abs(shown-100.*arraySize.width()*arraySize.height()/(panelSize.width()*panelSize.height()))<0.01);
+        // Vendor gift 0.42 in/axis: effective 189.332x139.332 -> 13x5 = 65 PCS,
+        // and utilization rises because the denominator excludes gifted area.
+        gift->setValue(10.668);
+        QCOMPARE(results->item(0,5)->text(),QString("65"));
+        double gifted=QString(results->item(0,6)->text()).remove('%').toDouble();
+        QVERIFY(gifted>shown);
+        QVERIFY(std::abs(gifted-100.*164*118/(189.332*139.332))<0.01);
+        gift->setValue(0);
         autoMode->setChecked(false);
         QVERIFY(rows->isEnabled());QCOMPARE(results->rowCount(),0);
         QVERIFY(summary->text().contains("未计算"));
@@ -1276,14 +1286,19 @@ private slots:
         QSet<EntityId> ids;for(auto id:d.entities.keys())ids.insert(id);
         PanelizationDialog dialog(d,ids,{});dialog.show();
         QTRY_VERIFY(dialog.findChild<QComboBox*>("panelContourCandidates")->count()>0);
-        // Flex-board preset buttons fill the Panel size; manual edits mark custom.
-        auto* flex250=dialog.findChild<QPushButton*>("panelSetPreset5");QVERIFY(flex250);
-        flex250->click();
+        // Flex-board preset drop-down fills the Panel size; manual edits mark custom.
+        auto* flexCombo=dialog.findChild<QComboBox*>("panelSetFlexCombo");QVERIFY(flexCombo);
+        int idx250=-1;for(int i=0;i<flexCombo->count();++i)if(flexCombo->itemText(i).startsWith("250×350")){idx250=i;break;}
+        QVERIFY(idx250>=0);
+        flexCombo->setCurrentIndex(idx250);
         QCOMPARE(dialog.findChild<QDoubleSpinBox*>("panelSetPanelW")->value(),250.);
         QCOMPARE(dialog.findChild<QDoubleSpinBox*>("panelSetPanelH")->value(),350.);
         dialog.findChild<QDoubleSpinBox*>("panelSetPanelW")->setValue(200);
         dialog.findChild<QDoubleSpinBox*>("panelSetPanelH")->setValue(150);
-        QVERIFY(dialog.findChild<QPushButton*>("panelSetPreset8")->isChecked()); // 自定义
+        QCOMPARE(dialog.findChild<QDoubleSpinBox*>("panelSetFlexW")->value(),200.); // custom spin synced
+        QCOMPARE(flexCombo->currentText(),QString("自定义"));
+        // Keep the historical hand-derived expectation: rib width 0 -> gap 0.2.
+        dialog.findChild<QDoubleSpinBox*>("panelSetRibWidth")->setValue(0);
         dialog.findChild<QPushButton*>("panelSetAutoFromPanel")->click();
         auto* status=dialog.findChild<QLabel*>("panelStatus");
         QTRY_VERIFY_WITH_TIMEOUT(status->text().contains("已按真实轮廓重新校验"),60000);
@@ -1300,10 +1315,11 @@ private slots:
         auto* w=dialog.findChild<QDoubleSpinBox*>("panelWidth");auto* h=dialog.findChild<QDoubleSpinBox*>("panelHeight");
         QVERIFY(std::abs(w->value()-(11*10+10*gap+10))<1e-6);
         QVERIFY(std::abs(h->value()-(8*20+7*gap+10))<1e-6);
-        QVERIFY(status->text().contains("可放 1 个 SET × 88 PCS = 88 PCS"));
+        QVERIFY(status->text().contains("可放 1 个 SET"));
+        QVERIFY(status->text().contains("利用率 = SET 数量 × SET 面积 / Panel 有效面积"));
         auto* utilization=dialog.findChild<QLabel*>("panelSetUtilization");QVERIFY(utilization);
-        QVERIFY2(utilization->text().contains("PCS 真实面积利用率"),qPrintable(utilization->text()));
-        QVERIFY(utilization->text().contains("88 PCS"));
+        QVERIFY2(utilization->text().contains("利用率 = SET 数量 × SET 面积 / Panel 有效面积"),qPrintable(utilization->text()));
+        QVERIFY(utilization->text().contains("69.70%"));
         int pcs=0;for(const auto& x:dialog.outputDocument().entities)pcs+=x.layer=="PANEL_PCS";
         QCOMPARE(pcs,88);
         QCOMPARE(d.entities.size(),1);QVERIFY(!d.modified());
@@ -1318,18 +1334,20 @@ private slots:
         dialog.findChild<QDoubleSpinBox*>("panelSetPanelW")->setValue(544.068);
         dialog.findChild<QDoubleSpinBox*>("panelSetPanelH")->setValue(620.268);
         dialog.findChild<QDoubleSpinBox*>("panelMinimumGap")->setValue(1.4);
+        dialog.findChild<QDoubleSpinBox*>("panelSetRibWidth")->setValue(0);
         dialog.findChild<QPushButton*>("panelSetAutoFromPanel")->click();
         auto* status=dialog.findChild<QLabel*>("panelStatus");
         QTRY_VERIFY_WITH_TIMEOUT(status->text().contains("已按真实轮廓重新校验")||status->text().contains("应用后校验未通过")||status->text().contains("计算 SET 失败"),120000);
-        QVERIFY2(status->text().contains("PCS 真实面积利用率"),qPrintable(status->text()));
+        QVERIFY2(status->text().contains("利用率 = SET 数量 × SET 面积 / Panel 有效面积"),qPrintable(status->text()));
         QVERIFY2(dialog.findChild<QPushButton*>("panelGenerate")->isEnabled(),qPrintable(status->text()));
-        // The supplier mirror SET holds 10 PCS x 4 SETs = 40 PCS on this Panel;
-        // the Panel-driven search must reach at least that total (any layout).
+        // Utilization = SET count * SET area / Panel area (no PCS term). The
+        // supplier mirror layout covers ~63.9% of this Panel; the Panel-driven
+        // search must reach at least 80% coverage with >= 40 PCS overall.
         auto utilization=dialog.findChild<QLabel*>("panelSetUtilization")->text();
-        QRegularExpression totalRe("= (\\d+) PCS");
-        auto match=totalRe.match(utilization);
+        QRegularExpression utilRe("= ([0-9.]+)%\\s*$");
+        auto match=utilRe.match(utilization);
         QVERIFY2(match.hasMatch(),qPrintable(utilization));
-        QVERIFY2(match.captured(1).toInt()>=40,qPrintable(utilization));
+        QVERIFY2(match.captured(1).toDouble()>=80.,qPrintable(utilization));
         int pcs=0;for(const auto& x:dialog.outputDocument().entities)pcs+=x.layer=="PANEL_PCS";
         QVERIFY2(pcs>=3,qPrintable(status->text()));
         QVERIFY(status->text().contains("可放"));

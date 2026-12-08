@@ -123,19 +123,71 @@ private slots:
         QCOMPARE(straight.fits[0].rows,14);QCOMPARE(straight.fits[0].columns,5);
         QCOMPARE(straight.fits[0].arrayRotation,90);
     }
+    void visualOffsetNeverInvadesNeighbourPcs() {
+        // Staircase-interlocked 180° pair with 1 mm clearance; a 3 mm visual
+        // offset used to cross the neighbour outline and read as PCS overlap.
+        Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{60,0},{60,10},{40,10},{40,20},{0,20}};
+        Options o;o.independent=true;o.fixedPanel=true;o.panelWidth=91;o.panelHeight=41;o.minimumGap=1;o.tolerance=0.001;o.rails=false;o.automaticBridges=false;
+        o.placements={{QPointF(5,5),0,1},{QPointF(26,16),180,1}};
+        try {
+        auto r=generate(e,o,true);
+        auto d=drawing(r,o,false,false,false,3.0,false);
+        QVector<QPainterPath> regs;for(const auto& p:r.pcs)regs.append(contour::region(p,0.001));
+        int offsets=0;QString bad;
+        for(const auto& ent:d.entities)if(ent.layer=="PANEL_VISUAL_OFFSET_NOT_FOR_CUT"&&ent.kind==Kind::Polyline){
+            ++offsets;
+            for(auto p:ent.points)for(int k=0;k<regs.size();++k)if(regs[k].contains(p)&&bad.isEmpty()){
+                bad=QString("point(%1,%2) inside region %3; entity points:").arg(p.x(),0,'f',4).arg(p.y(),0,'f',4).arg(k);
+                for(auto q:ent.points)bad+=QString(" (%1,%2)").arg(q.x(),0,'f',2).arg(q.y(),0,'f',2);
+            }
+        }
+        QVERIFY2(bad.isEmpty(),qPrintable(bad));
+        QVERIFY(offsets>0);
+        } catch(const std::exception& ex) { QFAIL((QString("clip test exception: ")+ex.what()).toUtf8().constData()); }
+    }
     void autoSetFromPanelMatchesEnvelopeForRectangles() {
         Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};
         AutoSetOptions o;o.panel=QSizeF(200,150);o.maxCandidates=2;o.maxChecks=20000;o.maxMilliseconds=8000;o.allowMirror=false;
         auto r=autoSetFromPanel(e,o);
         QCOMPARE(r.totalPcs,88);QCOMPARE(r.pcsPerSet*r.setsPerPanel,88);
         QVERIFY(r.setsPerPanel>=1);QVERIFY(r.pcsPerSet>=1);
-        QVERIFY(r.setUtilization<=100+1e-9);QVERIFY(r.pcsUtilization<=100+1e-9);
-        QVERIFY(!r.mirrored);QVERIFY(r.message.contains("88 PCS"));
+        QVERIFY(r.setUtilization<=100+1e-9);
+        QVERIFY(!r.mirrored);QVERIFY(r.message.contains("可放 1 个 SET"));
+        QVERIFY(r.message.contains("利用率 = SET 数量 × SET 面积 / Panel 有效面积"));
         QVERIFY(r.options.fixedPanel);
         QCOMPARE(r.options.panelWidth,r.setSize.width());QCOMPARE(r.options.panelHeight,r.setSize.height());
+        // Vendor gift (0.42 in per axis) shrinks the effective Panel: 200x150
+        // nominal -> 189.332x139.332 effective -> best 15x5 rot90 = 75 PCS.
+        AutoSetOptions gifted=o;gifted.giftPerAxis=10.668;
+        auto g=autoSetFromPanel(e,gifted);
+        QCOMPARE(g.totalPcs,75);
+        QVERIFY(g.message.contains("赠送边 10.668"));
+        QVERIFY(g.message.contains("有效 189.332"));
         AutoSetOptions tiny;tiny.panel=QSizeF(30,30);
         auto none=autoSetFromPanel(e,tiny);QCOMPARE(none.totalPcs,0);QVERIFY(none.message.contains("放不下"));
         QVERIFY_EXCEPTION_THROWN(autoSetFromPanel(e,AutoSetOptions{}),std::runtime_error);
+    }
+    void autoSetRibWidthAddsClearanceAndSetSize() {
+        // Task: auto multi-row must size the SET from the ORIGINAL PCS plus the
+        // connection-rib width and keep a real PCS-to-PCS separation.
+        Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};
+        AutoSetOptions base;base.panel=QSizeF(200,150);base.maxCandidates=2;base.maxChecks=20000;base.maxMilliseconds=8000;base.allowMirror=false;
+        auto plain=autoSetFromPanel(e,base);
+        AutoSetOptions rib=base;rib.ribWidth=2;
+        auto r=autoSetFromPanel(e,rib);
+        QVERIFY(r.totalPcs>0);
+        QVERIFY(r.totalPcs<plain.totalPcs); // rib width consumes area -> fewer PCS
+        QVERIFY(r.options.minimumGap+1e-8>=2);
+        QVERIFY(r.options.gapX+1e-8>=2);
+        auto checked=generate(e,r.options,true);
+        QVERIFY(checked.minimumGap+1e-8>=2);
+        // Envelope derives from original PCS (10 wide after 90°) + rib gap, not an
+        // inflated outline: SET width == cols*10 + (cols-1)*gap + 2*margin.
+        if(!r.options.independent){
+            double gap=r.options.gapX;int cols=r.options.columns;
+            double expectW=r.options.rotation==90?cols*10+(cols-1)*gap+10:cols*20+(cols-1)*gap+10;
+            QVERIFY(std::abs(r.setSize.width()-expectW)<1e-6);
+        }
     }
     void actual847EighteenStaggeredPieces() {
         auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_847");if(path.isEmpty())QSKIP("real 847 input required");
@@ -188,9 +240,15 @@ private slots:
         o.minimumGap=1;o.rails=false;o.automaticBridges=false;o.independent=true;o.placements={{{2,2},0,0},{{20,2},180,0}};
         auto result=generate(source,o,true);auto regular=drawing(result,o,false,false,false);auto visual=drawing(result,o,false,false,false,0.5);
         int refs=0,warnings=0;for(const auto& e:regular.entities)QVERIFY(e.layer!="PANEL_VISUAL_OFFSET_NOT_FOR_CUT");
-        for(const auto& e:visual.entities)if(e.layer=="PANEL_VISUAL_OFFSET_NOT_FOR_CUT"){if(e.kind==Kind::Polyline){QVERIFY(e.closed);++refs;}else if(e.kind==Kind::Text&&e.text.contains("NOT A CUTTING PATH"))++warnings;}
-        QCOMPARE(refs,2);QCOMPARE(warnings,1);QCOMPARE(visual.entities.size(),regular.entities.size()+3);
-        auto fused=drawing(result,o,true,false,false,0.5);int fusedRefs=0;for(const auto& e:fused.entities)fusedRefs+=e.layer=="PANEL_VISUAL_OFFSET_NOT_FOR_CUT"&&e.kind==Kind::Polyline;QCOMPARE(fusedRefs,2);
+        // Reference lines are visual-only and may be split into open runs where
+        // they would enter PCS material; the invariant is that no reference vertex
+        // lies inside any PCS material.
+        QVector<QPainterPath> regs;for(const auto& p:result.pcs)regs.append(contour::region(p,o.tolerance));
+        for(const auto& e:visual.entities)if(e.layer=="PANEL_VISUAL_OFFSET_NOT_FOR_CUT"){
+            if(e.kind==Kind::Polyline){++refs;for(auto p:e.points)for(const auto& reg:regs)QVERIFY(!reg.contains(p));}
+            else if(e.kind==Kind::Text&&e.text.contains("NOT A CUTTING PATH"))++warnings;}
+        QVERIFY(refs>=2);QCOMPARE(warnings,1);QVERIFY(visual.entities.size()>regular.entities.size());
+        auto fused=drawing(result,o,true,false,false,0.5);int fusedRefs=0;for(const auto& e:fused.entities)fusedRefs+=e.layer=="PANEL_VISUAL_OFFSET_NOT_FOR_CUT"&&e.kind==Kind::Polyline;QVERIFY(fusedRefs>=2);
         QVERIFY_EXCEPTION_THROWN(drawing(result,o,false,false,false,-1),std::runtime_error);
         QVERIFY_EXCEPTION_THROWN(drawing(result,o,false,false,false,11),std::runtime_error);
         auto missing=o;missing.placements.clear();QVERIFY_EXCEPTION_THROWN(drawing(result,missing,false,false,false,0.5),std::runtime_error);

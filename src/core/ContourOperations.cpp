@@ -392,4 +392,28 @@ QVector<Entity> boundaries(const QPainterPath& path,double tolerance) {
     if(result.isEmpty())fail("融合后没有有效边界。");
     return result;
 }
+QPainterPath dilateRegion(const QPainterPath& region,double distance) {
+    if(distance<=0||region.isEmpty())return region;
+    QPainterPathStroker stroker;stroker.setWidth(distance*2);stroker.setJoinStyle(Qt::RoundJoin);stroker.setCapStyle(Qt::RoundCap);
+    return region.united(stroker.createStroke(region));
+}
+QVector<Entity> clipOffsetByExclusion(const QVector<Entity>& offsets,const QPainterPath& exclusion,const QVector<QPainterPath>& materials,double tolerance) {
+    Q_UNUSED(tolerance);
+    if(offsets.isEmpty())return {};
+    if(exclusion.isEmpty()&&materials.isEmpty())return offsets;
+    // Point-level clipping: robust against concave stroke self-intersection and
+    // boolean coordinate rounding; open runs are acceptable for reference lines.
+    QVector<Entity> result;
+    for(const auto& e:offsets) {
+        QVector<QPointF> run;
+        auto flush=[&]{if(run.size()>=2){Entity line;line.kind=Kind::Polyline;line.closed=false;line.points=run;result.append(line);}run.clear();};
+        for(auto p:e.points){
+            bool inside=exclusion.contains(p);
+            for(const auto& m:materials)if(!inside&&m.contains(p))inside=true;
+            if(inside)flush();else run.append(p);
+        }
+        flush();
+    }
+    return result;
+}
 }

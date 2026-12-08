@@ -22,9 +22,9 @@ struct SizeEstimate {
 SizeEstimate estimateSize(QSizeF pcs,const SizeEstimateOptions& options);
 // Dimension-driven auto planning: from a PCS bounding size, search rows/columns
 // (and optional 90° orientation) so the resulting Array (SET envelope) packs
-// best into each candidate Panel size. Utilization follows the area rule:
-//   arrayUtilization = arrays * Array area / Panel area * 100
-//   pcsUtilization   = total PCS * PCS bounding area / Panel area * 100
+// best into each candidate Panel size. The single utilization metric is:
+//   utilization = SET(Array) count * SET(Array) area / Panel area * 100
+// PCS area is deliberately not part of it.
 // Envelope estimate only — no outline, clearance, bridge or manufacturing
 // validation (same boundary as estimateSize; never a cutting drawing).
 struct AutoArrayOptions {
@@ -35,6 +35,9 @@ struct AutoArrayOptions {
     int maxRows=20,maxColumns=20;     // search budget, rows*columns <= 400
     double panelGapX=2,panelGapY=2;   // spacing between Arrays in the Panel
     double panelLeft=10,panelRight=10,panelBottom=10,panelTop=10;
+    // Vendor-gifted allowance per axis: nominal Panel includes it; packing and
+    // utilization use nominal - gift. 0 = nominal already effective.
+    double giftPerAxis=0;
 };
 struct PanelSize { QString name; double width=0,height=0; };
 struct AutoArrayFit {
@@ -42,7 +45,8 @@ struct AutoArrayFit {
     QSizeF array;                     // Array (SET) envelope incl. allowances
     int rows=0,columns=0,rotation=0;  // PCS layout inside one Array
     int arrays=0,arrayRotation=0,totalPcs=0;
-    double arrayUtilization=0,pcsUtilization=0;
+    // SET(Array) count * SET(Array) area / Panel area, percent. No PCS term.
+    double arrayUtilization=0;
 };
 struct AutoArrayResult {
     QVector<AutoArrayFit> fits;       // one per panel, sorted by PCS utilization

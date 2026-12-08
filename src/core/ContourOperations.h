@@ -37,4 +37,14 @@ QVector<Entity> previewOuterOffset(const Entity& loop,double distance,double tol
 QVector<Entity> previewOffsetMarkers(const Entity& loop,const Entity& offset,double distance,double tolerance=0.001);
 // Polygon boolean output is an approximation; input templates retain their arcs.
 QVector<Entity> boundaries(const QPainterPath& region, double tolerance=0.001);
+// Dilate a filled region by distance (round join), used to keep visual offset
+// reference lines clear of neighbouring PCS material plus required clearance.
+QPainterPath dilateRegion(const QPainterPath& region,double distance);
+// Clip visual offset reference contours so they never enter the exclusion
+// (neighbouring PCS material dilated by the required clearance) nor any PCS
+// material itself. Point-level clipping: Qt path booleans on self-intersecting
+// concave stroke rings can dip into the part's own material, and boolean
+// rounding can leave boundary points outside the united exclusion. Intruding
+// points are dropped and runs split into open reference polylines (visual only).
+QVector<Entity> clipOffsetByExclusion(const QVector<Entity>& offsets,const QPainterPath& exclusion,const QVector<QPainterPath>& materials,double tolerance=0.001);
 }

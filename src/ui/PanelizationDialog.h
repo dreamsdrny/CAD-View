@@ -106,7 +106,7 @@ private:
     QFutureWatcher<engineering::panel::AutoSetResult> autoSetWatcher_;
     bool autoSetBusy_=false;
     QPushButton* autoSetCancel_=nullptr;
-    QDoubleSpinBox *panelSetW_=nullptr,*panelSetH_=nullptr,*panelSetMargin_=nullptr,*panelSetGap_=nullptr;
+    QDoubleSpinBox *panelSetW_=nullptr,*panelSetH_=nullptr,*panelSetMargin_=nullptr,*panelSetGap_=nullptr,*panelSetGift_=nullptr;
     QLabel* panelUtilization_=nullptr;
     void startOptimize();
     void startAutoPanel();

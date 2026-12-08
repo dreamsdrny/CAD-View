@@ -646,13 +646,24 @@ Document drawing(const Result& r,const Options& o,bool fused,bool dimensions,boo
         Entity warning;warning.kind=Kind::Text;warning.layer="PANEL_VISUAL_OFFSET_NOT_FOR_CUT";warning.height=std::clamp(std::min(r.panelBounds.width(),r.panelBounds.height())/100,0.5,1.5);
         warning.points={{r.panelBounds.left(),r.panelBounds.bottom()+warning.height*2}};warning.text="VISUAL OFFSET REFERENCE ONLY - NOT A CUTTING PATH";d.load(warning);
         qint64 vertices=0;
+        // Visual offset reference must never invade another PCS's material (plus
+        // the required clearance): interlocked pairs otherwise show crossing
+        // reference lines that read as PCS overlap.
+        QPainterPath all;for(const auto& reg:r.regions)all=all.united(reg);
         for(int i=0;i<r.pcs.size();++i) {
             int angle=o.rotation;
             if(o.independent)angle=o.placements.value(i).rotation;
             else {int row=i/r.columns,col=i%r.columns;if((o.alternateRows&&(row%2))!=(o.alternateColumns&&(col%2)))angle+=180;}
             auto rotated=r.source;rotated.rotate({},angle);auto delta=contour::bounds(r.pcs[i]).topLeft()-contour::bounds(rotated).topLeft();
-            for(auto offset:offsets){vertices+=offset.points.size();if(vertices>200000)fail("输出参考偏置线超过顶点预算；请减小拼版数量。");
-                offset.rotate({},angle);offset.translate(delta);offset.id=0;offset.sourceKey.clear();offset.sourceAttributes.clear();offset.layer="PANEL_VISUAL_OFFSET_NOT_FOR_CUT";d.load(offset);}
+            QVector<Entity> placed;
+            for(auto offset:offsets){offset.rotate({},angle);offset.translate(delta);placed.append(offset);}
+            // Dilate AFTER removing own region (dilation distributes over union):
+            // neighbours' material + clearance. Union own region back so concave
+            // offset notches that dip into own material are also removed.
+            auto exclusion=contour::dilateRegion(all.subtracted(r.regions[i]),o.minimumGap).united(r.regions[i]);
+            auto clipped=contour::clipOffsetByExclusion(placed,exclusion,r.regions,o.tolerance);
+            for(auto offset:clipped){vertices+=offset.points.size();if(vertices>200000)fail("输出参考偏置线超过顶点预算；请减小拼版数量。");
+                offset.id=0;offset.sourceKey.clear();offset.sourceAttributes.clear();offset.layer="PANEL_VISUAL_OFFSET_NOT_FOR_CUT";d.load(offset);}
         }
     }
     if(o.independent&&dimensions)for(int i=0;i<o.placements.size();++i){const auto& p=o.placements[i];Entity label;label.kind=Kind::Text;label.layer="PANEL_PLACEMENT";label.height=std::clamp(std::min(r.pcsBounds.width(),r.pcsBounds.height())/25,0.5,1.5);label.points={contour::bounds(r.pcs[i]).center()};label.text=QString("%1 [%2 deg] %3").arg(i+1).arg(p.rotation).arg(p.group?QString("PAIR %1").arg(p.group):QString("SINGLE"));d.load(label);}

@@ -16,12 +16,15 @@ int fitCount(double available,double size,double gap){
 }
 AutoSetResult autoSetFromPanel(const Entity& source,const AutoSetOptions& o,const std::function<bool()>& cancelled,const std::function<void(int,int)>& progress){
     if(!std::isfinite(o.panel.width())||!std::isfinite(o.panel.height())||o.panel.width()<=0||o.panel.height()<=0||std::max(o.panel.width(),o.panel.height())>1e6)fail("Panel 尺寸需为正数且不超过 1000000 mm。");
-    for(double v:{o.panelMargin,o.panelGap,o.minimumGap,o.tolerance,o.left,o.right,o.bottom,o.top})
-        if(!std::isfinite(v)||v<0||v>1e6)fail("Panel / SET 预留、间距与公差需为 0–1000000 mm 内的有限数值。");
+    if(!std::isfinite(o.giftPerAxis)||o.giftPerAxis<0||o.giftPerAxis>=std::min(o.panel.width(),o.panel.height()))fail("厂商赠送边需为非负数且小于 Panel 短边。");
+    for(double v:{o.panelMargin,o.panelGap,o.minimumGap,o.ribWidth,o.tolerance,o.left,o.right,o.bottom,o.top})
+        if(!std::isfinite(v)||v<0||v>1e6)fail("Panel / SET 预留、间距、连接筋宽与公差需为 0–1000000 mm 内的有限数值。");
     if(o.tolerance<1e-6||o.tolerance>0.1)fail("轮廓公差需在 0.000001–0.1 mm。");
     if(o.maxCandidates<1||o.maxCandidates>12||o.maxChecks<1000||o.maxChecks>2000000||o.maxMilliseconds<1000||o.maxMilliseconds>300000)fail("自动 SET 搜索预算无效。");
-    double workW=o.panel.width()-2*o.panelMargin,workH=o.panel.height()-2*o.panelMargin;
-    if(workW<=0||workH<=0)fail("Panel 四边预留占满工作区。");
+    // Gifted vendor allowance never participates in packing or utilization.
+    QSizeF effective(o.panel.width()-o.giftPerAxis,o.panel.height()-o.giftPerAxis);
+    double workW=effective.width()-2*o.panelMargin,workH=effective.height()-2*o.panelMargin;
+    if(workW<=0||workH<=0)fail("Panel 有效尺寸（扣赠送边）小于四边预留，工作区为空。");
     contour::validate(source,o.tolerance);
     AutoSetResult out;QElapsedTimer timer;timer.start();
     auto stopped=[&]{return cancelled&&cancelled();};
@@ -29,12 +32,16 @@ AutoSetResult autoSetFromPanel(const Entity& source,const AutoSetOptions& o,cons
         return std::max(qint64(fitCount(workW,w,o.panelGap))*fitCount(workH,h,o.panelGap),
                         qint64(fitCount(workW,h,o.panelGap))*fitCount(workH,w,o.panelGap));
     };
-    double panelArea=o.panel.width()*o.panel.height(),pcsArea=source.area();
+    double panelArea=effective.width()*effective.height();
     // Layer 1: envelope candidates, ranked by total PCS across the whole Panel.
     struct Candidate{QSizeF set;int rows=0,cols=0,rotation=0,sets=0,total=0;double util=0;};
     QVector<Candidate> candidates;
     QSizeF bounds=contour::bounds(source).size();
-    double gap=o.minimumGap+gapSlack(o.tolerance);
+    // The rib / channel width is added between PCS on top of the process minimum
+    // clearance, so the SET envelope derives from the original PCS size plus rib
+    // width and neighbouring PCS keep a real, visible separation.
+    double clearance=std::max(o.minimumGap,o.ribWidth);
+    double gap=clearance+gapSlack(o.tolerance);
     // Regular arrays are centred by generate(), so asymmetric allowances need
     // the larger of each pair on both sides to stay inside the fixed SET.
     double marginX=std::max(o.left,o.right),marginY=std::max(o.bottom,o.top);
@@ -66,10 +73,10 @@ AutoSetResult autoSetFromPanel(const Entity& source,const AutoSetOptions& o,cons
     out.options.rows=env.rows;out.options.columns=env.cols;out.options.rotation=env.rotation;
     out.options.gapX=out.options.gapY=gap;out.options.pitchX=out.options.pitchY=gap;
     out.options.left=o.left;out.options.right=o.right;out.options.bottom=o.bottom;out.options.top=o.top;
-    out.options.minimumGap=o.minimumGap;out.options.tolerance=o.tolerance;
+    out.options.minimumGap=clearance;out.options.tolerance=o.tolerance;
     out.options.rails=false;out.options.automaticBridges=false;
     out.setSize=env.set;out.pcsPerSet=env.rows*env.cols;out.setsPerPanel=env.sets;out.totalPcs=env.total;
-    out.setUtilization=env.util;out.pcsUtilization=100.*env.total*pcsArea/panelArea;out.fromEnvelope=true;
+    out.setUtilization=env.util;out.fromEnvelope=true;
     // Layer 2: real-geometry refinement inside each candidate SET, then shrink
     // the SET to the verified array bounds and re-count SETs per Panel.
     int variants=o.allowMirror?2:1,runs=int(top.size())*variants,done=0;
@@ -80,7 +87,7 @@ AutoSetResult autoSetFromPanel(const Entity& source,const AutoSetOptions& o,cons
         Options base;base.fixedPanel=true;base.fitCount=false;base.explicitPitch=false;
         base.panelWidth=c.set.width();base.panelHeight=c.set.height();
         base.left=o.left;base.right=o.right;base.bottom=o.bottom;base.top=o.top;
-        base.minimumGap=o.minimumGap;base.tolerance=o.tolerance;
+        base.minimumGap=clearance;base.tolerance=o.tolerance;
         base.mirrorX=o.allowMirror&&mirror==1;base.rails=false;base.automaticBridges=false;
         NestSettings settings;settings.quarterTurn=o.allowRotate;settings.maxChecks=perChecks;
         settings.maxMilliseconds=std::min(perMs,int(o.maxMilliseconds-timer.elapsed()));
@@ -114,20 +121,20 @@ AutoSetResult autoSetFromPanel(const Entity& source,const AutoSetOptions& o,cons
         if(sets<1||sets>1000000)continue;
         int total=int(sets)*found.pieces;
         double setUtil=100.*sets*tight.width()*tight.height()/panelArea;
-        double pcsUtil=100.*total*pcsArea/panelArea;
         double tightArea=tight.width()*tight.height(),bestArea=out.setSize.width()*out.setSize.height();
-        if(total>out.totalPcs||(total==out.totalPcs&&(pcsUtil>out.pcsUtilization+1e-9||(std::abs(pcsUtil-out.pcsUtilization)<=1e-9&&tightArea<bestArea-1e-9)))){
+        if(total>out.totalPcs||(total==out.totalPcs&&(setUtil>out.setUtilization+1e-9||(std::abs(setUtil-out.setUtilization)<=1e-9&&tightArea<bestArea-1e-9)))){
             out.options=adjusted;
             out.setSize=tight;out.pcsPerSet=found.pieces;out.setsPerPanel=int(sets);out.totalPcs=total;
-            out.setUtilization=setUtil;out.pcsUtilization=pcsUtil;
+            out.setUtilization=setUtil;
             out.mirrored=found.options.mirrorX||found.options.mirrorY;out.fromEnvelope=false;
         }
     }
     if(progress)progress(runs,runs);
-    out.message=QString("按 Panel 自动计算 SET（Array）：Panel %1 × %2 mm 可放 %3 个 SET × %4 PCS = %5 PCS；SET %6 × %7 mm；SET 面积利用率 %8，PCS 真实面积利用率 %9。%10%11%12")
-        .arg(value(o.panel.width(),2),value(o.panel.height(),2)).arg(out.setsPerPanel).arg(out.pcsPerSet).arg(out.totalPcs)
+    out.message=QString("按 Panel 自动计算 SET（Array）：Panel 名义 %1 × %2 mm，赠送边 %3 mm/轴，有效 %4 × %5 mm；可放 %6 个 SET；SET %7 × %8 mm；利用率 = SET 数量 × SET 面积 / Panel 有效面积 = %9。%10%11%12")
+        .arg(value(o.panel.width(),2),value(o.panel.height(),2),value(o.giftPerAxis,3))
+        .arg(value(effective.width(),3),value(effective.height(),3)).arg(out.setsPerPanel)
         .arg(value(out.setSize.width(),3),value(out.setSize.height(),3))
-        .arg(value(out.setUtilization,2)+"%",value(out.pcsUtilization,2)+"%")
+        .arg(value(out.setUtilization,2)+"%")
         .arg(out.fromEnvelope?"包络规则阵列（真实轮廓搜索未超过）。":"真实轮廓搜索（含互扣/交错）。")
         .arg(out.mirrored?"已按镜像模板：制造方向反转，投产前须工程确认。":"未镜像。")
         .arg(out.truncated?"达到搜索预算，未穷举全部候选。":"");

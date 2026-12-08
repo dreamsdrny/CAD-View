@@ -22,6 +22,7 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QButtonGroup>
+#include <QSettings>
 #include <QSplitter>
 #include <QScrollArea>
 #include <QTabWidget>
@@ -151,6 +152,8 @@ QWidget* sizeEstimatePage(CadCanvas* source,QLabel* selectionSummary) {
     auto* panelGapX=mm("Panel 内 Array X 间距","panelEstimatePanelGapX",2);auto* panelGapY=mm("Panel 内 Array Y 间距","panelEstimatePanelGapY",2);
     auto* panelLeft=mm("Panel 左预留","panelEstimatePanelLeft",10);auto* panelRight=mm("Panel 右预留","panelEstimatePanelRight",10);
     auto* panelBottom=mm("Panel 下预留","panelEstimatePanelBottom",10);auto* panelTop=mm("Panel 上预留","panelEstimatePanelTop",10);
+    auto* panelGiftEst=mm("Panel 厂商赠送边 (mm/轴)","panelEstimateGift",10.668);
+    panelGiftEst->setToolTip("名义尺寸含厂商赠送边（如 24.42 in 中的 0.42 in）；排布与利用率按有效尺寸 = 名义 − 赠送边计算。mm 规格通常已为有效尺寸，可改 0。");
     auto* panels=new QTableWidget(0,3);panels->setObjectName("panelEstimatePanels");panels->setHorizontalHeaderLabels({"名称","宽 mm","高 mm"});
     panels->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);panels->setMinimumHeight(120);form->addRow("Panel 尺寸表",panels);
     auto* panelButtons=new QHBoxLayout;
@@ -159,7 +162,7 @@ QWidget* sizeEstimatePage(CadCanvas* source,QLabel* selectionSummary) {
     auto* removePanel=new QPushButton("删除");removePanel->setObjectName("panelEstimatePanelRemove");
     panelButtons->addWidget(loadExamples);panelButtons->addWidget(addPanel);panelButtons->addWidget(removePanel);form->addRow(panelButtons);
     auto* results=new QTableWidget(0,9);results->setObjectName("panelEstimateResults");
-    results->setHorizontalHeaderLabels({"Panel mm","Array mm","行×列","PCS/Array","Array 数","总 PCS","Array 利用率","PCS 利用率","方向"});
+    results->setHorizontalHeaderLabels({"Panel mm","SET(Array) mm","行×列","PCS/SET","SET 数","总 PCS","利用率","方向"});
     results->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);results->setEditTriggers(QAbstractItemView::NoEditTriggers);results->setMinimumHeight(120);
     auto* rightBody=new QVBoxLayout;rightBody->addWidget(results);
     auto* canvas=new PanelCanvas(std::make_shared<Document>());canvas->previewOnly=true;canvas->grid=false;canvas->setObjectName("panelEstimatePreview");rightBody->addWidget(canvas,1);
@@ -167,8 +170,8 @@ QWidget* sizeEstimatePage(CadCanvas* source,QLabel* selectionSummary) {
     auto* summary=new QLabel;summary->setObjectName("panelEstimateSummary");summary->setWordWrap(true);summary->setTextFormat(Qt::PlainText);summary->setTextInteractionFlags(Qt::TextSelectableByMouse);layout->addWidget(summary);
     auto measured=std::make_shared<std::optional<engineering::panel::SelectionSize>>();
     auto clear=[canvas]{*canvas->document=Document{};canvas->synchronize();};
-    auto fillExamples=[panels]{
-        QSignalBlocker block(panels);panels->setRowCount(0);
+    auto fillExamples=[panels,panelGiftEst]{
+        QSignalBlocker block(panels),bg(panelGiftEst);panels->setRowCount(0);panelGiftEst->setValue(10.668);
         for(const auto& example:wpnlExamples()){
             int row=panels->rowCount();panels->insertRow(row);
             panels->setItem(row,0,new QTableWidgetItem(QString("WPNL %1×%2″").arg(value(example.widthInch,2),value(example.heightInch,2))));
@@ -194,6 +197,7 @@ QWidget* sizeEstimatePage(CadCanvas* source,QLabel* selectionSummary) {
                 o.allowRotate=allowRotate->isChecked();
                 o.panelGapX=panelGapX->value();o.panelGapY=panelGapY->value();
                 o.panelLeft=panelLeft->value();o.panelRight=panelRight->value();o.panelBottom=panelBottom->value();o.panelTop=panelTop->value();
+                o.giftPerAxis=panelGiftEst->value();
                 QVector<engineering::panel::PanelSize> list;
                 for(int row=0;row<panels->rowCount();++row) {
                     bool okW=false,okH=false;
@@ -211,21 +215,21 @@ QWidget* sizeEstimatePage(CadCanvas* source,QLabel* selectionSummary) {
                         f.arrays?QString("%1×%2").arg(f.rows).arg(f.columns):QString("—"),
                         f.arrays?QString::number(f.rows*f.columns):QString("—"),
                         QString::number(f.arrays),QString::number(f.totalPcs),
-                        percentage(f.arrayUtilization),percentage(f.pcsUtilization),
-                        f.arrays?QString("PCS %1° / Array %2°").arg(f.rotation).arg(f.arrayRotation):QString("—")};
+                        percentage(f.arrayUtilization),
+                        f.arrays?QString("PCS %1° / SET %2°").arg(f.rotation).arg(f.arrayRotation):QString("—")};
                     for(int c=0;c<cells.size();++c)results->setItem(row,c,new QTableWidgetItem(cells[c]));
                 }
                 const auto& best=r.fits.first();
                 QString text=QString("自动 Array / Panel 利用率（尺寸估算，非加工图）\nPCS X × Y：%1 × %2 mm（来源：%3）\n")
                     .arg(value(pcs->width(),3),value(pcs->height(),3),pcsX->value()>0&&pcsY->value()>0?"手动输入":"框选外包");
                 if(best.arrays>0) {
-                    text+=QString("最优 Panel：%1 × %2 mm → Array %3 × %4 mm（%5 行 × %6 列，PCS %7°）× %8 个 Array = %9 PCS\nArray 利用率 = Array 数量 × Array 面积 / Panel 面积 = %10\nPCS 利用率 = 总 PCS × PCS 外包面积 / Panel 面积 = %11\n")
+                    text+=QString("最优 Panel：%1 × %2 mm → SET(Array) %3 × %4 mm（%5 行 × %6 列，PCS %7°）× %8 个 SET = %9 PCS\n利用率 = SET 数量 × SET 面积 / Panel 有效面积 = %10\n")
                         .arg(value(best.panel.width,2),value(best.panel.height,2),value(best.array.width(),2),value(best.array.height(),2))
                         .arg(best.rows).arg(best.columns).arg(best.rotation).arg(best.arrays).arg(best.totalPcs)
-                        .arg(percentage(best.arrayUtilization),percentage(best.pcsUtilization));
+                        .arg(percentage(best.arrayUtilization));
                 } else text+="所有 Panel 尺寸都放不下一个 Array；请检查 Panel 预留、Array 预留与 PCS 尺寸。\n";
-                text+=QString("搜索预算：行≤%1、列≤%2 且 ≤400 PCS/Array；共评估 %3 个行列组合。仅包络尺寸估算，不验证真实轮廓净距、连接筋或工艺；预览为示意图。")
-                    .arg(o.maxRows).arg(o.maxColumns).arg(r.considered);
+                text+=QString("搜索预算：行≤%1、列≤%2 且 ≤400 PCS/Array；共评估 %3 个行列组合。赠送边 %4 mm/轴，利用率按 Panel 有效面积（名义−赠送边）计算。仅包络尺寸估算，不验证真实轮廓净距、连接筋或工艺；预览为示意图。")
+                    .arg(o.maxRows).arg(o.maxColumns).arg(r.considered).arg(value(o.giftPerAxis,3));
                 summary->setText(text);
                 Document d;d.units=4;
                 for(auto [name,color]:QVector<QPair<QString,QString>>{{"SIZE_ESTIMATE_PANEL_NOT_FOR_CUT","#8fc8e8"},{"SIZE_ESTIMATE_SET_NOT_FOR_CUT","#ffce73"},{"SIZE_ESTIMATE_ENVELOPE_NOT_FOR_CUT","#ff9b52"},{"SIZE_ESTIMATE_PCS_NOT_FOR_CUT","#56d9bd"}})d.layers.insert(name,Layer{name,QColor(color)});
@@ -834,13 +838,17 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     struct PairState{QVector<Entity> pcs,inners;};auto pairState=std::make_shared<PairState>();
     auto clearPair=[this,pairCanvas,pairStatus,pairState]{pairState->pcs.clear();pairState->inners.clear();*pairCanvas->document=Document{};pairCanvas->synchronize();pairStatus->setText("单板或净距已变化，请重新生成对拼。");};
     connect(pairGap,&QDoubleSpinBox::valueChanged,this,[clearPair]{clearPair();});
-    auto renderPair=[this,pairCanvas,pairOffset,pairMarks,pairOffsetDistance,pairStatus,pairState]{
+    auto renderPair=[this,pairCanvas,pairOffset,pairMarks,pairOffsetDistance,pairStatus,pairState,pairGap]{
         if(pairState->pcs.size()!=2)return;
         Document doc;doc.units=4;doc.layers.insert("PAIR_PCS",Layer{"PAIR_PCS",QColor("#56d9bd")});doc.layers.insert("PAIR_SLOT",Layer{"PAIR_SLOT",QColor("#8196a6")});doc.layers.insert("PAIR_OFFSET_PREVIEW",Layer{"PAIR_OFFSET_PREVIEW",QColor("#ff9b52")});doc.layers.insert("PAIR_MARKER_PREVIEW",Layer{"PAIR_MARKER_PREVIEW",QColor("#ffce73")});
         for(auto e:pairState->pcs){e.id=0;e.layer="PAIR_PCS";doc.load(e);}for(auto e:pairState->inners){e.id=0;e.layer="PAIR_SLOT";doc.load(e);}
         if(pairOffset->isChecked())try{auto base=contour::previewOuterOffset(pairState->pcs.first(),pairOffsetDistance->value(),tolerance_->value()).first();auto markers=pairMarks->isChecked()?contour::previewOffsetMarkers(pairState->pcs.first(),base,pairOffsetDistance->value(),tolerance_->value()):QVector<Entity>{};
+            QVector<QPainterPath> regs;for(const auto& p:pairState->pcs)regs.append(contour::region(p,tolerance_->value()));
             for(int i=0;i<2;++i){auto transform=[&](Entity e){if(i){e.rotate({},180);auto anchor=pairState->pcs.first();anchor.rotate({},180);e.translate(contour::bounds(pairState->pcs[i]).topLeft()-contour::bounds(anchor).topLeft());}e.id=0;e.readOnly=true;return e;};
-                auto outline=transform(base);outline.layer="PAIR_OFFSET_PREVIEW";doc.load(outline);for(auto mark:markers){mark=transform(mark);mark.layer="PAIR_MARKER_PREVIEW";doc.load(mark);}}
+                auto outline=transform(base);
+                auto clipped=contour::clipOffsetByExclusion({outline},contour::dilateRegion(regs[1-i],pairGap->value()),regs,tolerance_->value());
+                for(auto c:clipped){c.layer="PAIR_OFFSET_PREVIEW";doc.load(c);}
+                for(auto mark:markers){mark=transform(mark);mark.layer="PAIR_MARKER_PREVIEW";doc.load(mark);}}
         }catch(const std::exception& e){pairStatus->setText("双轮廓预览失败："+errorText(e));}
         *pairCanvas->document=std::move(doc);pairCanvas->synchronize();pairCanvas->fitOnNextShow=true;if(pairCanvas->isVisible())pairCanvas->fitDrawing();
     };
@@ -948,22 +956,77 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     panelSetW_=panelW;panelSetH_=panelH;
     auto* panelMargin=number("panelSetPanelMargin",10);auto* panelGap=number("panelSetPanelGap",2);
     panelSetMargin_=panelMargin;panelSetGap_=panelGap;
-    auto* presetGroup=new QButtonGroup(this);presetGroup->setExclusive(true);
-    auto* rigidRow=new QHBoxLayout;auto* flexRow=new QHBoxLayout;
-    QPushButton* customPreset=nullptr;QPushButton* defaultPreset=nullptr;int presetIndex=0;
-    auto addPreset=[&](QString text,double w,double h,QHBoxLayout* row){
-        auto* b=new QPushButton(text);b->setCheckable(true);b->setObjectName(QString("panelSetPreset%1").arg(presetIndex++));
-        presetGroup->addButton(b);row->addWidget(b);
-        if(w>0&&h>0)connect(b,&QPushButton::clicked,this,[panelW,panelH,w,h]{QSignalBlocker bw(panelW),bh(panelH);panelW->setValue(w);panelH->setValue(h);});
-        return b;};
-    for(const auto& example:wpnlExamples()){auto* b=addPreset(QString("%1×%2″").arg(value(example.widthInch,2),value(example.heightInch,2)),example.widthInch*25.4,example.heightInch*25.4,rigidRow);if(presetIndex==3)defaultPreset=b;}
-    for(auto size:{QSizeF(250,350),QSizeF(300,400),QSizeF(350,450)})addPreset(QString("%1×%2 mm").arg(value(size.width(),0),value(size.height(),0)),size.width(),size.height(),flexRow);
-    customPreset=addPreset("自定义",0,0,flexRow);
-    if(defaultPreset)defaultPreset->setChecked(true);
+    auto* panelGift=number("panelSetGift",10.668);
+    panelGift->setToolTip("材料厂商赠送边（每轴 mm）：名义尺寸含赠送边（如 24.42 in 中的 0.42 in = 10.668 mm），排布与利用率按有效尺寸 = 名义 − 赠送边计算。英寸预设自动带 10.668，mm 预设带 0，可手动修改。");
+    panelSetGift_=panelGift;
+    // Board presets are drop-down selections (框选); a custom size pair on the
+    // right of each row edits the same Panel width/height shown below.
+    auto* rigidCombo=new QComboBox;rigidCombo->setObjectName("panelSetRigidCombo");
+    auto* flexCombo=new QComboBox;flexCombo->setObjectName("panelSetFlexCombo");
+    auto* rigidW=number("panelSetRigidW",panelW->value());auto* rigidH=number("panelSetRigidH",panelH->value());
+    auto* flexW=number("panelSetFlexW",panelW->value());auto* flexH=number("panelSetFlexH",panelH->value());
+    for(auto* b:{rigidW,rigidH,flexW,flexH}){b->setDecimals(2);b->setToolTip("自定义 Panel 尺寸（mm），与下方 Panel 长宽同步；修改即视为自定义。");}
+    auto addPresetItem=[&](QComboBox* combo,const QString& text,double w,double h,double gift){combo->addItem(text,QVariantList{w,h,gift});};
+    for(const auto& example:wpnlExamples())addPresetItem(rigidCombo,QString("%1×%2″").arg(value(example.widthInch,2),value(example.heightInch,2)),example.widthInch*25.4,example.heightInch*25.4,10.668);
+    for(auto size:{QSizeF(250,350),QSizeF(300,400),QSizeF(350,450),QSizeF(400,500),QSizeF(450,600),QSizeF(500,600),QSizeF(200,300),QSizeF(250,400)})addPresetItem(flexCombo,QString("%1×%2 mm").arg(value(size.width(),0),value(size.height(),0)),size.width(),size.height(),0);
+    // Supplemental presets persist per group; nominal size + gift are stored.
+    auto loadExtra=[&](const QString& key,QComboBox* combo){
+        QSettings settings("EngineeringTools","CADWorkbenchNative");
+        const QStringList entries=settings.value(key).toStringList();
+        for(const auto& entry:entries){
+            auto parts=entry.split('|');if(parts.size()!=4)continue;
+            bool okW=false;bool okH=false;bool okG=false;
+            double w=parts[1].toDouble(&okW);
+            double h=parts[2].toDouble(&okH);
+            double g=parts[3].toDouble(&okG);
+            if(okW&&okH&&okG&&w>0&&h>0)addPresetItem(combo,parts[0],w,h,g);
+        }};
+    loadExtra("panelSet/rigidExtra",rigidCombo);loadExtra("panelSet/flexExtra",flexCombo);
+    addPresetItem(rigidCombo,"自定义",-1,-1,-1);addPresetItem(flexCombo,"自定义",-1,-1,-1);
+    int rigidCustom=rigidCombo->count()-1,flexCustom=flexCombo->count()-1;
+    auto syncCustom=[panelW,panelH,rigidW,rigidH,flexW,flexH]{
+        QSignalBlocker b1(rigidW),b2(rigidH),b3(flexW),b4(flexH);
+        rigidW->setValue(panelW->value());rigidH->setValue(panelH->value());
+        flexW->setValue(panelW->value());flexH->setValue(panelH->value());};
+    auto markCustom=[rigidCombo,flexCombo,rigidCustom,flexCustom]{
+        QSignalBlocker b1(rigidCombo),b2(flexCombo);
+        rigidCombo->setCurrentIndex(rigidCustom);flexCombo->setCurrentIndex(flexCustom);};
+    auto applyCombo=[panelW,panelH,panelGift,syncCustom,this](QComboBox* combo){
+        auto v=combo->currentData().toList();if(v.size()!=3)return;
+        double w=v[0].toDouble(),h=v[1].toDouble(),g=v[2].toDouble();
+        if(w>0&&h>0){QSignalBlocker bw(panelW),bh(panelH),bg(panelGift);panelW->setValue(w);panelH->setValue(h);panelGift->setValue(g);syncCustom();updatePanelUtilization();}};
+    connect(rigidCombo,&QComboBox::currentIndexChanged,this,[applyCombo,rigidCombo]{applyCombo(rigidCombo);});
+    connect(flexCombo,&QComboBox::currentIndexChanged,this,[applyCombo,flexCombo]{applyCombo(flexCombo);});
+    for(auto* b:{rigidW,flexW})connect(b,&QDoubleSpinBox::valueChanged,this,[panelW](double v){panelW->setValue(v);});
+    for(auto* b:{rigidH,flexH})connect(b,&QDoubleSpinBox::valueChanged,this,[panelH](double v){panelH->setValue(v);});
+    {QSignalBlocker b1(rigidCombo),b2(flexCombo);rigidCombo->setCurrentIndex(2);flexCombo->setCurrentIndex(flexCustom);}
+    syncCustom();
+    auto* rigidRow=new QHBoxLayout;rigidRow->addWidget(rigidCombo,1);rigidRow->addWidget(rigidW);rigidRow->addWidget(rigidH);
+    auto* flexRow=new QHBoxLayout;flexRow->addWidget(flexCombo,1);flexRow->addWidget(flexW);flexRow->addWidget(flexH);
     auto* rigidWidget=new QWidget;rigidWidget->setObjectName("panelSetPresetsRigid");rigidWidget->setLayout(rigidRow);form->addRow("硬板 Panel",rigidWidget);
     auto* flexWidget=new QWidget;flexWidget->setObjectName("panelSetPresetsFlex");flexWidget->setLayout(flexRow);form->addRow("软板 Panel",flexWidget);
+    auto* savePresetRow=new QHBoxLayout;
+    auto* saveRigid=new QPushButton("当前存为硬板预设");saveRigid->setObjectName("panelSetSaveRigid");
+    auto* saveFlex=new QPushButton("当前存为软板预设");saveFlex->setObjectName("panelSetSaveFlex");
+    savePresetRow->addWidget(saveRigid);savePresetRow->addWidget(saveFlex);
+    auto* savePresetWidget=new QWidget;savePresetWidget->setObjectName("panelSetSaveRow");savePresetWidget->setLayout(savePresetRow);form->addRow(savePresetWidget);
+    auto saveExtra=[&](const QString& key,QComboBox* combo){
+        QSettings settings("EngineeringTools","CADWorkbenchNative");
+        QString name=QString("%1×%2").arg(value(panelW->value(),2),value(panelH->value(),2));
+        QString entry=name+"|"+QString::number(panelW->value(),'f',3)+"|"+QString::number(panelH->value(),'f',3)+"|"+QString::number(panelGift->value(),'f',3);
+        QStringList list=settings.value(key).toStringList();list.append(entry);settings.setValue(key,list);
+        combo->insertItem(combo->count()-1,name,QVariantList{panelW->value(),panelH->value(),panelGift->value()});
+        combo->setCurrentIndex(combo->count()-2);
+        status_->setText("已补充预设："+name+"（含赠送边 "+value(panelGift->value(),3)+" mm/轴）。");
+    };
+    connect(saveRigid,&QPushButton::clicked,this,[saveExtra,rigidCombo]{saveExtra("panelSet/rigidExtra",rigidCombo);});
+    connect(saveFlex,&QPushButton::clicked,this,[saveExtra,flexCombo]{saveExtra("panelSet/flexExtra",flexCombo);});
     form->addRow("Panel 宽 X (mm)",panelW);form->addRow("Panel 高 Y (mm)",panelH);
     form->addRow("Panel 四边预留 (mm)",panelMargin);form->addRow("Panel 内 SET 间距 (mm)",panelGap);
+    auto* panelRib=number("panelSetRibWidth",2);
+    panelRib->setToolTip("连接筋 / 通道宽（mm）：自动多排按 原始 PCS 尺寸 + 连接筋宽 计算 SET 长宽，并保证相邻 PCS 净距不小于该值，避免 PCS 紧贴。0 = 仅按最小净距。");
+    form->addRow("连接筋 / 通道宽 (mm)",panelRib);
+    form->addRow("厂商赠送边 (mm/轴)",panelGift);
     auto* allowMirror=check("搜索允许镜像互扣（制造方向反转，须工程确认）","panelSetAllowMirror",true);form->addRow(allowMirror);
     auto* autoSetRow=new QHBoxLayout;
     auto* autoSet=new QPushButton("按 Panel 自动计算 SET 尺寸");autoSet->setObjectName("panelSetAutoFromPanel");
@@ -972,8 +1035,8 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     autoSetRow->addWidget(autoSet,1);autoSetRow->addWidget(autoSetCancel_);
     auto* autoSetWidget=new QWidget;autoSetWidget->setObjectName("panelSetAutoRow");autoSetWidget->setLayout(autoSetRow);form->addRow(autoSetWidget);
     panelUtilization_=new QLabel;panelUtilization_->setObjectName("panelSetUtilization");panelUtilization_->setWordWrap(true);panelUtilization_->setTextFormat(Qt::PlainText);form->addRow(panelUtilization_);
-    for(auto* box:{panelW,panelH})connect(box,&QDoubleSpinBox::valueChanged,this,[customPreset]{QSignalBlocker block(customPreset);customPreset->setChecked(true);});
-    for(auto* box:{panelW,panelH,panelMargin,panelGap})connect(box,&QDoubleSpinBox::valueChanged,this,[this]{updatePanelUtilization();});
+    for(auto* box:{panelW,panelH})connect(box,&QDoubleSpinBox::valueChanged,this,[markCustom,syncCustom]{markCustom();syncCustom();});
+    for(auto* box:{panelW,panelH,panelMargin,panelGap,panelGift})connect(box,&QDoubleSpinBox::valueChanged,this,[this]{updatePanelUtilization();});
     connect(autoSet,&QPushButton::clicked,this,[this]{startAutoSetFromPanel();});
     connect(autoSetCancel_,&QPushButton::clicked,this,[this]{if(autoSetCancelled_)autoSetCancelled_->store(true);status_->setText("正在取消按 Panel 计算 SET…");});
     connect(&autoSetWatcher_,&QFutureWatcher<engineering::panel::AutoSetResult>::finished,this,[this]{
@@ -1098,7 +1161,7 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     precision_=new QSpinBox;precision_->setObjectName("panelPrecision");precision_->setRange(0,6);precision_->setValue(3);form->addRow("尺寸小数位",precision_);
     content_=new QComboBox;content_->setObjectName("panelContent");content_->addItems({"PCS + 工艺边 + 连接筋（设计图）","融合边界（含内部加工槽）"});form->addRow("图纸内容",content_);
     auto* advanced=new QCheckBox("显示高级参数和其他算法");advanced->setObjectName("panelAdvancedOptions");advanced->setToolTip("显示固定 SET、工艺边、辅助图形、连接筋及额外算法设置。默认隐藏，不会改变现有参数。");form->insertRow(2,advanced);
-    auto basic=[](QWidget* w){const auto n=w->objectName();return QStringList{"panelSimpleHint","panelContourCandidates","panelInnerSlots","panelContent","panelAdvancedOptions","panelFixed","panelWidth","panelHeight","panelSetPresetsRigid","panelSetPresetsFlex","panelSetPanelW","panelSetPanelH","panelSetPanelMargin","panelSetPanelGap","panelSetAllowMirror","panelSetAutoRow","panelSetUtilization","panelMinimumGap","panelRails","panelRailWidth","panelRailClearance","panelRailSides","panelAutoMargins","panelSimpleRun","panelOptimizeCancel","panelMirrorX","panelMirrorY"}.contains(n);};
+    auto basic=[](QWidget* w){const auto n=w->objectName();return QStringList{"panelSimpleHint","panelContourCandidates","panelInnerSlots","panelContent","panelAdvancedOptions","panelFixed","panelWidth","panelHeight","panelSetPresetsRigid","panelSetPresetsFlex","panelSetRigidCombo","panelSetFlexCombo","panelSetRigidW","panelSetRigidH","panelSetFlexW","panelSetFlexH","panelSetSaveRow","panelSetPanelW","panelSetPanelH","panelSetPanelMargin","panelSetPanelGap","panelSetRibWidth","panelSetGift","panelSetAllowMirror","panelSetAutoRow","panelSetUtilization","panelMinimumGap","panelRails","panelRailWidth","panelRailClearance","panelRailSides","panelAutoMargins","panelSimpleRun","panelOptimizeCancel","panelMirrorX","panelMirrorY"}.contains(n);};
     auto applyAdvanced=[form,basic](bool shown){for(int row=0;row<form->rowCount();++row){auto* item=form->itemAt(row,QFormLayout::FieldRole);auto* w=item?item->widget():nullptr;if(!w||!basic(w))form->setRowVisible(row,shown);}};
     connect(advanced,&QCheckBox::toggled,this,applyAdvanced);applyAdvanced(false);
     connect(modeSelect,&QComboBox::currentIndexChanged,this,[this,advanced,pairClearance,autoPanel](int index){pairResultReady_=false;pairClearance->setEnabled(index==0);autoPanel->setEnabled(index!=2);if(index==2)advanced->setChecked(true);});
@@ -1775,11 +1838,19 @@ void PanelizationDialog::updatePreview() {
         document.layers.insert("PANEL_OFFSET_PREVIEW",Layer{"PANEL_OFFSET_PREVIEW",QColor("#ff9b52")});
         document.layers.insert("PANEL_GUIDE_PREVIEW",Layer{"PANEL_GUIDE_PREVIEW",QColor("#ffce73")});
         auto current=options();
+        // Clip the offset preview against neighbouring PCS material + clearance
+        // so interlocked pairs never show crossing reference lines.
+        QPainterPath all;for(const auto& reg:result_->regions)all=all.united(reg);
         for(int i=0;i<result_->pcs.size();++i){const auto& pcs=result_->pcs[i];auto original=result_->source;int angle=current.rotation;
             if(current.independent)angle=current.placements[i].rotation;
             else {int row=i/result_->columns,col=i%result_->columns;if((current.alternateRows&&(row%2))!=(current.alternateColumns&&(col%2)))angle+=180;}
             auto rotated=original;rotated.rotate({},angle);auto delta=contour::bounds(pcs).topLeft()-contour::bounds(rotated).topLeft();
-            if(enabled&&enabled->isChecked()&&(!exported||!exported->isChecked()))for(auto outline:base){outline.rotate({},angle);outline.translate(delta);outline.id=0;outline.layer="PANEL_OFFSET_PREVIEW";outline.readOnly=true;total+=outline.points.size();if(total>maxVertices)throw std::runtime_error("外偏置预览超过顶点预算。");document.load(outline);}
+            if(enabled&&enabled->isChecked()&&(!exported||!exported->isChecked())){
+                QVector<Entity> placed;for(auto outline:base){outline.rotate({},angle);outline.translate(delta);placed.append(outline);}
+                auto exclusion=contour::dilateRegion(all.subtracted(result_->regions[i]),minimum_->value()).united(result_->regions[i]);
+                auto clipped=contour::clipOffsetByExclusion(placed,exclusion,result_->regions,tolerance_->value());
+                for(auto outline:clipped){outline.id=0;outline.layer="PANEL_OFFSET_PREVIEW";outline.readOnly=true;total+=outline.points.size();if(total>maxVertices)throw std::runtime_error("外偏置预览超过顶点预算。");document.load(outline);}
+            }
             for(auto line:markers){line.rotate({},angle);line.translate(delta);line.id=0;line.layer="PANEL_GUIDE_PREVIEW";line.readOnly=true;total+=line.points.size();if(total>maxVertices)throw std::runtime_error("预览短线超过顶点预算。");document.load(line);}
         }
     }catch(const std::exception& e){status_->setText(status_->text()+"\n外偏置参考线未显示："+errorText(e));}}
@@ -1902,8 +1973,10 @@ void PanelizationDialog::startAutoSetFromPanel() {
     flushRegenerate();
     engineering::panel::AutoSetOptions o;
     o.panel=QSizeF(panelSetW_->value(),panelSetH_->value());
+    o.giftPerAxis=panelSetGift_->value();
     o.panelMargin=panelSetMargin_->value();o.panelGap=panelSetGap_->value();
     o.minimumGap=minimum_->value();o.tolerance=tolerance_->value();
+    if(auto* rib=findChild<QDoubleSpinBox*>("panelSetRibWidth"))o.ribWidth=rib->value();
     o.left=left_->value();o.right=right_->value();o.bottom=bottom_->value();o.top=top_->value();
     if(auto* mirror=findChild<QCheckBox*>("panelSetAllowMirror"))o.allowMirror=mirror->isChecked();
     auto source=candidates_[index];
@@ -1926,17 +1999,19 @@ void PanelizationDialog::cancelAutoSetAndWait() {
 }
 void PanelizationDialog::updatePanelUtilization() {
     if(!panelUtilization_||!panelSetW_||!panelSetH_)return;
-    double panelW=panelSetW_->value(),panelH=panelSetH_->value();
+    double gift=panelSetGift_?panelSetGift_->value():0;
+    double panelW=panelSetW_->value()-gift,panelH=panelSetH_->value()-gift;
     double margin=panelSetMargin_->value(),gap=panelSetGap_->value();
     double workW=panelW-2*margin,workH=panelH-2*margin;
-    if(!result_||workW<=0||workH<=0){panelUtilization_->setText("Panel 利用率：尚无有效 SET 或 Panel 工作区为空。");return;}
+    if(!result_||workW<=0||workH<=0){panelUtilization_->setText("Panel 利用率：尚无有效 SET 或 Panel 有效工作区为空。");return;}
     auto fitCount=[](double available,double size,double g){return size<=0||available<size?0:std::max(0,int(std::floor((available+g+1e-8)/(size+g))));};
     double sw=width_->value(),sh=height_->value();
     int sets=std::max(fitCount(workW,sw,gap)*fitCount(workH,sh,gap),fitCount(workW,sh,gap)*fitCount(workH,sw,gap));
-    int pcs=result_->pcs.size();double pcsArea=result_->source.area();
     double panelArea=panelW*panelH;
-    panelUtilization_->setText(QString("Panel %1 × %2 mm：可放 %3 个 SET × %4 PCS = %5 PCS ｜ SET 面积利用率 %6 ｜ PCS 真实面积利用率 %7")
-        .arg(value(panelW,2),value(panelH,2)).arg(sets).arg(pcs).arg(sets*pcs)
-        .arg(percentage(panelArea>0?100.*sets*sw*sh/panelArea:0),percentage(panelArea>0?100.*sets*pcs*pcsArea/panelArea:0)));
+    panelUtilization_->setText(QString("Panel 名义 %1 × %2 mm，赠送边 %3 mm/轴 → 有效 %4 × %5 mm：可放 %6 个 SET，SET 面积 %7 mm² → 利用率 = SET 数量 × SET 面积 / Panel 有效面积 = %8")
+        .arg(value(panelSetW_->value(),2),value(panelSetH_->value(),2),value(gift,3))
+        .arg(value(panelW,3),value(panelH,3)).arg(sets)
+        .arg(value(sw*sh,2))
+        .arg(percentage(panelArea>0?100.*sets*sw*sh/panelArea:0)));
 }
 }

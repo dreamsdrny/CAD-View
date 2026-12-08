@@ -69,7 +69,9 @@ AutoArrayResult autoArrayPanelFits(QSizeF pcs,const AutoArrayOptions& o,const QV
     for(const auto& panel:panels) {
         if(!std::isfinite(panel.width)||!std::isfinite(panel.height)||panel.width<=0||panel.height<=0||std::max(panel.width,panel.height)>1e6)
             fail("Panel 尺寸需为正数且不超过 1000000 mm。");
-        double workW=panel.width-o.panelLeft-o.panelRight,workH=panel.height-o.panelBottom-o.panelTop;
+        if(!std::isfinite(o.giftPerAxis)||o.giftPerAxis<0||o.giftPerAxis>=std::min(panel.width,panel.height))fail("厂商赠送边需为非负数且小于 Panel 短边。");
+        double effW=panel.width-o.giftPerAxis,effH=panel.height-o.giftPerAxis;
+        double workW=effW-o.panelLeft-o.panelRight,workH=effH-o.panelBottom-o.panelTop;
         AutoArrayFit best;bool found=false;
         if(workW>0&&workH>0)for(int rotation:o.allowRotate?QVector<int>{0,90}:QVector<int>{0}) {
             for(int rows=1;rows<=o.maxRows;++rows)for(int columns=1;columns<=o.maxColumns&&rows*columns<=400;++columns) {
@@ -85,8 +87,7 @@ AutoArrayResult autoArrayPanelFits(QSizeF pcs,const AutoArrayOptions& o,const QV
                 if(arrays<1||arrays>1000000)continue;
                 AutoArrayFit fit;fit.panel=panel;fit.array=r.set;fit.rows=rows;fit.columns=columns;fit.rotation=rotation;
                 fit.arrays=int(arrays);fit.arrayRotation=turned>straight?90:0;fit.totalPcs=int(arrays)*rows*columns;
-                fit.arrayUtilization=100.*arrays*aw*ah/(panel.width*panel.height);
-                fit.pcsUtilization=100.*fit.totalPcs*pcs.width()*pcs.height()/(panel.width*panel.height);
+                fit.arrayUtilization=100.*arrays*aw*ah/(effW*effH);
                 // Rank: most PCS, then highest Array area utilization, then the
                 // smaller row/column count so the result is deterministic.
                 if(!found||fit.totalPcs>best.totalPcs
@@ -99,7 +100,7 @@ AutoArrayResult autoArrayPanelFits(QSizeF pcs,const AutoArrayOptions& o,const QV
         if(!found)best.panel=panel; // arrays=0: this Panel cannot hold one Array
         out.fits.append(best);
     }
-    std::stable_sort(out.fits.begin(),out.fits.end(),[](const AutoArrayFit& a,const AutoArrayFit& b){return a.pcsUtilization>b.pcsUtilization;});
+    std::stable_sort(out.fits.begin(),out.fits.end(),[](const AutoArrayFit& a,const AutoArrayFit& b){return a.arrayUtilization>b.arrayUtilization;});
     return out;
 }
 } // namespace cad::engineering::panel
