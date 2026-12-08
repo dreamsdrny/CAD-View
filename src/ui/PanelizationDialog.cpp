@@ -21,6 +21,7 @@
 #include <QVBoxLayout>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QButtonGroup>
 #include <QSplitter>
 #include <QScrollArea>
 #include <QTabWidget>
@@ -940,65 +941,64 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     form->addRow("行数",rows_);form->addRow("列数",columns_);
     fixed_=check("固定 SET / 大板尺寸","panelFixed",true);fit_=check("自动计算数量（非最优排料）","panelFitCount");form->addRow(fixed_);form->addRow(fit_);
     width_=number("panelWidth",200);height_=number("panelHeight",150);form->addRow("SET 宽 X (mm)",width_);form->addRow("SET 高 Y (mm)",height_);
-    // Panel-driven auto SET (Array): the SET size is derived from the confirmed
-    // PCS envelope + minimum gap + edge allowances inside a FIXED Panel (rigid
-    // board standard sizes), instead of staying at the manual 200x150 default.
-    auto* panelPreset=new QComboBox;panelPreset->setObjectName("panelSetPanelPreset");
-    for(const auto& example:wpnlExamples())panelPreset->addItem(wpnlExampleLabel(example));
-    panelPreset->addItem("自定义");panelPreset->setCurrentIndex(2);form->addRow("Panel 硬板尺寸",panelPreset);
+    // Panel-driven auto SET (Array): rigid / flex board preset buttons fill the
+    // fixed Panel size (still manually editable); the SET size is derived from
+    // the PCS outline + Panel by a background two-layer search, not 200x150.
     auto* panelW=number("panelSetPanelW",21.42*25.4);auto* panelH=number("panelSetPanelH",24.42*25.4);
-    form->addRow("Panel 宽 X (mm)",panelW);form->addRow("Panel 高 Y (mm)",panelH);
+    panelSetW_=panelW;panelSetH_=panelH;
     auto* panelMargin=number("panelSetPanelMargin",10);auto* panelGap=number("panelSetPanelGap",2);
+    panelSetMargin_=panelMargin;panelSetGap_=panelGap;
+    auto* presetGroup=new QButtonGroup(this);presetGroup->setExclusive(true);
+    auto* rigidRow=new QHBoxLayout;auto* flexRow=new QHBoxLayout;
+    QPushButton* customPreset=nullptr;QPushButton* defaultPreset=nullptr;int presetIndex=0;
+    auto addPreset=[&](QString text,double w,double h,QHBoxLayout* row){
+        auto* b=new QPushButton(text);b->setCheckable(true);b->setObjectName(QString("panelSetPreset%1").arg(presetIndex++));
+        presetGroup->addButton(b);row->addWidget(b);
+        if(w>0&&h>0)connect(b,&QPushButton::clicked,this,[panelW,panelH,w,h]{QSignalBlocker bw(panelW),bh(panelH);panelW->setValue(w);panelH->setValue(h);});
+        return b;};
+    for(const auto& example:wpnlExamples()){auto* b=addPreset(QString("%1×%2″").arg(value(example.widthInch,2),value(example.heightInch,2)),example.widthInch*25.4,example.heightInch*25.4,rigidRow);if(presetIndex==3)defaultPreset=b;}
+    for(auto size:{QSizeF(250,350),QSizeF(300,400),QSizeF(350,450)})addPreset(QString("%1×%2 mm").arg(value(size.width(),0),value(size.height(),0)),size.width(),size.height(),flexRow);
+    customPreset=addPreset("自定义",0,0,flexRow);
+    if(defaultPreset)defaultPreset->setChecked(true);
+    auto* rigidWidget=new QWidget;rigidWidget->setObjectName("panelSetPresetsRigid");rigidWidget->setLayout(rigidRow);form->addRow("硬板 Panel",rigidWidget);
+    auto* flexWidget=new QWidget;flexWidget->setObjectName("panelSetPresetsFlex");flexWidget->setLayout(flexRow);form->addRow("软板 Panel",flexWidget);
+    form->addRow("Panel 宽 X (mm)",panelW);form->addRow("Panel 高 Y (mm)",panelH);
     form->addRow("Panel 四边预留 (mm)",panelMargin);form->addRow("Panel 内 SET 间距 (mm)",panelGap);
+    auto* allowMirror=check("搜索允许镜像互扣（制造方向反转，须工程确认）","panelSetAllowMirror",true);form->addRow(allowMirror);
+    auto* autoSetRow=new QHBoxLayout;
     auto* autoSet=new QPushButton("按 Panel 自动计算 SET 尺寸");autoSet->setObjectName("panelSetAutoFromPanel");
-    autoSet->setToolTip("SET 即 Array。按已确认 PCS 外形包络 + 最小净距 + 当前四边预留，在固定 Panel 内自动搜索行列（含 PCS 90° 与 SET 在 Panel 内 90°），使 Panel 可放 SET 数 × 每 SET PCS 数最多；结果写入 SET 宽高 / 行列 / 间距，并按真实轮廓重新校验。");
-    form->addRow(autoSet);
-    connect(panelPreset,&QComboBox::currentIndexChanged,this,[panelPreset,panelW,panelH](int index){
-        if(index<0||index>=wpnlExamples().size())return;
-        const auto& example=wpnlExamples()[index];
-        QSignalBlocker bw(panelW),bh(panelH);
-        panelW->setValue(example.widthInch*25.4);panelH->setValue(example.heightInch*25.4);
-    });
-    for(auto* box:{panelW,panelH})connect(box,&QDoubleSpinBox::valueChanged,this,[panelPreset]{
-        QSignalBlocker block(panelPreset);panelPreset->setCurrentIndex(panelPreset->count()-1);
-    });
-    connect(autoSet,&QPushButton::clicked,this,[this,panelW,panelH,panelMargin,panelGap,panelPreset]{
-        if(optimizing_){status_->setText("搜索进行中，请先取消或等待完成。");return;}
-        int index=contours_->currentIndex();
-        if(index<0||index>=candidates_.size()){status_->setText("请先确认单 PCS 闭合外轮廓，再按 Panel 自动计算 SET。");return;}
-        if(contourIncomplete()){status_->setText(incompleteContourMessage());return;}
-        flushRegenerate();
-        try{
-            auto pcs=contour::bounds(candidates_[index]).size();
-            engineering::panel::AutoArrayOptions o;
-            // Envelope spacing uses the same safety slack as the search planners;
-            // bounding-box spacing >= minimum gap guarantees real-outline clearance.
-            o.gapX=o.gapY=minimum_->value()+engineering::panel::gapSlack(tolerance_->value());
-            o.left=left_->value();o.right=right_->value();o.bottom=bottom_->value();o.top=top_->value();
-            o.allowRotate=true;
-            o.panelLeft=o.panelRight=o.panelBottom=o.panelTop=panelMargin->value();
-            o.panelGapX=o.panelGapY=panelGap->value();
-            engineering::panel::PanelSize panel{panelPreset->currentText(),panelW->value(),panelH->value()};
-            auto r=engineering::panel::autoArrayPanelFits(pcs,o,{panel});
-            const auto& f=r.fits.first();
-            if(!f.arrays){status_->setText(QString("Panel %1 × %2 mm 放不下任何 SET：请检查 Panel 尺寸 / 预留、SET 四边预留或 PCS 尺寸。").arg(value(panel.width,2),value(panel.height,2)));return;}
-            refreshing_=true;
-            layoutMode_->setCurrentIndex(0);
-            fixed_->setChecked(true);fit_->setChecked(false);pitch_->setChecked(false);
-            alternate_->setChecked(false);alternateColumns_->setChecked(false);offset_->setValue(0);
-            gapX_->setValue(o.gapX);gapY_->setValue(o.gapY);
-            rotation_->setCurrentIndex(f.rotation/90);
-            rows_->setValue(f.rows);columns_->setValue(f.columns);
-            width_->setValue(f.array.width());height_->setValue(f.array.height());
-            refreshing_=false;
-            regenerate();
-            QString head=QString("按 Panel %1 × %2 mm 自动计算 SET（Array）：%3 × %4 mm，%5 行 × %6 列，PCS %7°；Panel 可放 %8 个 SET = %9 PCS；SET 面积利用率 %10，PCS 外包利用率 %11。")
-                .arg(value(panel.width,2),value(panel.height,2),value(f.array.width(),3),value(f.array.height(),3))
-                .arg(f.rows).arg(f.columns).arg(f.rotation).arg(f.arrays).arg(f.totalPcs)
-                .arg(percentage(f.arrayUtilization),percentage(f.pcsUtilization));
-            if(result_)status_->setText(head+"已按真实轮廓重新校验。\n"+status_->text());
-            else status_->setText(head+"真实轮廓校验未通过："+status_->text());
-        }catch(const std::exception& e){status_->setText("按 Panel 计算 SET 失败："+errorText(e));}
+    autoSet->setToolTip("SET 即 Array。包络候选 + 真实轮廓搜索（含镜像互扣）：在固定 Panel 内使 可放 SET 数 × 每 SET PCS 数 最多；SET 收缩到已验证阵列包络，结果写入 SET 宽高 / 行列 / 位置并重新校验。后台执行，可取消。");
+    autoSetCancel_=new QPushButton("取消计算");autoSetCancel_->setObjectName("panelSetAutoCancel");autoSetCancel_->setEnabled(false);
+    autoSetRow->addWidget(autoSet,1);autoSetRow->addWidget(autoSetCancel_);
+    auto* autoSetWidget=new QWidget;autoSetWidget->setObjectName("panelSetAutoRow");autoSetWidget->setLayout(autoSetRow);form->addRow(autoSetWidget);
+    panelUtilization_=new QLabel;panelUtilization_->setObjectName("panelSetUtilization");panelUtilization_->setWordWrap(true);panelUtilization_->setTextFormat(Qt::PlainText);form->addRow(panelUtilization_);
+    for(auto* box:{panelW,panelH})connect(box,&QDoubleSpinBox::valueChanged,this,[customPreset]{QSignalBlocker block(customPreset);customPreset->setChecked(true);});
+    for(auto* box:{panelW,panelH,panelMargin,panelGap})connect(box,&QDoubleSpinBox::valueChanged,this,[this]{updatePanelUtilization();});
+    connect(autoSet,&QPushButton::clicked,this,[this]{startAutoSetFromPanel();});
+    connect(autoSetCancel_,&QPushButton::clicked,this,[this]{if(autoSetCancelled_)autoSetCancelled_->store(true);status_->setText("正在取消按 Panel 计算 SET…");});
+    connect(&autoSetWatcher_,&QFutureWatcher<engineering::panel::AutoSetResult>::finished,this,[this]{
+        engineering::panel::AutoSetResult r;
+        try{r=autoSetWatcher_.result();}
+        catch(const std::exception& e){
+            autoSetBusy_=false;
+            if(auto* b=findChild<QPushButton*>("panelSetAutoFromPanel"))b->setEnabled(true);
+            autoSetCancel_->setEnabled(false);
+            status_->setText("按 Panel 计算 SET 失败："+errorText(e));
+            return;
+        }
+        autoSetBusy_=false;
+        if(auto* b=findChild<QPushButton*>("panelSetAutoFromPanel"))b->setEnabled(true);
+        autoSetCancel_->setEnabled(false);
+        if(r.cancelled||(autoSetCancelled_&&autoSetCancelled_->load())){status_->setText("按 Panel 计算 SET 已取消，未应用结果。");return;}
+        if(!r.totalPcs){status_->setText(r.message);return;}
+        engineering::fpc::SetSpec set;set.options=r.options;
+        // Keep the user's rail / bridge choices; the search ran without them for
+        // speed, and both fit inside the unchanged edge allowances.
+        set.options.rails=rails_->isChecked();set.options.automaticBridges=autoBridges_->isChecked();
+        applyMaterial(set);
+        updatePanelUtilization();
+        if(result_)status_->setText(r.message+"已按真实轮廓重新校验。\n"+status_->text());
+        else status_->setText(r.message+"应用后校验未通过："+status_->text());
     });
     auto* autoMargins=check("自动推导四边预留（工艺边宽 + 净距）","panelAutoMargins",true);form->addRow(autoMargins);
     auto* simpleRun=new QPushButton("自动多排：寻找更多 PCS");simpleRun->setObjectName("panelSimpleRun");form->addRow(simpleRun);
@@ -1098,7 +1098,7 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     precision_=new QSpinBox;precision_->setObjectName("panelPrecision");precision_->setRange(0,6);precision_->setValue(3);form->addRow("尺寸小数位",precision_);
     content_=new QComboBox;content_->setObjectName("panelContent");content_->addItems({"PCS + 工艺边 + 连接筋（设计图）","融合边界（含内部加工槽）"});form->addRow("图纸内容",content_);
     auto* advanced=new QCheckBox("显示高级参数和其他算法");advanced->setObjectName("panelAdvancedOptions");advanced->setToolTip("显示固定 SET、工艺边、辅助图形、连接筋及额外算法设置。默认隐藏，不会改变现有参数。");form->insertRow(2,advanced);
-    auto basic=[](QWidget* w){const auto n=w->objectName();return QStringList{"panelSimpleHint","panelContourCandidates","panelInnerSlots","panelContent","panelAdvancedOptions","panelFixed","panelWidth","panelHeight","panelSetPanelPreset","panelSetPanelW","panelSetPanelH","panelSetPanelMargin","panelSetPanelGap","panelSetAutoFromPanel","panelMinimumGap","panelRails","panelRailWidth","panelRailClearance","panelRailSides","panelAutoMargins","panelSimpleRun","panelOptimizeCancel","panelMirrorX","panelMirrorY"}.contains(n);};
+    auto basic=[](QWidget* w){const auto n=w->objectName();return QStringList{"panelSimpleHint","panelContourCandidates","panelInnerSlots","panelContent","panelAdvancedOptions","panelFixed","panelWidth","panelHeight","panelSetPresetsRigid","panelSetPresetsFlex","panelSetPanelW","panelSetPanelH","panelSetPanelMargin","panelSetPanelGap","panelSetAllowMirror","panelSetAutoRow","panelSetUtilization","panelMinimumGap","panelRails","panelRailWidth","panelRailClearance","panelRailSides","panelAutoMargins","panelSimpleRun","panelOptimizeCancel","panelMirrorX","panelMirrorY"}.contains(n);};
     auto applyAdvanced=[form,basic](bool shown){for(int row=0;row<form->rowCount();++row){auto* item=form->itemAt(row,QFormLayout::FieldRole);auto* w=item?item->widget():nullptr;if(!w||!basic(w))form->setRowVisible(row,shown);}};
     connect(advanced,&QCheckBox::toggled,this,applyAdvanced);applyAdvanced(false);
     connect(modeSelect,&QComboBox::currentIndexChanged,this,[this,advanced,pairClearance,autoPanel](int index){pairResultReady_=false;pairClearance->setEnabled(index==0);autoPanel->setEnabled(index!=2);if(index==2)advanced->setChecked(true);});
@@ -1201,8 +1201,8 @@ void PanelizationDialog::fitActive() {
     canvas->fitDrawing();
 }
 
-void PanelizationDialog::reject(){cancelOptimizeAndWait();cancelExportAndWait();if(material_)material_->cancelAndWait();QDialog::reject();}
-PanelizationDialog::~PanelizationDialog(){cancelOptimizeAndWait();cancelExportAndWait();if(material_)material_->cancelAndWait();}
+void PanelizationDialog::reject(){cancelOptimizeAndWait();cancelAutoSetAndWait();cancelExportAndWait();if(material_)material_->cancelAndWait();QDialog::reject();}
+PanelizationDialog::~PanelizationDialog(){cancelOptimizeAndWait();cancelAutoSetAndWait();cancelExportAndWait();if(material_)material_->cancelAndWait();}
 void PanelizationDialog::cancelOptimizeAndWait(){if(!optimizing_)return;if(optimizeCancelled_)optimizeCancelled_->store(true);optimizeWatcher_.waitForFinished();modeWatcher_.waitForFinished();optimizing_=false;}
 void PanelizationDialog::invalidateModeComparison(){
     if(refreshing_||applyingMode_||!modeResults_)return;
@@ -1707,12 +1707,12 @@ void PanelizationDialog::regenerate() {
     invalidateModeComparison();
     if(optimizing_&&optimizeCancelled_)optimizeCancelled_->store(true);
     result_.reset();generated_.reset();
-    if(contours_->currentIndex()<0||contours_->currentIndex()>=candidates_.size()){generate_->setEnabled(false);if(material_)material_->setCurrentSet(std::nullopt);return;}
+    if(contours_->currentIndex()<0||contours_->currentIndex()>=candidates_.size()){generate_->setEnabled(false);if(material_)material_->setCurrentSet(std::nullopt);updatePanelUtilization();return;}
     // Splines that could not join the recognition are a hard stop when their own
     // extent lies outside the chosen loop: that candidate is a slot or a partial
     // outline, and panelizing it would silently produce the wrong drawing.
     if(contourIncomplete()) {
-        generate_->setEnabled(false);*preview_->document=Document{};preview_->synchronize();status_->setText(incompleteContourMessage());if(material_)material_->setCurrentSet(std::nullopt);return;
+        generate_->setEnabled(false);*preview_->document=Document{};preview_->synchronize();status_->setText(incompleteContourMessage());if(material_)material_->setCurrentSet(std::nullopt);updatePanelUtilization();return;
     }
     try {
         auto o=options();rows_->setEnabled(!o.fitCount&&!o.independent);columns_->setEnabled(!o.fitCount&&!o.independent);fit_->setEnabled(!o.independent);pitch_->setEnabled(!o.independent);rotation_->setEnabled(!o.independent);alternate_->setEnabled(!o.independent);alternateColumns_->setEnabled(!o.independent);gapX_->setEnabled(!o.independent);gapY_->setEnabled(!o.independent);offset_->setEnabled(!o.independent);placements_->setEnabled(o.independent);width_->setEnabled(o.fixedPanel);height_->setEnabled(o.fixedPanel);
@@ -1749,6 +1749,7 @@ void PanelizationDialog::regenerate() {
         if(o.independent)status_->setText(QString("独立异形排布：%1 PCS ｜ SET %2 × %3 mm ｜ 最小净距 %4 mm ｜ 外轮廓面积利用率 %5%\n%6").arg(r.pcs.size()).arg(value(r.panelBounds.width(),6),value(r.panelBounds.height(),6),value(r.minimumGap,6),value(r.utilization,2),r.warnings.join("\n")));
         if(material_)material_->setCurrentSet(fpc::fromPanel("当前 SET",r,options()));
     } catch(const std::exception& e){result_.reset();generate_->setEnabled(false);*preview_->document=Document{};preview_->synchronize();status_->setText(errorText(e));if(material_)material_->setCurrentSet(std::nullopt);}
+    updatePanelUtilization();
 }
 Document PanelizationDialog::outputDocument() {
     flushRegenerate();
@@ -1892,5 +1893,50 @@ void PanelizationDialog::cancelExportAndWait() {
     disconnect(&exportWatcher_,nullptr,this,nullptr);
     exportWatcher_.waitForFinished();
     if(exportProgress_){exportProgress_->deleteLater();exportProgress_=nullptr;}
+}
+void PanelizationDialog::startAutoSetFromPanel() {
+    if(optimizing_||autoSetBusy_){status_->setText("搜索进行中，请先取消或等待完成。");return;}
+    int index=contours_->currentIndex();
+    if(index<0||index>=candidates_.size()){status_->setText("请先确认单 PCS 闭合外轮廓，再按 Panel 自动计算 SET。");return;}
+    if(contourIncomplete()){status_->setText(incompleteContourMessage());return;}
+    flushRegenerate();
+    engineering::panel::AutoSetOptions o;
+    o.panel=QSizeF(panelSetW_->value(),panelSetH_->value());
+    o.panelMargin=panelSetMargin_->value();o.panelGap=panelSetGap_->value();
+    o.minimumGap=minimum_->value();o.tolerance=tolerance_->value();
+    o.left=left_->value();o.right=right_->value();o.bottom=bottom_->value();o.top=top_->value();
+    if(auto* mirror=findChild<QCheckBox*>("panelSetAllowMirror"))o.allowMirror=mirror->isChecked();
+    auto source=candidates_[index];
+    autoSetCancelled_=std::make_shared<std::atomic_bool>(false);auto token=autoSetCancelled_;
+    autoSetBusy_=true;
+    if(auto* b=findChild<QPushButton*>("panelSetAutoFromPanel"))b->setEnabled(false);
+    autoSetCancel_->setEnabled(true);
+    status_->setText(QString("按 Panel 自动计算 SET：包络候选 + 真实轮廓搜索（%1）；预算 %2 秒，可取消…")
+        .arg(o.allowMirror?"含镜像互扣":"不镜像").arg(o.maxMilliseconds/1000));
+    autoSetWatcher_.setFuture(QtConcurrent::run([source,o,token]{return engineering::panel::autoSetFromPanel(source,o,[token]{return token->load();});}));
+}
+void PanelizationDialog::cancelAutoSetAndWait() {
+    if(!autoSetWatcher_.isRunning())return;
+    if(autoSetCancelled_)autoSetCancelled_->store(true);
+    disconnect(&autoSetWatcher_,nullptr,this,nullptr);
+    autoSetWatcher_.waitForFinished();
+    autoSetBusy_=false;
+    if(auto* b=findChild<QPushButton*>("panelSetAutoFromPanel"))b->setEnabled(true);
+    if(autoSetCancel_)autoSetCancel_->setEnabled(false);
+}
+void PanelizationDialog::updatePanelUtilization() {
+    if(!panelUtilization_||!panelSetW_||!panelSetH_)return;
+    double panelW=panelSetW_->value(),panelH=panelSetH_->value();
+    double margin=panelSetMargin_->value(),gap=panelSetGap_->value();
+    double workW=panelW-2*margin,workH=panelH-2*margin;
+    if(!result_||workW<=0||workH<=0){panelUtilization_->setText("Panel 利用率：尚无有效 SET 或 Panel 工作区为空。");return;}
+    auto fitCount=[](double available,double size,double g){return size<=0||available<size?0:std::max(0,int(std::floor((available+g+1e-8)/(size+g))));};
+    double sw=width_->value(),sh=height_->value();
+    int sets=std::max(fitCount(workW,sw,gap)*fitCount(workH,sh,gap),fitCount(workW,sh,gap)*fitCount(workH,sw,gap));
+    int pcs=result_->pcs.size();double pcsArea=result_->source.area();
+    double panelArea=panelW*panelH;
+    panelUtilization_->setText(QString("Panel %1 × %2 mm：可放 %3 个 SET × %4 PCS = %5 PCS ｜ SET 面积利用率 %6 ｜ PCS 真实面积利用率 %7")
+        .arg(value(panelW,2),value(panelH,2)).arg(sets).arg(pcs).arg(sets*pcs)
+        .arg(percentage(panelArea>0?100.*sets*sw*sh/panelArea:0),percentage(panelArea>0?100.*sets*pcs*pcsArea/panelArea:0)));
 }
 }

@@ -1,2 +1,2 @@
-add_library(cad_engineering STATIC Analysis.cpp Panelization.cpp PanelSizeEstimate.cpp PanelNesting.cpp PanelOffsetPairs.cpp PanelAlternatingRows.cpp PanelContactPlanner.cpp PanelAutoPlanner.cpp PanelReference.cpp PanelModePlanner.cpp FpcMaterialPlanner.cpp WorkPanelPlanner.cpp)
+add_library(cad_engineering STATIC Analysis.cpp Panelization.cpp PanelSizeEstimate.cpp PanelAutoSet.cpp PanelNesting.cpp PanelOffsetPairs.cpp PanelAlternatingRows.cpp PanelContactPlanner.cpp PanelAutoPlanner.cpp PanelReference.cpp PanelModePlanner.cpp FpcMaterialPlanner.cpp WorkPanelPlanner.cpp)
 target_link_libraries(cad_engineering PUBLIC cad_core)

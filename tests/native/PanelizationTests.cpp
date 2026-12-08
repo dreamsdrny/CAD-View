@@ -3,6 +3,7 @@
 #include "core/Editing.h"
 #include "core/Measure.h"
 #include "engineering/Panelization.h"
+#include "engineering/PanelAutoSet.h"
 #include "engineering/PanelSizeEstimate.h"
 #include "engineering/FpcMaterialPlanner.h"
 #include "io/DxfAdapter.h"
@@ -121,6 +122,20 @@ private slots:
         // beats 10x7 (162x128) on Array area utilization with the same 70 PCS.
         QCOMPARE(straight.fits[0].rows,14);QCOMPARE(straight.fits[0].columns,5);
         QCOMPARE(straight.fits[0].arrayRotation,90);
+    }
+    void autoSetFromPanelMatchesEnvelopeForRectangles() {
+        Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};
+        AutoSetOptions o;o.panel=QSizeF(200,150);o.maxCandidates=2;o.maxChecks=20000;o.maxMilliseconds=8000;o.allowMirror=false;
+        auto r=autoSetFromPanel(e,o);
+        QCOMPARE(r.totalPcs,88);QCOMPARE(r.pcsPerSet*r.setsPerPanel,88);
+        QVERIFY(r.setsPerPanel>=1);QVERIFY(r.pcsPerSet>=1);
+        QVERIFY(r.setUtilization<=100+1e-9);QVERIFY(r.pcsUtilization<=100+1e-9);
+        QVERIFY(!r.mirrored);QVERIFY(r.message.contains("88 PCS"));
+        QVERIFY(r.options.fixedPanel);
+        QCOMPARE(r.options.panelWidth,r.setSize.width());QCOMPARE(r.options.panelHeight,r.setSize.height());
+        AutoSetOptions tiny;tiny.panel=QSizeF(30,30);
+        auto none=autoSetFromPanel(e,tiny);QCOMPARE(none.totalPcs,0);QVERIFY(none.message.contains("放不下"));
+        QVERIFY_EXCEPTION_THROWN(autoSetFromPanel(e,AutoSetOptions{}),std::runtime_error);
     }
     void actual847EighteenStaggeredPieces() {
         auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_847");if(path.isEmpty())QSKIP("real 847 input required");

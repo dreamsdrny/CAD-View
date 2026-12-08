@@ -1,6 +1,7 @@
 #pragma once
 #include "engineering/FpcMaterialPlanner.h"
 #include "engineering/Panelization.h"
+#include "engineering/PanelAutoSet.h"
 #include "engineering/PanelModePlanner.h"
 #include <QDialog>
 #include <functional>
@@ -99,11 +100,22 @@ private:
     std::shared_ptr<std::atomic_bool> exportCancelled_;
     QFutureWatcher<ExportJob> exportWatcher_;
     QProgressDialog* exportProgress_=nullptr;
+    // Panel-driven auto SET: envelope candidates + real-geometry refinement run
+    // in a worker; the result is applied through applyMaterial like other searches.
+    std::shared_ptr<std::atomic_bool> autoSetCancelled_;
+    QFutureWatcher<engineering::panel::AutoSetResult> autoSetWatcher_;
+    bool autoSetBusy_=false;
+    QPushButton* autoSetCancel_=nullptr;
+    QDoubleSpinBox *panelSetW_=nullptr,*panelSetH_=nullptr,*panelSetMargin_=nullptr,*panelSetGap_=nullptr;
+    QLabel* panelUtilization_=nullptr;
     void startOptimize();
     void startAutoPanel();
     void startNest();
     void startAlternatingRows();
     void startModeComparison();
+    void startAutoSetFromPanel();
+    void cancelAutoSetAndWait();
+    void updatePanelUtilization();
     void invalidateModeComparison();
     void previewModeCandidate();
     void applyModeCandidate();

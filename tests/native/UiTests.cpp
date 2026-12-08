@@ -38,6 +38,7 @@
 #include <QScreen>
 #include <QTabWidget>
 #include <QDirIterator>
+#include <QRegularExpression>
 #include <QFileDialog>
 #include <QStandardPaths>
 #include <QSpinBox>
@@ -435,7 +436,9 @@ private slots:
         dialog.findChild<QDoubleSpinBox*>("panelBottom")->setValue(0);dialog.findChild<QDoubleSpinBox*>("panelTop")->setValue(0);
         dialog.findChild<QDoubleSpinBox*>("panelRailWidth")->setValue(8.04);dialog.findChild<QDoubleSpinBox*>("panelRailClearance")->setValue(0);
         dialog.findChild<QDoubleSpinBox*>("panelMinimumGap")->setValue(1.4);
-        QTRY_VERIFY_WITH_TIMEOUT(generate->isEnabled(),60000);
+        // Debounced regenerate: wait for the supplier layout to actually appear,
+        // not merely for the (still enabled) generate button.
+        QTRY_VERIFY_WITH_TIMEOUT(status->text().contains("10 PCS"),60000);
         QVERIFY2(status->text().contains("10 PCS"),qPrintable(status->text()));
         QVERIFY2(status->text().contains("269.040"),qPrintable(status->text()));
         QVERIFY2(status->text().contains("200.500"),qPrintable(status->text()));
@@ -1273,11 +1276,17 @@ private slots:
         QSet<EntityId> ids;for(auto id:d.entities.keys())ids.insert(id);
         PanelizationDialog dialog(d,ids,{});dialog.show();
         QTRY_VERIFY(dialog.findChild<QComboBox*>("panelContourCandidates")->count()>0);
+        // Flex-board preset buttons fill the Panel size; manual edits mark custom.
+        auto* flex250=dialog.findChild<QPushButton*>("panelSetPreset5");QVERIFY(flex250);
+        flex250->click();
+        QCOMPARE(dialog.findChild<QDoubleSpinBox*>("panelSetPanelW")->value(),250.);
+        QCOMPARE(dialog.findChild<QDoubleSpinBox*>("panelSetPanelH")->value(),350.);
         dialog.findChild<QDoubleSpinBox*>("panelSetPanelW")->setValue(200);
         dialog.findChild<QDoubleSpinBox*>("panelSetPanelH")->setValue(150);
+        QVERIFY(dialog.findChild<QPushButton*>("panelSetPreset8")->isChecked()); // 自定义
         dialog.findChild<QPushButton*>("panelSetAutoFromPanel")->click();
         auto* status=dialog.findChild<QLabel*>("panelStatus");
-        QVERIFY2(status->text().contains("自动计算 SET"),qPrintable(status->text()));
+        QTRY_VERIFY_WITH_TIMEOUT(status->text().contains("已按真实轮廓重新校验"),60000);
         QVERIFY2(dialog.findChild<QPushButton*>("panelGenerate")->isEnabled(),qPrintable(status->text()));
         QVERIFY(dialog.findChild<QCheckBox*>("panelFixed")->isChecked());
         auto* rows=dialog.findChild<QSpinBox*>("panelRows");auto* cols=dialog.findChild<QSpinBox*>("panelColumns");
@@ -1291,10 +1300,40 @@ private slots:
         auto* w=dialog.findChild<QDoubleSpinBox*>("panelWidth");auto* h=dialog.findChild<QDoubleSpinBox*>("panelHeight");
         QVERIFY(std::abs(w->value()-(11*10+10*gap+10))<1e-6);
         QVERIFY(std::abs(h->value()-(8*20+7*gap+10))<1e-6);
-        QVERIFY(status->text().contains("Panel 可放 1 个 SET = 88 PCS"));
+        QVERIFY(status->text().contains("可放 1 个 SET × 88 PCS = 88 PCS"));
+        auto* utilization=dialog.findChild<QLabel*>("panelSetUtilization");QVERIFY(utilization);
+        QVERIFY2(utilization->text().contains("PCS 真实面积利用率"),qPrintable(utilization->text()));
+        QVERIFY(utilization->text().contains("88 PCS"));
         int pcs=0;for(const auto& x:dialog.outputDocument().entities)pcs+=x.layer=="PANEL_PCS";
         QCOMPARE(pcs,88);
         QCOMPARE(d.entities.size(),1);QVERIFY(!d.modified());
+    }
+    void actual905AutoSetFromPanelMaximizesPcs() {
+        auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_905");if(path.isEmpty())QSKIP("Set CAD_TEST_PANEL_SOURCE_905");
+        try {
+        auto source=io::DxfAdapter::read(path);QSet<EntityId> ids;for(const auto& e:source.entities)if(e.layer.contains("OUTLIN",Qt::CaseInsensitive))ids.insert(e.id);
+        PanelizationDialog dialog(source,ids,{});dialog.show();
+        dialog.findChild<QDoubleSpinBox*>("panelStitchGap")->setValue(3.005);
+        QTRY_VERIFY_WITH_TIMEOUT(dialog.findChild<QComboBox*>("panelContourCandidates")->currentText().contains("132.49"),30000);
+        dialog.findChild<QDoubleSpinBox*>("panelSetPanelW")->setValue(544.068);
+        dialog.findChild<QDoubleSpinBox*>("panelSetPanelH")->setValue(620.268);
+        dialog.findChild<QDoubleSpinBox*>("panelMinimumGap")->setValue(1.4);
+        dialog.findChild<QPushButton*>("panelSetAutoFromPanel")->click();
+        auto* status=dialog.findChild<QLabel*>("panelStatus");
+        QTRY_VERIFY_WITH_TIMEOUT(status->text().contains("已按真实轮廓重新校验")||status->text().contains("应用后校验未通过")||status->text().contains("计算 SET 失败"),120000);
+        QVERIFY2(status->text().contains("PCS 真实面积利用率"),qPrintable(status->text()));
+        QVERIFY2(dialog.findChild<QPushButton*>("panelGenerate")->isEnabled(),qPrintable(status->text()));
+        // The supplier mirror SET holds 10 PCS x 4 SETs = 40 PCS on this Panel;
+        // the Panel-driven search must reach at least that total (any layout).
+        auto utilization=dialog.findChild<QLabel*>("panelSetUtilization")->text();
+        QRegularExpression totalRe("= (\\d+) PCS");
+        auto match=totalRe.match(utilization);
+        QVERIFY2(match.hasMatch(),qPrintable(utilization));
+        QVERIFY2(match.captured(1).toInt()>=40,qPrintable(utilization));
+        int pcs=0;for(const auto& x:dialog.outputDocument().entities)pcs+=x.layer=="PANEL_PCS";
+        QVERIFY2(pcs>=3,qPrintable(status->text()));
+        QVERIFY(status->text().contains("可放"));
+        } catch(const std::exception& e) { QFAIL((QString("905 autoSet exception: ")+e.what()).toUtf8().constData()); }
     }
     void panelDialogSelectionRegenerateAndIsolation() {
         Document source;source.units=4;Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{65.3,0},{65.3,14.4},{48,14.4},{48,22.9},{36,22.9},{36,12.1},{0,12.1}};source.load(e);source.markSaved();
