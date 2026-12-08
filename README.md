@@ -108,18 +108,18 @@ S-860-000905 暴露并修复了一个**静默错误**：外形层把补强填充
 | 模块 | 当前 C++ 版能力 |
 | --- | --- |
 | 文件 | 原生 ASCII DXF 打开、保存、另存为；后台读写；多文档；保存修改提示；DWG 外部转换适配 |
-| 视图 | 滚轮围绕鼠标缩放、中键平移、显示全部、框选缩放、网格 |
+| 视图 | 滚轮围绕鼠标缩放、中键平移、显示全部、框选缩放、网格、放大镜（按住 M，3×）、回到上一视图（Ctrl+Shift+Z）、缩放至选中对象 |
 | 绘制 | 直线、多段线、矩形、圆、圆弧、椭圆、文字 |
 | 选择 | 单选、Shift 多选、左→右窗口选择、右→左交叉选择、全选可见对象 |
 | 编辑 | 移动、复制、旋转、镜像（保留原对象）、删除、矩形阵列、限定范围偏移/修剪/延伸、分解、合并 |
-| 测量 | 两点、水平、垂直、连续距离，三点夹角，坐标；对象长度/半径/直径/面积/周长属性 |
+| 测量 | 两点、水平、垂直、连续距离，三点夹角，坐标；对象长度/半径/直径/面积/周长属性；点到对象距离（垂距+垂足，线宽保守计入）、圆/弧半径直径弧长扫角直读、两直线夹角；测量记录导出 CSV |
 | 标注 | 对齐线性标注、标注文字编辑，`<>` 自动实测值；DXF DIMENSION + 图形块输出 |
 | 图层/属性 | 新建、删除空层、当前层、显示/隐藏、锁定、颜色、线宽；编辑坐标、半径、文字、高度；批量层/颜色 |
 | 辅助 | 端点、中点、圆心、圆象限点、直线段交点/垂足捕捉；正交；45° 极轴；命令精确输入 |
 | 历史 | 每文档独立增量撤销/恢复，最近 100 个操作 |
 | 安全 | 每 60 秒后台生成独立恢复快照；异常退出后恢复未保存副本，不覆盖原图 |
 | PCB/FPC | 后台板框尺寸、孔径分组、间距、焊盘尺寸、板边/外部对象、同属性重复图形检查与清理 |
-| 拼版 | 唯一 `PANEL` 入口，窗口内分“拼版 SET”和“材料方案 / 利用率”两页：确认单 PCS 外轮廓，旋转/交错/固定 SET，工艺框与自动/手动连接筋，PCS/ARRAY/SET 尺寸；当前 SET 自动参与材料比较，可搜索不同 PCS→SET 拼法，计算 SET→Panel 排料、利用率、备料与预计出货；导出 DXF/PDF/可选 ODA DWG、CSV/PDF 报告；[规则与限制](docs/PANELIZATION.md) |
+| 拼版 | 唯一 `PANEL` 入口，窗口内分“拼版 SET”和“材料方案 / 利用率”两页：确认单 PCS 外轮廓，旋转/交错/固定 SET，工艺框与自动/手动连接筋，PCS/ARRAY/SET 尺寸；SET 尺寸可按固定 Panel 硬板标准规格（21.42×24.42 等英寸规格）自动计算（PCS 包络+净距+预留反推行列与 SET 宽高，真实轮廓复核）；当前 SET 自动参与材料比较，可搜索不同 PCS→SET 拼法，计算 SET→Panel 排料、利用率、备料与预计出货；导出 DXF/PDF/可选 ODA DWG、CSV/PDF 报告；估算页支持输入 PCS 尺寸自动搜索 Array 行列并按多个 Panel 尺寸比较利用率（Array 数量 × Array 面积 / Panel 面积，纯尺寸估算不验证制造规则）；[规则与限制](docs/PANELIZATION.md) |
 | 输出 | PDF 适合页面导出，不包含网格或光标；未实现指定工程比例 |
 
 首版偏移支持直线、圆和无圆弧段的直边凸闭合多段线。修剪/延伸支持两条直线，操作时指定目标线与端点。合并支持同图层、端点连续的直线。分解支持矩形/多段线，bulge 圆弧拆为真实圆弧。
@@ -130,7 +130,7 @@ S-860-000905 暴露并修复了一个**静默错误**：外形层把补强填充
 
 - `Ctrl+N/O/S`：新建/打开/保存；`Ctrl+Shift+S`：另存为。
 - `Ctrl+Z/Y`：撤销/恢复；`Ctrl+A`：全选；`Delete`：删除。
-- `F3/F7/F8/F10`：捕捉/网格/正交/极轴；`Home`：显示全部。
+- `F3/F7/F8/F10`：捕捉/网格/正交/极轴；`Home`：显示全部；画布按住 `M`：3× 放大镜；`Ctrl+Shift+Z`：回到上一视图；视图菜单可缩放至选中对象。
 - `Esc`：结束工具；`Enter` 或右键：完成多段线/连续测量；画多段线时 `C` 闭合。
 - 单击图形自动显示几何属性；双击属性表可编辑。
 - 双击文字 / 标注文字，或选中后按 `Ctrl+E`（“编辑 → 编辑文字 / 标注”），可修改内容、公差、**文字高度、文字 X/Y 位置**；高度和位置按当前图纸单位输入。选中单个文字后按住文字拖动可移动；原生尺寸标注拖动只移动文字，不改变测量端点 / 尺寸线。工具栏“移动”则移动整个原生标注。`%%P` 显示为 `±`，`%%D` 为 `°`，`%%C` 为 `Ø`。
@@ -150,7 +150,7 @@ LINE
 
 `X,Y` 为绝对坐标，`@ΔX,ΔY` 为相对上一点坐标，`距离<角度` 为相对上一点极坐标，角度单位为度。单独数值沿光标方向输入长度。空命令按 Enter 完成操作。
 
-常用命令：`LINE/L`、`PLINE/PL`、`RECTANG/REC`、`CIRCLE/C`、`ARC`、`ELLIPSE`、`TEXT`、`DDEDIT/TEXTEDIT/DIMEDIT`、`MOVE/M`、`COPY/CO`、`MIRROR/MI`、`DIST/DI`、`ANGLE`、`ID`、`DIM/DIMALIGNED`、`AREA`、`ERASE/E`、`UNDO/U`、`REDO`、`ZOOM/Z/EXTENTS`、`OFFSET/O`、`ROTATE/RO`、`ARRAY`、`TRIM/TR`、`EXTEND/EX`、`EXPLODE/X`、`JOIN/J`、`PANEL/PANELARRAY`。旧命令 `FPCPLAN/MATERIAL` 现在也打开同一个“拼版”窗口，不再单独弹出材料窗口。
+常用命令：`LINE/L`、`PLINE/PL`、`RECTANG/REC`、`CIRCLE/C`、`ARC`、`ELLIPSE`、`TEXT`、`DDEDIT/TEXTEDIT/DIMEDIT`、`MOVE/M`、`COPY/CO`、`MIRROR/MI`、`DIST/DI`、`ANGLE`、`ID`、`DIM/DIMALIGNED`、`AREA`、`ERASE/E`、`UNDO/U`、`REDO`、`ZOOM/Z/EXTENTS`、`OFFSET/O`、`ROTATE/RO`、`ARRAY`、`TRIM/TR`、`EXTEND/EX`、`EXPLODE/X`、`JOIN/J`、`PANEL/PANELARRAY`、`PTGAP`（点到对象距离）、`RAD/RADIUS`（半径/弧长）、`ANG2`（两直线夹角）、`ZP`（上一视图）、`ZS`（缩放至选中）、`LOUPE`（放大镜开关）。旧命令 `FPCPLAN/MATERIAL` 现在也打开同一个“拼版”窗口，不再单独弹出材料窗口。
 
 ### PCB 演示检查
 
@@ -181,7 +181,7 @@ LINE
 - 新文字限定为单行 TEXT；含换行的文字不能保存，避免破坏 DXF 记录。中文文字/图层使用 DXF Unicode 转义；显示使用系统字体，未实现 SHX 等价渲染。
 - DXF 保存使用 `QSaveFile` 原子提交；后台保存过程中继续编辑时，不会将未写入的更改标为已保存。
 - **0.2.3 直接读取原始 DWG**：没有 ODA 时，自动调用随包提供的 GNU LibreDWG 0.14 `dwg2dxf.exe`，不依赖 Python，不自动改读同名 DXF。识别 R11/R12、R13、R14、2000、2004、2007、2010、2013、2018 系列文件头；跨软件兼容取决于标准 DWG 格式和对象类型，并非按软件名称过滤。转换后的 ASCII DXF 由现有二维适配器显示，专有代理对象、3D、布局及不支持图元不能保证完整。引擎诊断在命令区报告，转换/解析失败明确报错。
-- 已配置或自动找到 [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter) 时优先使用 ODA；打开失败时尝试内置 LibreDWG 从同一原始 DWG 重新读取，并报告失败原因，不读取同名 DXF。ODA 不随包分发，保存 DWG 仍需 ODA，输出 ACAD2018。没有 ODA 时“保存”自动进入 DXF 另存为，保留原 DWG。转换中间数据不保证无损保留原 DWG，因此建议始终保留原图备份。
+- 已配置或自动找到 [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter) 时优先使用 ODA；打开失败时尝试内置 LibreDWG 从同一原始 DWG 重新读取，并报告失败原因，不读取同名 DXF。ODA 不随包分发，另存为 DWG 仍需 ODA，输出 ACAD2018。打开后原始 DWG 受保护，“保存”一律另存为新文件而不覆盖原图（没有 ODA 时自动进入 DXF 另存为，有 ODA 时也须另存为）。转换中间数据不保证无损保留原 DWG，因此建议始终保留原图备份。
 - “文件 → 检查当前 DWG 文件及读取引擎”显示文件头版本和 ODA / LibreDWG 路径；文件头识别不等于完整性检查。ODA 转换结果限制大小，并在提交前验证 DXF 可解析或 DWG 文件头合法；即使验证通过，也不能证明所有对象无损。
 - LibreDWG 在独立进程中运行，临时文件参数为固定英文相对名，支持中文用户目录及方括号文件名。可用 `CAD_LIBREDWG_READER` 指定其他 `dwg2dxf.exe`；该变量存在但为空/无效时不会自动使用内置引擎。转换可取消、超时 120 秒，输入和输出受大小限制，损坏文件/未知文件头明确报错。
 - 构建/打包脚本自动下载并校验固定版本 LibreDWG 官方发行物，缓存于 `build/dependencies`。完整对应源码、GPLv3 许可证与声明随程序放在 `tools/libredwg`；首次构建需联网，后续可使用已校验缓存。手工 CMake 部署时也需运行 `scripts/prepare-dwg-reader.ps1 -Destination <程序目录>/tools/libredwg`。

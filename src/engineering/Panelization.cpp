@@ -185,7 +185,9 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
             // Use the same tolerance as the final boundary check. A measured
             // 38.500758 mm outline at 40.5 pitch fits five rows in a declared
             // 200.5 mm SET within 0.001 mm; fit-count must not drop that last row
-            // when generate(manual-count) already accepts it.
+            // when generate(manual-count) already accepts it. The count is the
+            // inverse of fitsWithin(size+(n-1)*pitch, available, tolerance); the
+            // 1e-9 only guards division round-off, not a wider boundary.
             r.rows=int(std::clamp(std::floor((availableH-box.height()+o.tolerance)/dy+1+1e-9),0.,400.));
             double offset=r.rows>1?std::abs(o.rowOffset):0;
             r.columns=int(std::clamp(std::floor((availableW-box.width()-offset+o.tolerance)/dx+1+1e-9),0.,400.));
@@ -209,7 +211,12 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
             if(!geo::finite(p.offset)||std::abs(p.offset.x())>1e6||std::abs(p.offset.y())>1e6||p.rotation%90!=0||p.group<0)fail("PCS 独立位置、角度或组合编号无效；仅允许直角旋转，不镜像。");
             auto e=r.source;e.rotate({},p.rotation);QPointF anchor=p.offset-contour::bounds(e).topLeft();e.translate(anchor);
             auto b=contour::bounds(e);
-            if(b.left()<o.left-1e-8||b.right()>o.panelWidth-o.right+1e-8||b.top()<o.bottom-1e-8||b.bottom()>o.panelHeight-o.top+1e-8)fail("独立 PCS 超出 SET 工作区或侵入四边预留。");
+            // Same fitsWithin rule as the regular-array boundary below: the old
+            // 1e-8 hard edge was stricter than the fusion tolerance every other
+            // boundary check uses. No synthetic test relies on rejecting an
+            // intrusion between 1e-8 and tolerance; reference import keeps its
+            // own 2e-6 rounding allowance for six-decimal UI coordinates.
+            if(!fitsWithin(o.left,b.left(),o.tolerance)||!fitsWithin(b.right(),o.panelWidth-o.right,o.tolerance)||!fitsWithin(o.bottom,b.top(),o.tolerance)||!fitsWithin(b.bottom(),o.panelHeight-o.top,o.tolerance))fail("独立 PCS 超出 SET 工作区或侵入四边预留。");
             r.pcs.append(e);
             QVector<Entity> is;is.reserve(innerNormalized.size());
             for(auto in:innerNormalized){in.rotate({},p.rotation);in.translate(anchor);is.append(in);}
@@ -229,7 +236,7 @@ Result generate(const Entity& source,const Options& o,bool manufacturing) {
     auto array=geo::bounds(extrema);
     double width=o.fixedPanel?o.panelWidth:array.width()+o.left+o.right;
     double height=o.fixedPanel?o.panelHeight:array.height()+o.bottom+o.top;
-    if(width+o.tolerance<array.width()+o.left+o.right||height+o.tolerance<array.height()+o.bottom+o.top)fail("PCS 阵列超出固定大板或侵入四边预留，请减少数量/步距。");
+    if(!fitsWithin(array.width()+o.left+o.right,width,o.tolerance)||!fitsWithin(array.height()+o.bottom+o.top,height,o.tolerance))fail("PCS 阵列超出固定大板或侵入四边预留，请减少数量/步距。");
     QPointF position(o.left+(width-o.left-o.right-array.width())/2,o.bottom+(height-o.bottom-o.top-array.height())/2);
     // The array centring shift must move internal slots exactly like the outer.
     if(!o.independent){QPointF centering=position-array.topLeft();for(auto& e:r.pcs)e.translate(centering);
@@ -503,7 +510,7 @@ OptimizeResult optimize(const Entity& source,const Options& base,const std::func
     auto verify=[&](const Options& o) {
         if(stopped()||out.considered>=maxCandidates)return;
         ++out.considered;
-        try{auto r=generate(source,o,false);if(stopped())return;auto manufactured=generate(source,o,true);double occupied=manufactured.arrayBounds.width()*manufactured.arrayBounds.height();if(manufactured.pcs.size()>out.pieces||(manufactured.pcs.size()==out.pieces&&occupied+1e-7<bestOccupied)){out.options=o;out.options.rows=manufactured.rows;out.options.columns=manufactured.columns;out.options.fitCount=false;out.pieces=manufactured.pcs.size();bestOccupied=occupied;}}
+        try{if(stopped())return;auto manufactured=generate(source,o,true);double occupied=manufactured.arrayBounds.width()*manufactured.arrayBounds.height();if(manufactured.pcs.size()>out.pieces||(manufactured.pcs.size()==out.pieces&&occupied+1e-7<bestOccupied)){out.options=o;out.options.rows=manufactured.rows;out.options.columns=manufactured.columns;out.options.fitCount=false;out.pieces=manufactured.pcs.size();bestOccupied=occupied;}}
         catch(const std::exception& e){++out.rejected;if(firstRejection.isEmpty())firstRejection=QString::fromUtf8(e.what());}
     };
     if(!base.fitCount)verify(base);

@@ -20,4 +20,33 @@ struct SizeEstimate {
     int pieces=0;
 };
 SizeEstimate estimateSize(QSizeF pcs,const SizeEstimateOptions& options);
+// Dimension-driven auto planning: from a PCS bounding size, search rows/columns
+// (and optional 90° orientation) so the resulting Array (SET envelope) packs
+// best into each candidate Panel size. Utilization follows the area rule:
+//   arrayUtilization = arrays * Array area / Panel area * 100
+//   pcsUtilization   = total PCS * PCS bounding area / Panel area * 100
+// Envelope estimate only — no outline, clearance, bridge or manufacturing
+// validation (same boundary as estimateSize; never a cutting drawing).
+struct AutoArrayOptions {
+    double gapX=2,gapY=2;             // PCS spacing inside the Array
+    double expandX=0,expandY=0;       // per-side PCS envelope expansion
+    double left=5,right=5,bottom=5,top=5; // Array edge allowances
+    bool allowRotate=true;            // also try the 90° PCS orientation
+    int maxRows=20,maxColumns=20;     // search budget, rows*columns <= 400
+    double panelGapX=2,panelGapY=2;   // spacing between Arrays in the Panel
+    double panelLeft=10,panelRight=10,panelBottom=10,panelTop=10;
+};
+struct PanelSize { QString name; double width=0,height=0; };
+struct AutoArrayFit {
+    PanelSize panel;
+    QSizeF array;                     // Array (SET) envelope incl. allowances
+    int rows=0,columns=0,rotation=0;  // PCS layout inside one Array
+    int arrays=0,arrayRotation=0,totalPcs=0;
+    double arrayUtilization=0,pcsUtilization=0;
+};
+struct AutoArrayResult {
+    QVector<AutoArrayFit> fits;       // one per panel, sorted by PCS utilization
+    int considered=0;
+};
+AutoArrayResult autoArrayPanelFits(QSizeF pcs,const AutoArrayOptions& options,const QVector<PanelSize>& panels);
 } // namespace cad::engineering::panel

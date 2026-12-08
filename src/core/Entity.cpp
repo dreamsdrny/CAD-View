@@ -27,7 +27,12 @@ QVector<QPointF> Entity::outline(double tolerance,geo::TessellationStatus* statu
     if(kind==Kind::Circle||kind==Kind::Arc) return geo::arcPoints({points[0],radius,kind==Kind::Circle?0:start,kind==Kind::Circle?360:sweep},tolerance,status);
     if(kind==Kind::Ellipse && points.size()==2) {
         auto c=points[0], m=points[1];
-        double r=geo::length({},m), end=closed?start+2*geo::pi:sweep;
+        double a=geo::length({},m), end=closed?start+2*geo::pi:sweep;
+        // Size the chord step by the MAXIMUM curvature radius max(a,b)^2/min(a,b)
+        // (at the minor-axis ends), not the semi-major axis: a flat ellipse otherwise
+        // exceeds the reported sagitta bound by up to 1/ratio while claiming compliance.
+        double b=a*ratio,r=a;
+        if(std::isfinite(ratio)&&ratio>0&&a>0&&b>0)r=std::max(a,b)*std::max(a,b)/std::min(a,b);
         int count;auto resultStatus=geo::tessellationStatus(r,end-start,tolerance,16,8192,count);if(status)*status=resultStatus;
         QVector<QPointF> result; result.reserve(count+1);
         for(int i=0;i<=count;++i) {
@@ -120,7 +125,11 @@ double Entity::area() const {
     long double a=geo::signedArea(points);const auto origin=points.isEmpty()?QPointF{}:points.first();
     for(qsizetype i=0;i<points.size();++i) {
         auto arc=geo::bulgeArc(points[i]-origin,points[(i+1)%points.size()]-origin,bulges.value(i));
-        if(arc) { long double t=arc->sweep*geo::pi/180; a+=(long double)arc->radius*arc->radius*(t-std::sin(t))/2; }
+        if(arc) { long double t=(long double)arc->sweep*geo::pi/180;
+            // t-sin(t) cancels catastrophically for tiny bulges (double rounding makes it
+            // exactly 0 below ~4e-8 rad); the Taylor series keeps full relative precision.
+            long double bow=std::abs(t)<1e-2?t*t*t/6-t*t*t*t*t/120+t*t*t*t*t*t*t/5040:t-std::sin(t);
+            a+=(long double)arc->radius*arc->radius*bow/2; }
     } return double(std::abs(a));
 }
 QVector<QPair<QPointF,QString>> Entity::snapPoints() const {

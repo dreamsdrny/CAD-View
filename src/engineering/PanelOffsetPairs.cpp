@@ -27,7 +27,7 @@ OptimizeResult offsetPairs(const Entity& source,const Options& base,const NestSe
     if(work.width()<=0||work.height()<=0)fail("四边预留占满 SET 工作区。");
     OptimizeResult out;QElapsedTimer timer;timer.start();
     auto stop=[&]{if(cancelled&&cancelled()){out.cancelled=true;return true;}if(out.considered>=settings.maxChecks||timer.elapsed()>=settings.maxMilliseconds){out.truncated=true;return true;}return false;};
-    const double safety=std::max(0.00001,base.tolerance*0.05),gap=base.minimumGap+safety;
+    const double gap=base.minimumGap+gapSlack(base.tolerance);
     auto shape=[&](int angle){auto e=source;e.id=0;e.sourceKey.clear();e.sourceAttributes.clear();e.widths.clear();e.constantWidth=0;
         if(base.mirrorX)e.mirror({0,0},{0,1});
         if(base.mirrorY)e.mirror({0,0},{1,0});
@@ -61,7 +61,7 @@ OptimizeResult offsetPairs(const Entity& source,const Options& base,const NestSe
             QPointF origin=work.topLeft()+QPointF((work.width()-width)*phase,(work.height()-height)*phase);
             for(int cell=0;cell<cells;++cell){QPointF offset=origin+QPointF((cell%cols)*(p.box.width()+gap),(cell/cols)*(p.box.height()+gap))-p.box.topLeft();
                 o.placements.append({offset,p.angle,cell+1});o.placements.append({offset+p.delta,(p.angle+180)%360,cell+1});}
-            try{auto r=generate(source,o,true);if(cancelled&&cancelled()){out.cancelled=true;return;}out.options=o;out.pieces=r.pcs.size();out.pairs=cells;bestArea=width*height;}
+            try{auto r=generate(source,o,true);if(cancelled&&cancelled()){out.cancelled=true;return;}out.options=o;out.pieces=r.pcs.size();out.pairs=cells;bestArea=width*height;out.occupiedArea=width*height;}
             catch(const std::exception&){++out.rejected;}
         }
     };

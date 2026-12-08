@@ -89,6 +89,39 @@ private slots:
         o.rotation=45;QVERIFY_EXCEPTION_THROWN(estimateSize({20,10},o),std::runtime_error);o.rotation=0;
         QVERIFY_EXCEPTION_THROWN(estimateSize({0,10},o),std::runtime_error);
     }
+    void autoArraySearchesRowsColumnsAndPanelUtilization() {
+        AutoArrayOptions o;
+        QVector<PanelSize> panels{{"小",100,80},{"大",200,150}};
+        auto r=autoArrayPanelFits({20,10},o,panels);
+        QCOMPARE(r.fits.size(),2);
+        // Sorted by PCS utilization: the 200x150 panel wins. Hand-derived optimum:
+        // work 180x130, rotated PCS 10x20, 5 rows x 14 cols -> Array 176x118, one
+        // Array, 70 PCS; Array utilization = 1*176*118/(200*150).
+        QCOMPARE(r.fits[0].panel.name,QString("大"));
+        QCOMPARE(r.fits[0].totalPcs,70);QCOMPARE(r.fits[0].arrays,1);
+        QCOMPARE(r.fits[0].rows,5);QCOMPARE(r.fits[0].columns,14);QCOMPARE(r.fits[0].rotation,90);
+        QVERIFY(std::abs(r.fits[0].arrayUtilization-100.*176*118/(200*150))<1e-9);
+        QCOMPARE(r.fits[1].totalPcs,12);
+        QVERIFY(std::abs(r.fits[1].arrayUtilization-52.)<1e-9);
+        for(const auto& f:r.fits) {
+            QCOMPARE(f.totalPcs,f.arrays*f.rows*f.columns);
+            QVERIFY(f.arrayUtilization<=100+1e-9);
+            SizeEstimateOptions e;e.rows=f.rows;e.columns=f.columns;e.rotation=f.rotation;
+            QCOMPARE(f.array,estimateSize({20,10},e).set);
+        }
+        QVERIFY(r.considered>0);
+        auto tiny=autoArrayPanelFits({20,10},o,{{"微小",30,30}});
+        QCOMPARE(tiny.fits.size(),1);QCOMPARE(tiny.fits[0].arrays,0);QCOMPARE(tiny.fits[0].totalPcs,0);
+        QVERIFY_EXCEPTION_THROWN(autoArrayPanelFits({20,10},o,{}),std::runtime_error);
+        QVERIFY_EXCEPTION_THROWN(autoArrayPanelFits({0,10},o,panels),std::runtime_error);
+        o.allowRotate=false;
+        auto straight=autoArrayPanelFits({20,10},o,panels);
+        QCOMPARE(straight.fits[0].rotation,0);QCOMPARE(straight.fits[0].totalPcs,70);
+        // 14 rows x 5 cols gives Array 118x176; turned 90° inside the Panel it
+        // beats 10x7 (162x128) on Array area utilization with the same 70 PCS.
+        QCOMPARE(straight.fits[0].rows,14);QCOMPARE(straight.fits[0].columns,5);
+        QCOMPARE(straight.fits[0].arrayRotation,90);
+    }
     void actual847EighteenStaggeredPieces() {
         auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_847");if(path.isEmpty())QSKIP("real 847 input required");
         auto d=io::DxfAdapter::read(path);auto input=d.entities.values();std::sort(input.begin(),input.end(),[](const Entity& a,const Entity& b){return a.id<b.id;});

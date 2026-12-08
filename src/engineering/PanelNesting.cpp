@@ -30,7 +30,7 @@ OptimizeResult nest(const Entity& input,const Options& base,const NestSettings& 
     OptimizeResult out;QElapsedTimer timer;timer.start();
     auto stopped=[&]{if(cancelled&&cancelled()){out.cancelled=true;return true;}if(out.considered>=settings.maxChecks||timer.elapsed()>=settings.maxMilliseconds){out.truncated=true;return true;}return false;};
     // A small safety slack keeps round-off out of the requested physical gap.
-    double gap=base.minimumGap+std::max(1e-6,base.tolerance*0.05);
+    double gap=base.minimumGap+gapSlack(base.tolerance);
     QVector<int> angles=settings.quarterTurn?QVector<int>{0,90,180,270}:QVector<int>{int(geo::normalizeAngle(base.rotation)),int(geo::normalizeAngle(base.rotation+180))};
     QVector<Shape> shapes;
     for(int angle:angles){Entity e=input;e.id=0;e.sourceKey.clear();e.sourceAttributes.clear();e.widths.clear();e.constantWidth=0;
@@ -73,11 +73,11 @@ OptimizeResult nest(const Entity& input,const Options& base,const NestSettings& 
         if(list.isEmpty()||out.cancelled)return;
         if(settings.pairSeedOnly&&std::none_of(list.cbegin(),list.cend(),[](const PcsPlacement& p){return p.group>0;}))return;
         Options o=base;o.independent=true;o.placements=list;o.fitCount=false;o.bridges.clear();
-        try{auto plan=generate(input,o,false);double area=plan.arrayBounds.width()*plan.arrayBounds.height();
+        try{auto plan=generate(input,o,true);double area=plan.arrayBounds.width()*plan.arrayBounds.height();
             if(plan.pcs.size()<out.pieces||(plan.pcs.size()==out.pieces&&area>=bestArea-1e-8))return;
-            generate(input,o,true);if(cancelled&&cancelled()){out.cancelled=true;return;}
-            out.options=o;out.pieces=list.size();bestArea=area;QSet<int> groups;out.fillers=0;for(const auto& p:list){if(p.group)groups.insert(p.group);else ++out.fillers;}out.pairs=groups.size();
-        }catch(const std::exception&){++out.rejected;}
+            if(cancelled&&cancelled()){out.cancelled=true;return;}
+            out.options=o;out.pieces=list.size();bestArea=area;out.occupiedArea=area;QSet<int> groups;out.fillers=0;for(const auto& p:list){if(p.group)groups.insert(p.group);else ++out.fillers;}out.pairs=groups.size();
+        }catch(const std::exception& e){++out.rejected;if(out.firstRejection.isEmpty())out.firstRejection=QString::fromUtf8(e.what());}
     };
     if(base.independent&&base.placements.size()<=settings.maxPieces){bool permitted=true;for(const auto& p:base.placements)permitted&=angles.contains(int(geo::normalizeAngle(p.rotation)));if(permitted)publish(base.placements);}
     else if(!base.independent){
@@ -346,6 +346,7 @@ OptimizeResult nest(const Entity& input,const Options& base,const NestSettings& 
     else if(!out.pieces)out.message=QString("未找到已验证的异形方案。%1请检查 SET 尺寸、预留、净距和工艺边；不代表无解。").arg(out.truncated?"已达搜索预算。":"");
     else out.message=QString("异形套排：%1 PCS（%2 个配对组合 + %3 个单块）；校验 %4 次。%5仅直角旋转、无镜像；有限搜索非全局最优，连接筋需复核。")
         .arg(out.pieces).arg(out.pairs).arg(out.fillers).arg(out.considered).arg(out.truncated?"已达预算，未穷举。":"");
+    if(!out.pieces&&!out.firstRejection.isEmpty())out.message+="\n首个方案校验失败："+out.firstRejection;
     return out;
 }
 }

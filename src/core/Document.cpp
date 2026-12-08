@@ -6,7 +6,8 @@
 
 namespace cad {
 EntityId Document::allocateId() { return nextId_++; }
-void Document::load(Entity e) { if(!e.id)e.id=allocateId(); nextId_=std::max(nextId_,e.id+1); entities.insert(e.id,std::move(e)); }
+void Document::load(Entity e) { if(!e.id)e.id=allocateId(); nextId_=std::max(nextId_,e.id+1); entities.insert(e.id,std::move(e)); ++revision_; changeLogFull_=true; }
+QVector<EntityId> Document::takeChangeLog() { changeLogFull_=false; QVector<EntityId> ids; ids.swap(changeLog_); return ids; }
 void Document::apply(const Change& c,bool forward) {
     const auto& remove=forward?c.before:c.after;
     const auto& insert=forward?c.after:c.before;
@@ -16,6 +17,11 @@ void Document::apply(const Change& c,bool forward) {
     units=forward?c.unitsAfter:c.unitsBefore;
     deletedSources=forward?c.deletedSourcesAfter:c.deletedSourcesBefore;
     if(!layers.contains(currentLayer)) currentLayer="0";
+    // Layer/unit edits affect every cached path and index entry; entity-only
+    // edits (including undo/redo) record just the touched ids for incremental sync.
+    if(c.layersBefore!=c.layersAfter||c.unitsBefore!=c.unitsAfter)changeLogFull_=true;
+    else if(!changeLogFull_)for(const auto& e:remove)changeLog_.append(e.id);
+    if(!changeLogFull_)for(const auto& e:insert)changeLog_.append(e.id);
 }
 void Document::push(Change c) {
     if(savedCursor_>cursor_)savedCursor_=-1;
@@ -61,7 +67,8 @@ bool Document::textEditable(EntityId id) const {
 bool Document::editText(EntityId id,QString text) {
     if(!textEditable(id))return false;
     const auto e=entities.value(id);
-    auto position=e.kind==Kind::Dimension?dimension::graphics(e,units).last().points.first():e.points.value(0);
+    QPointF position=e.points.value(0);
+    if(e.kind==Kind::Dimension){auto parts=dimension::graphics(e,units);if(parts.isEmpty())return false;position=parts.last().points.first();}
     return editText(id,std::move(text),e.height,position);
 }
 bool Document::editText(EntityId id,QString text,double height,QPointF position) {
@@ -79,9 +86,10 @@ bool Document::editText(EntityId id,QString text,double height,QPointF position)
     after.height=height;
     if(after.kind==Kind::Dimension) {
         // Keep automatic positioning until the user actually moves the label.
-        auto original=dimension::graphics(before,units).last().points.first();
+        auto parts=dimension::graphics(before,units);if(parts.isEmpty())return false;
+        auto original=parts.last().points.first();
         if(position!=original){after.points.resize(4);after.points[3]=position;}
-    } else after.points[0]=position;
+    } else if(after.points.isEmpty())after.points.append(position);else after.points[0]=position;
     commit("编辑文字 / 标注",{before},{after});return true;
 }
 bool Document::moveEntities(const QSet<EntityId>& ids,QPointF delta) {

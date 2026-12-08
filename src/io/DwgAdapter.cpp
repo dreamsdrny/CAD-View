@@ -174,6 +174,8 @@ Document DwgAdapter::open(const QString& path,const QString& converter,const Dxf
         catch(const std::exception& e){if(options.cancelled&&options.cancelled())throw;if(odaError.isEmpty())throw;fail("ODA 读取失败："+odaError+"\n备用 LibreDWG 也失败："+QString::fromUtf8(e.what()));}
     }
     d.path=path;d.title=QFileInfo(path).completeBaseName();
+    // Protect the original DWG (not the converted temp DXF) so saving forces save-as.
+    d.protectedSourcePaths.append(QFileInfo(path).absoluteFilePath());
     d.warnings.prepend("已从原始 DWG 读取："+format+"；引擎："+engine+"。专有代理对象、3D 和布局可能不完整；转换后的 DXF 不保证无损保留原 DWG。建议另存为 DXF，保留原图备份。");
     if(!odaError.isEmpty())d.warnings.append("ODA 读取失败，已使用 LibreDWG 从原始 DWG 重试："+odaError);
     if(!diagnostics.isEmpty())d.warnings.append("DWG 引擎诊断："+diagnostics);

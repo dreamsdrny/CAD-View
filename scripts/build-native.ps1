@@ -16,7 +16,9 @@ $python = Join-Path $root '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $python)) { throw 'Project Python environment missing; STEP helper and integration tests require .venv.' }
 & $cmake -S $root -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$QtRoot" "-DCMAKE_CXX_COMPILER=$CompilerRoot/bin/g++.exe" "-DPython3_EXECUTABLE=$python"
 if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed.' }
-& $cmake --build $build --parallel 4
+$jobs = [int]$env:NUMBER_OF_PROCESSORS
+if ($jobs -lt 1) { $jobs = 4 }
+& $cmake --build $build --parallel $jobs
 if ($LASTEXITCODE -ne 0) { throw 'C++ build failed.' }
 # Deploy the Qt runtime and DWG helper before tests: some fixtures spawn helper
 # executables with an isolated PATH, so they need the DLLs next to the binaries.

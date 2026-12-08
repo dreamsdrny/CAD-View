@@ -16,7 +16,8 @@ bool placeCoupons(const Material& m,Layout& layout){
     validCoupon(m.coupon);layout.coupons.clear();if(!m.coupon.enabled)return true;auto work=workArea(m);const auto& c=m.coupon;
     // Coupons may not sit inside a through-break band.
     QVector<QRectF> blockers;for(const auto& p:layout.placements)blockers.append(p.box);
-    try{for(const auto& line:findBreaks(m,layout))blockers.append(line.horizontal?QRectF(work.left(),line.coordinate-m.breaks.width/2,work.width(),m.breaks.width):QRectF(line.coordinate-m.breaks.width/2,work.top(),m.breaks.width,work.height()));}catch(const std::exception&){}
+    try{for(const auto& line:findBreaks(m,layout))blockers.append(line.horizontal?QRectF(work.left(),line.coordinate-m.breaks.width/2,work.width(),m.breaks.width):QRectF(line.coordinate-m.breaks.width/2,work.top(),m.breaks.width,work.height()));}
+    catch(const std::exception& e){layout.warning=QString("中裁预检失败（阻抗条暂按无中裁带放置，方案随后会被中裁校验过滤）：%1").arg(QString::fromUtf8(e.what()));}
     qint64 comparisons=0;
     for(int n=0;n<c.count;++n){bool placed=false;
         for(int orientation=0;orientation<(c.allowRotate?2:1)&&!placed;++orientation){double w=orientation?c.height:c.width,h=orientation?c.width:c.height;
@@ -27,7 +28,7 @@ bool placeCoupons(const Material& m,Layout& layout){
             for(const auto& b:layout.coupons)contacts(b);
             auto unique=[](QVector<double>& v){std::sort(v.begin(),v.end());v.erase(std::unique(v.begin(),v.end()),v.end());};unique(xs);unique(ys);
             int checks=0;for(double y:ys){for(double x:xs){if(++checks>100000)break;QRectF b(x,y,w,h);if(!work.adjusted(-1e-6,-1e-6,1e-6,1e-6).contains(b))continue;bool clear=true;
-                for(const auto& p:blockers){if(++comparisons>2000000){layout.coupons.clear();return false;}if(!separated(b,p,c.clearance)){clear=false;break;}}
+                for(const auto& p:blockers){if(++comparisons>2000000){layout.coupons.clear();layout.truncated=true;layout.warning="阻抗条放置比较超过 200 万次预算，搜索中止；不代表几何上放不下。";return false;}if(!separated(b,p,c.clearance)){clear=false;break;}}
                 if(!clear)continue;
                 for(const auto& other:layout.coupons)if(!separated(b,other,c.clearance)){clear=false;break;}
                 if(clear){layout.coupons.append(b);placed=true;break;}}

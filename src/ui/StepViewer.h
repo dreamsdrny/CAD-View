@@ -50,6 +50,8 @@ private:
     QPointF pressed_;
     bool viewDirty_=true;
     bool initialFit_=true;
+    // Interactive rotation decimates the mesh (LOD); release restores full quality.
+    bool interacting_=false;
     QPointF last_,pan_;
     double yaw_=45,pitch_=-30,zoom_=1;
 };

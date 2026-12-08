@@ -14,6 +14,9 @@ public:
     void setUnitNote(QString text);
     void addRecord(QString text, const QVector<EntityId>& ids);
     void clearRecords();
+    // Write the full measurement history as UTF-8 CSV (time, content, entity ids).
+    // Returns false and sets *error when the file cannot be written atomically.
+    bool exportRecords(const QString& path, QString* error=nullptr) const;
 signals:
     void recordActivated(QVector<EntityId> ids);
 private:

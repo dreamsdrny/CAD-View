@@ -1,4 +1,5 @@
 #include "Analysis.h"
+#include "core/Measure.h"
 #include "core/SpatialIndex.h"
 #include <algorithm>
 #include <cmath>
@@ -19,20 +20,11 @@ static bool insideOutline(QPointF p,const QVector<QPointF>& polygon) {
     return geo::inside(p,polygon);
 }
 double boundaryGap(const Entity& a,const Entity& b) {
-    if(a.kind==Kind::Circle&&b.kind==Kind::Circle&&a.points.size()>=1&&b.points.size()>=1){double d=geo::length(a.points[0],b.points[0]);return std::max({0.,d-a.radius-b.radius,std::abs(a.radius-b.radius)-d});}
-    if((a.kind==Kind::Circle&&a.points.size()>=1)||(b.kind==Kind::Circle&&b.points.size()>=1)) {
-        const auto& circle=a.kind==Kind::Circle?a:b;const auto& other=a.kind==Kind::Circle?b:a;
-        geo::TessellationStatus status;auto pts=other.outline(0.005,&status);if(status.budgetExceeded)throw std::runtime_error(("曲线离散超过预算，实际最大弦高误差："+value(status.maxError,9)).toUtf8().constData());double low=std::numeric_limits<double>::infinity(),high=0;
-        for(auto p:pts)high=std::max(high,geo::length(p,circle.points[0]));
-        for(qsizetype i=1;i<pts.size();++i)low=std::min(low,geo::length(circle.points[0],geo::project(circle.points[0],pts[i-1],pts[i])));
-        if(low<=circle.radius&&circle.radius<=high)return 0;
-        return low>circle.radius?low-circle.radius:circle.radius-high;
-    }
-    geo::TessellationStatus sa,sb;auto pa=a.outline(0.005,&sa),pb=b.outline(0.005,&sb);if(sa.budgetExceeded||sb.budgetExceeded)throw std::runtime_error(("曲线离散超过预算，实际最大弦高误差："+value(std::max(sa.maxError,sb.maxError),9)).toUtf8().constData());double minimum=std::numeric_limits<double>::infinity();
-    if(pa.size()>1&&pb.size()>1&&qint64(pa.size()-1)*qint64(pb.size()-1)>10000000)throw std::runtime_error("间距检查超过几何比较预算，请缩小范围或简化轮廓。");
-    for(qsizetype i=1;i<pa.size();++i)for(qsizetype j=1;j<pb.size();++j) {
-        minimum=std::min(minimum,geo::segmentGap(pa[i-1],pa[i],pb[j-1],pb[j]));if(minimum<geo::epsilon)return 0;
-    }return minimum;
+    // Unified with panelization verification: analytic arc/segment distances with
+    // conservative trace-width correction. The previous inscribed-chord polyline
+    // distance overstated clearances (up to ~2x sagitta) and ignored copper width.
+    if(auto g=measure::gap(a,b))return g->edgeDistance;
+    throw std::runtime_error("间距计算超过几何预算或对象不可测量，请缩小范围或简化轮廓。");
 }
 double clearance(const Entity& a,const Entity& b) {
     if(a.points.isEmpty()||b.points.isEmpty())return 0;

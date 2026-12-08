@@ -29,6 +29,11 @@ public:
     QString directory() const { return directory_; }
     QVector<RecoveryEntry> available() const;
     Document restore(const RecoveryEntry& entry) const;
+    // Split restore for background use: prepareRestore validates the path and
+    // session lock on the GUI thread (fast); readSnapshot does the heavy read /
+    // SHA-256 / DXF parse and is safe to run in a worker thread.
+    QString prepareRestore(const RecoveryEntry& entry) const;
+    static Document readSnapshot(const QString& canonicalPath);
     bool discard(const RecoveryEntry& entry, QString* error=nullptr) const;
 signals:
     void snapshotSaved(QString id);

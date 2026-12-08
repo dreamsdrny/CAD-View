@@ -26,7 +26,7 @@ OptimizeResult alternatingRows(const Entity& input,const Options& base,const Nes
     if(work.width()<=0||work.height()<=0)fail("四边预留占满 SET 工作区。");
     OptimizeResult out;QElapsedTimer timer;timer.start();
     auto stop=[&]{if(cancelled&&cancelled()){out.cancelled=true;return true;}if(out.considered>=settings.maxChecks||timer.elapsed()>=settings.maxMilliseconds){out.truncated=true;return true;}return false;};
-    const double gap=base.minimumGap+std::max(0.00001,base.tolerance*0.05);
+    const double gap=base.minimumGap+gapSlack(base.tolerance);
     auto shape=[&](int angle){Entity e=input;e.id=0;e.sourceKey.clear();e.sourceAttributes.clear();e.widths.clear();e.constantWidth=0;
         if(base.mirrorX)e.mirror({0,0},{0,1});
         if(base.mirrorY)e.mirror({0,0},{1,0});
@@ -57,7 +57,9 @@ OptimizeResult alternatingRows(const Entity& input,const Options& base,const Nes
         for(int i=1;i<=96&&!stop();++i){double x=upper*i/96.;if(clear(a,moved(b,{x,0}))){upper=x;found=true;break;}last=x;}
         if(!found)return std::numeric_limits<double>::infinity();
         for(int i=0;i<18&&!stop();++i){double mid=(last+upper)/2;if(clear(a,moved(b,{mid,0})))upper=mid;else last=mid;}
-        return upper+std::max(0.00001,base.tolerance*0.05);
+        // clear() already requires minimumGap + gapSlack, so the found contact
+        // pitch carries the safety slack once; adding it here double-counted it.
+        return upper;
     };
     QVector<int> angles=settings.quarterTurn?QVector<int>{0,90,180,270}:QVector<int>{int(geo::normalizeAngle(base.rotation)),int(geo::normalizeAngle(base.rotation+180))};
     double bestArea=std::numeric_limits<double>::infinity(),bestStagger=-1;
@@ -85,7 +87,7 @@ OptimizeResult alternatingRows(const Entity& input,const Options& base,const Nes
         // Optional spacing target helps reserve room for an offset / routing
         // channel. Search it separately: increasing displacement is not assumed
         // to make concave outlines monotonically feasible.
-        if(arrayClearance>base.minimumGap){searchGap=arrayClearance+std::max(0.00001,base.tolerance*0.05);
+        if(arrayClearance>base.minimumGap){searchGap=arrayClearance+gapSlack(base.tolerance);
             double expandedAb=contact(rowA,rowB,w),expandedBa=contact(rowB,rowA,w);searchGap=gap;
             if(std::isfinite(expandedAb)&&std::isfinite(expandedBa)){ab=expandedAb;ba=expandedBa;}}
         double period=ab+ba;
@@ -133,7 +135,7 @@ OptimizeResult alternatingRows(const Entity& input,const Options& base,const Nes
                         else better=occupied<bestArea-1e-8;
                     }
                     if(!better)continue;
-                    generate(input,o,true);if(stop())break;out.options=o;out.pieces=r.pcs.size();out.fillers=out.pieces;bestArea=occupied;bestStagger=std::abs(shift);
+                    generate(input,o,true);if(stop())break;out.options=o;out.pieces=r.pcs.size();out.fillers=out.pieces;bestArea=occupied;out.occupiedArea=occupied;bestStagger=std::abs(shift);
                 }catch(const std::exception&){++out.rejected;}
             }
         }

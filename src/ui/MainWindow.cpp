@@ -63,6 +63,7 @@ QString applicationStyle() {return branding::AppBrand::styleSheet();}
 namespace {
 struct OpenResult {Document document;QString error;QByteArray sourceHash;};
 struct SaveResult {QString error;QByteArray fileHash;bool writtenButUnverified=false;};
+struct RestoreResult {Document document;QString error;};
 struct AnalysisResult {QVector<engineering::Finding> findings;QString error;double maxCurveError=0;bool precisionReported=false;};
 QByteArray fileHash(const QString& path) {
     QFile file(path);if(!file.open(QIODevice::ReadOnly))return {};
@@ -104,6 +105,7 @@ void keepWindowOnScreen(QWidget* window) {
 }
 }
 MainWindow::MainWindow(bool demo,QString recoveryDirectory) {
+    recoveryCleanTimer_.start();
     recovery_=new RecoveryManager(std::move(recoveryDirectory),this);recovery_->setObjectName("recoveryManager");
     setWindowIcon(branding::AppBrand::icon());setMinimumSize(640,480);resize(compactWindowSize());buildUi();
     if(!QStandardPaths::isTestModeEnabled()) {
@@ -111,7 +113,10 @@ MainWindow::MainWindow(bool demo,QString recoveryDirectory) {
         if(!saved.isEmpty())restoreGeometry(saved);
         keepWindowOnScreen(this);
     }
-    connect(recovery_,&RecoveryManager::failure,this,&MainWindow::log);
+    connect(recovery_,&RecoveryManager::failure,this,[this](QString text){log(text);
+        // A failed snapshot means auto-recovery is silently impaired; tell the user
+        // once per session instead of burying it in the console.
+        if(!recoveryFailureWarned_){recoveryFailureWarned_=true;QMessageBox::warning(this,"自动恢复可能失效","恢复快照写入失败：\n"+text+"\n\n自动恢复可能无法保护未保存的修改，请及时手动保存（Ctrl+S）。后续失败仅记录到控制台。");}});
     addDocument(demo?Document::demo():Document{});
     log("CAD · Qiao / C++ / Qt 6 · 滚轮缩放 / 中键平移 / F3 捕捉 / F8 正交");
     log("视图：方向键移动图纸（Shift 加速 / Ctrl 微调），+ / - 缩放，Home 显示全部；命令栏输入时方向键仍用于移动光标。");
@@ -161,6 +166,11 @@ void MainWindow::buildUi() {
         log(count?QString("已请求显示 %1 个 STEP 三维预览窗口；二维画布不会显示 STEP 模型。").arg(count):QString("没有已打开的 STEP 预览窗口，请重新打开 .stp / .step 文件。"));
     });showStep->setObjectName("showStepPreviewsAction");view->addAction(showStep);
     view->addAction(action("居中选中对象",[this]{canvas()->centerOnSelection();canvas()->setFocus();}));
+    view->addAction(action("缩放至选中对象",[this]{canvas()->zoomToSelection();canvas()->setFocus();}));
+    view->addAction(action("回到上一视图",[this]{canvas()->zoomPrevious();canvas()->setFocus();},"Ctrl+Shift+Z"));
+    auto* loupeAction=new QAction("放大镜（画布按住 M）",this);loupeAction->setCheckable(true);loupeAction->setObjectName("loupeAction");
+    connect(loupeAction,&QAction::toggled,this,[this](bool on){canvas()->setLoupe(on);canvas()->setFocus();if(on)log("放大镜已开启（3×）；移动鼠标查看局部，关闭本菜单项或松开 M 退出。");});
+    view->addAction(loupeAction);
     view->addAction(action("框选缩放",[this]{canvas()->setTool(Tool::Zoom);}));
     auto* navigation=view->addMenu("平移与缩放");
     auto panAction=[&](QString text,QPointF delta){navigation->addAction(action(text,[this,delta]{canvas()->panByPixels(delta);canvas()->setFocus();}));};
@@ -190,7 +200,7 @@ void MainWindow::buildUi() {
     drawing->addSeparator();drawing->addAction(editTextAction_);
     drawing->addAction(erase);
     drawing->addAction(panelAction);
-    for(auto t:{Tool::Horizontal,Tool::Vertical,Tool::Continuous,Tool::Coordinate})measure->addAction(action(CadCanvas::toolName(t),[this,t]{canvas()->setTool(t);}));
+    for(auto t:{Tool::Horizontal,Tool::Vertical,Tool::Continuous,Tool::Coordinate,Tool::PointGap,Tool::Radius,Tool::LineAngle})measure->addAction(action(CadCanvas::toolName(t),[this,t]{canvas()->setTool(t);canvas()->setFocus();}));
     measure->addAction(action("对象面积 / 半径 / 周长",[this]{for(const auto& e:canvas()->document->selected(canvas()->selection)){QStringList text;for(auto [k,v]:e.properties(*canvas()->document))text.append(k+": "+v);log(text.join(" · "));}}));
     auto dock=[&](QString title,QWidget* widget,Qt::DockWidgetArea area){auto* d=new QDockWidget(title,this);d->setObjectName(title);d->setWidget(widget);addDockWidget(area,d);view->addAction(d->toggleViewAction());return d;};
     auto* propsWidget=new QWidget;auto* propsLayout=new QVBoxLayout(propsWidget);properties_=new QTableWidget(0,2);properties_->setHorizontalHeaderLabels({"属性","数值"});properties_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);properties_->verticalHeader()->hide();properties_->setEditTriggers(QAbstractItemView::NoEditTriggers);propsLayout->addWidget(properties_);
@@ -225,7 +235,8 @@ void MainWindow::buildUi() {
 void MainWindow::addDocument(Document document,QString recoveredFrom) {
     auto* c=new CadCanvas(std::make_shared<Document>(std::move(document)));connect(c,&CadCanvas::documentChanged,this,[this]{results_->clear();refresh();});
     recoveryIds_.insert(c,recovery_->track(c->document,std::move(recoveredFrom)));
-    if(!c->document->path.isEmpty())fileHashes_.insert(c,fileHash(c->document->path));
+    // No GUI-thread hashing here: openPath already computed sourceHash in its
+    // worker and inserts it right after addDocument; other callers have no path.
     connect(c,&CadCanvas::selectionChanged,this,[this,c]{if(c!=canvas())return;refreshProperties();
         if(c->selection.size()==1&&c->document->textEditable(*c->selection.begin()))
             if(auto* propertiesDock=findChild<QDockWidget*>("对象属性"))propertiesDock->raise();
@@ -253,7 +264,9 @@ void MainWindow::refreshProperties() {
 }
 void MainWindow::refresh() {
     if(!canvas())return;
-    recovery_->cleanSavedDocuments();
+    // Disk IO throttled: cleaning snapshots on every refresh (each edit / job /
+    // tab switch) scanned the recovery directory constantly. Saves clean explicitly.
+    if(recoveryCleanTimer_.elapsed()>5000){recoveryCleanTimer_.restart();recovery_->cleanSavedDocuments();}
     auto& d=*canvas()->document;refreshing_=true;
     for(int i=0;i<tabs_->count();++i){auto* c=qobject_cast<CadCanvas*>(tabs_->widget(i));tabs_->setTabText(i,c->document->title+(c->document->modified()?" *":""));}
     setWindowTitle(branding::AppBrand::name()+" — "+d.title+(d.modified()?" *":""));count_->setText(QString("模型空间 | %1 对象 | %2 | 后台任务 %3    ").arg(d.entities.size()).arg(d.unitName()).arg(activeJobs_));
@@ -273,7 +286,7 @@ void MainWindow::log(QString text){
 }
 void MainWindow::error(QString text){log(text);QMessageBox::warning(this,"操作未完成",text);}
 void MainWindow::beginJob(CadCanvas* c,QString text){++activeJobs_;if(c)++jobsByCanvas_[c];log(text);refresh();}
-void MainWindow::endJob(CadCanvas* c){--activeJobs_;if(c&&--jobsByCanvas_[c]<=0)jobsByCanvas_.remove(c);refresh();}
+void MainWindow::endJob(CadCanvas* c){--activeJobs_;if(c){auto it=jobsByCanvas_.find(c);if(it!=jobsByCanvas_.end()&&--it.value()<=0)jobsByCanvas_.erase(it);}refresh();}
 void MainWindow::openPath(QString path) {
     io::FormatInfo format;
     try{format=io::detectDrawingFormat(path);}
@@ -341,24 +354,39 @@ void MainWindow::saveFile(bool saveAs,std::function<void(bool)> completion) {
     try{io::protectSources(*c->document,path);}catch(const std::exception& e){error(exceptionText(e));if(completion)completion(false);return;}
     for(int i=0;i<tabs_->count();++i){auto* other=qobject_cast<CadCanvas*>(tabs_->widget(i));if(other&&other!=c&&io::sameFile(other->document->path,path)){error("该文件已在另一个标签打开，禁止覆盖；请选择新文件名。");if(completion)completion(false);return;}}
     for(const auto& saving:savingPaths_)if(io::sameFile(saving,path)){error("该文件正在由另一个标签保存，请等待完成。");if(completion)completion(false);return;}
+    {
+        // Symmetric with openPath's savingPaths_ guard: never write a file that a
+        // background open is still reading (two workers on the same path).
+        auto targetKey=QFileInfo(path).canonicalFilePath();if(targetKey.isEmpty())targetKey=QFileInfo(path).absoluteFilePath();
+#ifdef Q_OS_WIN
+        targetKey=targetKey.toCaseFolded();
+#endif
+        if(openingPaths_.contains(targetKey)){error("该文件正在后台打开，请等待读取完成后再保存。");if(completion)completion(false);return;}
+    }
     QByteArray expectedSourceHash;
     if(io::sameFile(c->document->path,path)&&QFileInfo::exists(path)){
-        auto expected=fileHashes_.value(c),actual=fileHash(path);
-        if(expected.isEmpty()||actual.isEmpty()||expected!=actual){error("磁盘文件已变化、不可读取或缺少原始校验值；为保护外部修改，请另存为新文件。");if(completion)completion(false);return;}
+        auto expected=fileHashes_.value(c);
+        // The disk hash is verified inside the save worker (before write and before
+        // commit); hashing here too blocked the GUI thread on large files.
+        if(expected.isEmpty()){error("缺少原始校验值；为保护外部修改，请另存为新文件。");if(completion)completion(false);return;}
         expectedSourceHash=expected;
     }
     // Value snapshot is implicitly shared by Qt; GUI remains editable during save.
     Document snapshot=*c->document;auto converter=settings_.value("converter").toString();QPointer<CadCanvas> guarded(c);savingPaths_.insert(c,path);beginJob(c,"后台保存："+path);
-    // Compare revisions instead of deep-comparing every entity after the write.
-    // The snapshot is a cheap value copy; revision() is O(1) and changes on any
-    // documented edit, so it reliably detects concurrent modification.
+    // revision() is O(1) and bumps on every documented edit (commit/push, undo/redo,
+    // load()). Direct public-field writes remain possible via the developer API, so
+    // a matching revision still triggers a defensive deep comparison below.
     quint64 savedRevision=snapshot.revision();
     auto* watcher=new QFutureWatcher<SaveResult>(this);connect(watcher,&QFutureWatcher<SaveResult>::finished,this,[this,watcher,guarded,path,snapshot,savedRevision,completion]{
         auto r=watcher->result();savingPaths_.remove(guarded);endJob(guarded);bool ok=r.error.isEmpty();if(!ok){if(r.writtenButUnverified&&guarded){guarded->document->path=path;fileHashes_.insert(guarded,{});refresh();}error(r.error);}else if(guarded){guarded->document->path=path;guarded->document->title=QFileInfo(path).completeBaseName();
             fileHashes_.insert(guarded,r.fileHash);const auto& current=*guarded->document;
-            // Public model fields can change outside commit(); do not mark a
-            // newer in-memory state saved solely because its revision matches.
-            if(current.revision()==savedRevision&&current.entities==snapshot.entities&&current.layers==snapshot.layers&&current.units==snapshot.units&&current.deletedSources==snapshot.deletedSources&&current.sourceDxf==snapshot.sourceDxf&&current.sourceLayers==snapshot.sourceLayers&&current.baseline==snapshot.baseline&&current.importedKeys==snapshot.importedKeys)guarded->document->markSaved();
+            // revision() detects every commit/undo/load edit in O(1); when it differs,
+            // the deep comparison is skipped entirely. When it still matches, a defensive
+            // deep comparison catches direct public-field writes (developer API contract:
+            // content may change outside commit(); see backgroundSaveDetectsDirectModelChange).
+            bool unchanged=current.revision()==savedRevision;
+            if(unchanged)unchanged=current.entities==snapshot.entities&&current.layers==snapshot.layers&&current.units==snapshot.units&&current.deletedSources==snapshot.deletedSources&&current.sourceDxf==snapshot.sourceDxf&&current.sourceLayers==snapshot.sourceLayers&&current.baseline==snapshot.baseline&&current.importedKeys==snapshot.importedKeys;
+            if(unchanged){guarded->document->markSaved();recovery_->cleanSavedDocuments();}
             refresh();log("已保存："+path);}if(completion)completion(ok);watcher->deleteLater();});
     watcher->setFuture(QtConcurrent::run([snapshot,path,converter,expectedSourceHash]{SaveResult r;try{auto check=[&]{if(!expectedSourceHash.isEmpty()&&fileHash(path)!=expectedSourceHash)throw std::runtime_error("磁盘文件在保存期间发生变化，请另存为新文件。");};check();io::DwgAdapter::save(snapshot,path,converter,check);r.fileHash=fileHash(path);if(r.fileHash.isEmpty()){r.writtenButUnverified=true;r.error="文件已写入，但无法读取保存后的校验值；文档保持未保存，请核对后另存。";}}catch(const std::exception& e){r.error=exceptionText(e);}return r;}));
 }
@@ -367,7 +395,14 @@ bool MainWindow::confirmDiscard(CadCanvas* c,bool closingWindow) {
     tabs_->setCurrentWidget(c);
     auto answer=QMessageBox::question(this,"保存修改","是否保存“"+c->document->title+"”？",QMessageBox::Save|QMessageBox::Discard|QMessageBox::Cancel);
     if(answer==QMessageBox::Save){QPointer<CadCanvas> guarded(c);saveFile(false,[this,guarded,closingWindow](bool saved){
-        if(saved&&guarded&&!guarded->document->modified()){if(closingWindow)QTimer::singleShot(0,this,&QWidget::close);else closeTab(tabs_->indexOf(guarded));}
+        if(!saved||!guarded)return;
+        if(!guarded->document->modified()){if(closingWindow)QTimer::singleShot(0,this,&QWidget::close);else closeTab(tabs_->indexOf(guarded));}
+        else{
+            // Editing continued during the background save: the window must not
+            // silently stay open with no explanation (the old missing else branch).
+            log("保存完成，但保存期间文档又有新修改；窗口保持打开，请再次保存后关闭。");
+            QMessageBox::information(this,"窗口保持打开","保存完成，但保存期间文档又有新修改。\n窗口保持打开；请再次保存后关闭。");
+        }
         });return false;}return answer==QMessageBox::Discard;
 }
 void MainWindow::closeTab(int index){auto* c=qobject_cast<CadCanvas*>(tabs_->widget(index));if(!c)return;if(jobsByCanvas_.value(c)>0){log("请等待该文档的后台任务完成再关闭。");return;}if(!confirmDiscard(c))return;recovery_->forget(recoveryIds_.take(c));fileHashes_.remove(c);tabs_->removeTab(index);c->deleteLater();if(tabs_->count()==0)addDocument(Document{});}
@@ -393,12 +428,14 @@ void MainWindow::deleteLayer(){int row=layers_->currentRow();if(row<0)return;aut
 void MainWindow::exportPdf(){auto path=QFileDialog::getSaveFileName(this,"导出 PDF",canvas()->document->title+".pdf","PDF (*.pdf)");if(path.isEmpty())return;if(!path.endsWith(".pdf",Qt::CaseInsensitive))path+=".pdf";
     try{for(int i=0;i<tabs_->count();++i){auto* open=qobject_cast<CadCanvas*>(tabs_->widget(i));if(!open)continue;io::protectSources(*open->document,path);if(io::sameFile(open->document->path,path))throw std::runtime_error("禁止将 PDF 覆盖已打开的源图纸。");}}catch(const std::exception& e){error(exceptionText(e));return;}
     QSaveFile file(path);file.setDirectWriteFallback(false);if(!file.open(QIODevice::WriteOnly)){error("无法创建 PDF："+file.errorString());return;}
+    QStringList renderWarnings;
     try {
         QPdfWriter writer(&file);writer.setPageSize(QPageSize(QPageSize::A4));writer.setResolution(300);QPainter painter(&writer);
         if(!painter.isActive()){file.cancelWriting();error("无法创建 PDF。");return;}
-        canvas()->renderDocument(painter,QRectF(0,0,writer.width(),writer.height()));painter.end();
+        canvas()->renderDocument(painter,QRectF(0,0,writer.width(),writer.height()),false,&renderWarnings);painter.end();
     }catch(const std::exception& e){file.cancelWriting();error(exceptionText(e));return;}
     if(!file.commit()){error("PDF 原子保存失败："+file.errorString());return;}
+    for(const auto& warning:renderWarnings)log(warning);
     log("已导出 PDF（适合页面，非指定工程比例）："+path);}
 void MainWindow::panelize() {
     auto* c=canvas();
@@ -439,7 +476,8 @@ void MainWindow::editText() {
     QDialog dialog(this);dialog.setObjectName("textEditDialog");dialog.setWindowTitle(external?"编辑标注文字 / 公差":"编辑文字 / 标注");QFormLayout form(&dialog);
     auto* input=new QLineEdit(external?original.dimensionTextOverride:original.text);input->setObjectName("textOverrideInput");input->setMinimumWidth(360);form.addRow("文字内容",input);
     auto* height=number(original.height,0.000001,1e6);height->setObjectName("textHeightInput");form.addRow("文字高度（图纸单位）",height);double initialHeight=height->value();
-    auto position=original.kind==Kind::Dimension?dimension::graphics(original,c->document->units).last().points.first():original.points.first();
+    QPointF position=original.points.value(0);
+    if(original.kind==Kind::Dimension){auto parts=dimension::graphics(original,c->document->units);if(parts.isEmpty()){error("标注数据不完整，无法编辑文字位置。");return;}position=parts.last().points.first();}
     auto* x=number(position.x());x->setObjectName("textPositionX");auto* y=number(position.y());y->setObjectName("textPositionY");
     double initialX=x->value(),initialY=y->value();
     form.addRow("文字位置 X",x);form.addRow("文字位置 Y",y);
@@ -524,16 +562,38 @@ void MainWindow::showRecoveryDialog(bool startup) {
     auto update=[=]{bool selected=!list->selectedItems().isEmpty();restore->setEnabled(selected);discard->setEnabled(selected);};
     connect(list,&QListWidget::itemSelectionChanged,&dialog,update);update();connect(later,&QPushButton::clicked,&dialog,&QDialog::reject);
     connect(restore,&QPushButton::clicked,&dialog,[&]{
+        // Heavy read / SHA-256 / parse runs in a worker: a 256 MiB snapshot must
+        // not freeze the GUI. Path + session-lock validation stays here (fast).
+        auto pending=std::make_shared<int>(0);
         for(auto* item:list->selectedItems()) {
             auto path=item->data(Qt::UserRole).toString();auto it=std::find_if(entries.cbegin(),entries.cend(),[&](const auto& entry){return entry.filePath==path;});
             if(it==entries.cend())continue;
-            try {
-                auto document=recovery_->restore(*it);auto original=it->originalPath;addDocument(std::move(document),path);canvas()->setProperty("recoveredFrom",path);
-                log("已恢复副本："+it->title+"；原文件："+(original.isEmpty()?"未命名":original)+"。请另存为，恢复前的撤销历史不保留。");
-                delete item;
-            } catch(const std::exception& e) {log(exceptionText(e));QMessageBox::warning(&dialog,"恢复未完成",exceptionText(e));}
+            QString canonical;
+            try{canonical=recovery_->prepareRestore(*it);}catch(const std::exception& e){log(exceptionText(e));QMessageBox::warning(&dialog,"恢复未完成",exceptionText(e));continue;}
+            auto original=it->originalPath;auto title=it->title;
+            item->setFlags(Qt::NoItemFlags); // prevent a second restore of the same entry
+            ++(*pending);
+            auto cancelled=std::make_shared<std::atomic_bool>(false);
+            auto* progress=new QProgressDialog("正在恢复快照…","取消",0,0,&dialog);progress->setWindowModality(Qt::WindowModal);progress->setMinimumDuration(0);progress->show();
+            connect(progress,&QProgressDialog::canceled,&dialog,[cancelled]{cancelled->store(true);});
+            auto* watcher=new QFutureWatcher<RestoreResult>(&dialog);
+            connect(watcher,&QFutureWatcher<RestoreResult>::finished,&dialog,[this,watcher,progress,cancelled,item,path,original,title,pending,list,&dialog]{
+                progress->deleteLater();auto r=watcher->result();watcher->deleteLater();--(*pending);
+                if(cancelled->load()){log("恢复已取消；快照保留。");item->setFlags(Qt::ItemIsSelectable|Qt::ItemIsEnabled);}
+                else if(!r.error.isEmpty()){log(r.error);QMessageBox::warning(&dialog,"恢复未完成",r.error);item->setFlags(Qt::ItemIsSelectable|Qt::ItemIsEnabled);}
+                else{
+                    addDocument(std::move(r.document),path);canvas()->setProperty("recoveredFrom",path);
+                    // The restored copy must get its own durable snapshot before the
+                    // old one is discarded; trigger it now that tracking exists.
+                    recovery_->captureNow();
+                    log("已恢复副本："+title+"；原文件："+(original.isEmpty()?"未命名":original)+"。请另存为，恢复前的撤销历史不保留。");
+                    delete list->takeItem(list->row(item));
+                }
+                if(*pending==0&&list->count()==0)dialog.accept();
+            });
+            watcher->setFuture(QtConcurrent::run([canonical,cancelled]{RestoreResult r;try{r.document=RecoveryManager::readSnapshot(canonical);}catch(const std::exception& e){r.error=QString::fromUtf8(e.what());}return r;}));
         }
-        recovery_->captureNow();if(list->count()==0)dialog.accept();
+        recovery_->captureNow();if(*pending==0&&list->count()==0)dialog.accept();
     });
     connect(discard,&QPushButton::clicked,&dialog,[&]{
         if(QMessageBox::question(&dialog,"丢弃恢复快照","确定永久删除选中的恢复快照？原图不会被删除。",QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
@@ -579,9 +639,11 @@ void MainWindow::runAnalysis(QString op) {
     if(op=="间距"||op=="工艺边"){first=QInputDialog::getDouble(this,op,"最小要求 ("+c->document->unitName()+")",op=="间距"?0.2:3,0.000001,1e6,4,&ok);if(!ok)return;}
     if(op=="焊盘"){first=QInputDialog::getDouble(this,op,"最小宽度",1,0.000001,1e6,4,&ok);if(!ok)return;second=QInputDialog::getDouble(this,op,"最小高度",1,0.000001,1e6,4,&ok);if(!ok)return;}
     if(op=="工艺边"){scope.clear();for(const auto& e:c->document->entities)if(c->document->layers.value(e.layer).visible&&e.id!=board->id)scope.append(e);}
-    Document snapshot=*c->document;QString unit=snapshot.unitName();QPointer<CadCanvas> guarded(c);beginJob(c,"后台执行 "+op+"分析…");auto* watcher=new QFutureWatcher<AnalysisResult>(this);
-    connect(watcher,&QFutureWatcher<AnalysisResult>::finished,this,[this,watcher,guarded,snapshot]{auto r=watcher->result();endJob(guarded);
-        if(!r.error.isEmpty()){results_->clear();error(r.error);}else if(guarded==canvas()&&guarded->document->entities==snapshot.entities&&guarded->document->layers==snapshot.layers&&guarded->document->units==snapshot.units){results_->clear();for(const auto& f:r.findings){auto* item=new QListWidgetItem(f.description,results_);QVariantList ids;for(auto id:f.ids)ids.append(QVariant::fromValue<qulonglong>(id));item->setData(Qt::UserRole,ids);}if(r.findings.isEmpty())results_->addItem("未发现违反当前规则的对象 / 无匹配对象");QString message=QString("检查完成：%1 条结果。").arg(r.findings.size());if(r.precisionReported)message+=QString(" 曲线离散最大误差上界 %1 图形单位。").arg(value(r.maxCurveError,9));log(message+"单击结果定位。");}
+    Document snapshot=*c->document;QString unit=snapshot.unitName();quint64 snapshotRevision=snapshot.revision();QPointer<CadCanvas> guarded(c);beginJob(c,"后台执行 "+op+"分析…");auto* watcher=new QFutureWatcher<AnalysisResult>(this);
+    connect(watcher,&QFutureWatcher<AnalysisResult>::finished,this,[this,watcher,guarded,snapshot,snapshotRevision]{auto r=watcher->result();endJob(guarded);
+        bool unchanged=guarded==canvas()&&guarded->document->revision()==snapshotRevision;
+        if(unchanged)unchanged=guarded->document->entities==snapshot.entities&&guarded->document->layers==snapshot.layers&&guarded->document->units==snapshot.units;
+        if(!r.error.isEmpty()){results_->clear();error(r.error);}else if(unchanged){results_->clear();for(const auto& f:r.findings){auto* item=new QListWidgetItem(f.description,results_);QVariantList ids;for(auto id:f.ids)ids.append(QVariant::fromValue<qulonglong>(id));item->setData(Qt::UserRole,ids);}if(r.findings.isEmpty())results_->addItem("未发现违反当前规则的对象 / 无匹配对象");QString message=QString("检查完成：%1 条结果。").arg(r.findings.size());if(r.precisionReported)message+=QString(" 曲线离散最大误差上界 %1 图形单位。").arg(value(r.maxCurveError,9));log(message+"单击结果定位。");}
         else log("检查期间文档或当前标签已变化，结果已忽略；请重新检查。");
         watcher->deleteLater();});
     watcher->setFuture(QtConcurrent::run([op,scope,board,first,second,unit]{AnalysisResult r;try{if(op=="板框"||op=="间距"||op=="焊盘"||op=="工艺边"){r.precisionReported=true;auto inspect=[&](const Entity& e){geo::TessellationStatus status;e.outline(0.005,&status);r.maxCurveError=std::max(r.maxCurveError,status.maxError);if(status.budgetExceeded)throw std::runtime_error(("曲线离散超过预算，实际误差上界："+value(status.maxError,9)).toUtf8().constData());};for(const auto& e:scope)inspect(e);if(board)inspect(*board);}
@@ -593,7 +655,10 @@ void MainWindow::executeCommand(QString text) {
     if(cmd=="PANEL"||cmd=="PANELARRAY"){panelize();return;}
     if(cmd=="FPCPLAN"||cmd=="MATERIAL"){panelize();return;}
     if(cmd=="DDEDIT"||cmd=="TEXTEDIT"||cmd=="DIMEDIT"){editText();return;}
-    QMap<QString,Tool> aliases{{"L",Tool::Line},{"LINE",Tool::Line},{"PL",Tool::Polyline},{"PLINE",Tool::Polyline},{"REC",Tool::Rectangle},{"RECTANG",Tool::Rectangle},{"C",Tool::Circle},{"CIRCLE",Tool::Circle},{"ARC",Tool::Arc},{"ELLIPSE",Tool::Ellipse},{"TEXT",Tool::Text},{"M",Tool::Move},{"MOVE",Tool::Move},{"CO",Tool::Copy},{"COPY",Tool::Copy},{"MI",Tool::Mirror},{"MIRROR",Tool::Mirror},{"DI",Tool::Distance},{"DIST",Tool::Distance},{"GAP",Tool::Gap},{"MEASURE",Tool::Gap},{"ANGLE",Tool::Angle},{"ID",Tool::Coordinate},{"DIM",Tool::Dimension},{"DIMALIGNED",Tool::Dimension},{"SELECT",Tool::Select}};
+    QMap<QString,Tool> aliases{{"L",Tool::Line},{"LINE",Tool::Line},{"PL",Tool::Polyline},{"PLINE",Tool::Polyline},{"REC",Tool::Rectangle},{"RECTANG",Tool::Rectangle},{"C",Tool::Circle},{"CIRCLE",Tool::Circle},{"ARC",Tool::Arc},{"ELLIPSE",Tool::Ellipse},{"TEXT",Tool::Text},{"M",Tool::Move},{"MOVE",Tool::Move},{"CO",Tool::Copy},{"COPY",Tool::Copy},{"MI",Tool::Mirror},{"MIRROR",Tool::Mirror},{"DI",Tool::Distance},{"DIST",Tool::Distance},{"GAP",Tool::Gap},{"MEASURE",Tool::Gap},{"PTGAP",Tool::PointGap},{"POINTGAP",Tool::PointGap},{"RAD",Tool::Radius},{"RADIUS",Tool::Radius},{"ANG2",Tool::LineAngle},{"LINEANGLE",Tool::LineAngle},{"ANGLE",Tool::Angle},{"ID",Tool::Coordinate},{"DIM",Tool::Dimension},{"DIMALIGNED",Tool::Dimension},{"SELECT",Tool::Select}};
+    if(cmd=="ZP"||cmd=="VIEWPREV"){canvas()->zoomPrevious();return;}
+    if(cmd=="ZS"||cmd=="ZOOMS"){canvas()->zoomToSelection();return;}
+    if(cmd=="LOUPE"){canvas()->setLoupe(!canvas()->loupeActive());log(canvas()->loupeActive()?"放大镜已开启（3×）；移动鼠标查看局部，再次输入 LOUPE 关闭。":"放大镜已关闭。");return;}
     if(cmd=="C"&&canvas()->tool()==Tool::Polyline){canvas()->finish(true);return;}if(aliases.contains(cmd)){canvas()->setTool(aliases[cmd]);return;}
     if(cmd=="UNDO"||cmd=="U"){undo_->trigger();return;}if(cmd=="REDO"){redo_->trigger();return;}if(cmd=="ERASE"||cmd=="E"){canvas()->deleteSelection();return;}
     if(cmd=="ZOOM"||cmd=="Z"||cmd=="EXTENTS"){canvas()->fitDrawing();return;}

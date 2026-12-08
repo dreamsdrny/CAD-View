@@ -18,7 +18,7 @@ int main(int argc,char** argv) {
     auto arguments=app.arguments();
     if(arguments.size()==3&&arguments[1]=="--export-demo") {
         try {cad::io::DxfAdapter::write(cad::Document::demo(),arguments[2]);return 0;}
-        catch(const std::exception&){return 1;}
+        catch(const std::exception& e){QTextStream(stderr)<<"导出演示板失败："<<QString::fromUtf8(e.what())<<Qt::endl;return 1;}
     }
     if(arguments.size()==4&&arguments[1]=="--roundtrip-test") {
         try {
@@ -28,7 +28,7 @@ int main(int argc,char** argv) {
             auto after=before;
             for(auto& entity:after)entity.translate({2,3});
             d.commit("测试平移",before,after);cad::io::DxfAdapter::write(d,arguments[3]);return 0;
-        }catch(const std::exception&){return 1;}
+        }catch(const std::exception& e){QTextStream(stderr)<<"DXF roundtrip failed: "<<QString::fromUtf8(e.what())<<Qt::endl;return 1;}
     }
     if(arguments.size()==5&&arguments[1]=="--dwg-roundtrip-test") {
         try {
@@ -96,7 +96,10 @@ int main(int argc,char** argv) {
         QTimer::singleShot(0,&window,[&window,&arguments]{window.openPath(arguments[2]);});
         return app.exec();
     }
-    if(arguments.size()==3&&arguments[1]=="--screenshot")QTimer::singleShot(300,&app,[&]{window.grab().save(arguments[2]);app.quit();});
+    if(arguments.size()==3&&arguments[1]=="--screenshot")QTimer::singleShot(300,&app,[&]{
+        if(!window.grab().save(arguments[2])){QTextStream(stderr)<<"无法保存截图："<<arguments[2]<<Qt::endl;app.exit(1);}
+        else app.quit();
+    });
     else if(arguments.contains("--smoke-test"))QTimer::singleShot(800,&app,&QApplication::quit);
     else if(arguments.size()>1)window.openPath(arguments[1]);
     if(!arguments.contains("--smoke-test")&&!arguments.contains("--screenshot")) {

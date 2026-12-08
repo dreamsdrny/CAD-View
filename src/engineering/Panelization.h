@@ -1,9 +1,16 @@
 #pragma once
 #include "core/Document.h"
 #include <QPainterPath>
+#include <algorithm>
 #include <functional>
 
 namespace cad::engineering::panel {
+// Shared search safety slack: keeps floating-point round-off out of the
+// requested physical gap without widening the gap itself.
+inline double gapSlack(double tolerance){return std::max(1e-6,tolerance*0.05);}
+// Single "does it fit" boundary rule shared by fit-count, manual arrays and
+// independent placements: a value fits when it stays within limit + tolerance.
+inline bool fitsWithin(double value,double limit,double tolerance){return value<=limit+tolerance;}
 struct Bridge { QPointF a,b; double width=1; bool operator==(const Bridge&) const = default; };
 // Offset is the lower-left/model bounding-box origin of the rotated PCS,
 // in SET millimetres. group=0 is an individual filler, positive groups are pairs.
@@ -93,6 +100,11 @@ struct OptimizeResult {
     bool truncated=false,cancelled=false;
     QString message;
     int pairs=0,fillers=0;
+    // Occupied array area of the published layout. Sub-strategies already
+    // validate with generate(true); callers rank verified results with this
+    // instead of re-running the manufacturing validator.
+    double occupiedArea=0;
+    QString firstRejection; // first candidate failure reason, for diagnostics
 };
 OptimizeResult optimize(const Entity& source,const Options& fixedOptions,
                         const std::function<bool()>& cancelled={},int maxCandidates=1500,int maxMilliseconds=20000);

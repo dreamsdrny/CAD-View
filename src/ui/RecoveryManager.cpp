@@ -73,7 +73,10 @@ RecoveryManager::RecoveryManager(QString directory,QObject* parent) : QObject(pa
     timer_.setTimerType(Qt::CoarseTimer);timer_.start(60000);
 }
 RecoveryManager::~RecoveryManager() {
-    timer_.stop();disconnect(&watcher_,nullptr,this,nullptr);watcher_.waitForFinished();
+    timer_.stop();queue_.clear();disconnect(&watcher_,nullptr,this,nullptr);
+    // Only the single in-flight write can still be running; waiting for it is
+    // bounded and required so QSaveFile never leaves a half-committed snapshot.
+    watcher_.waitForFinished();
     // Never erase unsaved snapshots merely because a window object was destroyed.
     // Explicitly closed documents can no longer leave a late worker snapshot.
     if(!inFlight_.isEmpty()&&(!tracked_.contains(inFlight_)||!tracked_[inFlight_].document->modified()))removeSnapshot(inFlight_);
@@ -179,18 +182,24 @@ QVector<RecoveryEntry> RecoveryManager::available() const {
     std::sort(entries.begin(),entries.end(),[](const auto& a,const auto& b){return a.savedAt>b.savedAt;});return entries;
 }
 Document RecoveryManager::restore(const RecoveryEntry& entry) const {
+    return readSnapshot(prepareRestore(entry));
+}
+QString RecoveryManager::prepareRestore(const RecoveryEntry& entry) const {
     if(!validEntryPath(entry.filePath))fail("恢复快照路径无效。");
     QString path=QFileInfo(entry.filePath).canonicalFilePath();
     if(path.isEmpty()||!validEntryPath(path))fail("恢复快照路径无效。");
     QLockFile lock(QDir(QFileInfo(path).absolutePath()).filePath("session.lock"));lock.setStaleLockTime(0);
     if(!lock.tryLock(0))fail("该恢复快照仍被另一个 CAD 实例使用。");
+    return path;
+}
+Document RecoveryManager::readSnapshot(const QString& path) {
     QFile file(path);auto header=readHeader(file);auto bytes=file.read(maxPayload+1);
     if(bytes.isEmpty()||bytes.size()>maxPayload||QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex()!=header.value("sha256").toString().toLatin1())
         fail("恢复快照内容损坏或不完整；原图未改动。");
     auto document=io::DxfAdapter::parse(bytes);
     document.title=header.value("title").toString()+"（已恢复）";
     // Never turn Ctrl+S into an accidental overwrite of the original DWG/DXF.
-    document.path.clear();for(const auto& path:header.value("protectedSourcePaths").toArray())if(path.isString())document.protectedSourcePaths.append(path.toString());auto layer=header.value("currentLayer").toString();
+    document.path.clear();for(const auto& p:header.value("protectedSourcePaths").toArray())if(p.isString())document.protectedSourcePaths.append(p.toString());auto layer=header.value("currentLayer").toString();
     if(document.layers.contains(layer))document.currentLayer=layer;
     document.markUnsaved();return document;
 }

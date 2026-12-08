@@ -1,6 +1,7 @@
 #include "core/Document.h"
 #include "core/Editing.h"
 #include "core/Measure.h"
+#include "core/ContourOperations.h"
 #include "core/SpatialIndex.h"
 #include "io/DxfAdapter.h"
 #include "io/DwgAdapter.h"
@@ -12,6 +13,7 @@
 #include <QFile>
 #include <QProcess>
 #include <cmath>
+#include <limits>
 #include "GenesisFixture.h"
 #include "MarkFixture.h"
 #include "TextDimensionFixture.h"
@@ -249,6 +251,77 @@ private slots:
         QVERIFY(g);QVERIFY(std::abs(g->edgeDistance-9.)<1e-9);QCOMPARE(g->a,QPointF(0,5));QCOMPARE(g->b,QPointF(0,14));
         Entity text;text.kind=Kind::Text;text.points={{0,0}};text.text="x";
         QVERIFY(!measure::gap(text,a));
+    }
+    void pointToObjectDistance() {
+        Entity line;line.kind=Kind::Line;line.points={{0,0},{10,0}};
+        auto g=measure::pointGap({3,4},line);QVERIFY(g);
+        QVERIFY(std::abs(g->edgeDistance-4.)<1e-9);QCOMPARE(g->b,QPointF(3,0));
+        Entity circle;circle.kind=Kind::Circle;circle.points={{0,0}};circle.radius=1;
+        g=measure::pointGap({3,4},circle);QVERIFY(g);
+        QVERIFY(std::abs(g->edgeDistance-4.)<1e-9);
+        QVERIFY(geo::length(g->b,QPointF(0.6,0.8))<1e-9);
+        Entity wide;wide.kind=Kind::Polyline;wide.points={{0,0},{10,0}};wide.constantWidth=2;
+        g=measure::pointGap({3,4},wide);QVERIFY(g);
+        QVERIFY(std::abs(g->edgeDistance-3.)<1e-9);QVERIFY(g->edgeFromCenter);
+        Entity arc;arc.kind=Kind::Arc;arc.points={{0,0}};arc.radius=5;arc.start=0;arc.sweep=90;
+        g=measure::pointGap({10,0},arc);QVERIFY(g);
+        QVERIFY(std::abs(g->edgeDistance-5.)<1e-9);QCOMPARE(g->b,QPointF(5,0));
+        QVERIFY(!measure::pointGap({0,0},Entity{}));
+    }
+    void tinyBulgeAreaKeepsSegmentContribution() {
+        // t-sin(t) used to cancel to ~0 for tiny bulges, losing the whole circular bow.
+        Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{1e9,0}};e.bulges={1e-9,0};
+        QVERIFY(std::abs(e.area()-3.333333e8)<1e5); // r^2*t^3/12 with r=2.5e17, t=4e-9
+        Entity moderate;moderate.kind=Kind::Polyline;moderate.closed=true;
+        moderate.points={{0,0},{10,0},{10,10},{0,10}};moderate.bulges={0.5,0,0,0};
+        QVERIFY(moderate.area()>100);
+    }
+    void flatEllipseTessellationHonorsErrorBound() {
+        // The chord step must be sized by max curvature radius a^2/b, not a.
+        Entity e;e.kind=Kind::Ellipse;e.closed=true;e.points={{0,0},{10,0}};e.ratio=0.1;
+        geo::TessellationStatus status;auto pts=e.outline(0.005,&status);
+        QVERIFY(!status.budgetExceeded);QVERIFY(pts.size()>100);
+        double maxDev=0;
+        for(qsizetype i=1;i<pts.size();++i) {
+            double t0=2*geo::pi*(i-1)/(pts.size()-1),t1=2*geo::pi*i/(pts.size()-1),tm=(t0+t1)/2;
+            QPointF truePoint(10*std::cos(tm),std::sin(tm));
+            maxDev=std::max(maxDev,geo::length(truePoint,geo::project(truePoint,pts[i-1],pts[i],false)));
+        }
+        QVERIFY(maxDev<=0.005*(1+1e-9));
+        QVERIFY(maxDev<=status.maxError*(1+1e-9));
+    }
+    void obliqueTraceWidthIsConservative() {
+        Entity t1,t2;t1.kind=Kind::Polyline;t1.points={{0,0},{10,0}};t1.constantWidth=2;
+        t2.kind=Kind::Polyline;t2.points={{12,2},{20,10}};t2.constantWidth=2;
+        auto g=measure::gap(t1,t2);QVERIFY(g);
+        double center=std::sqrt(8.);
+        QVERIFY(std::abs(g->centerDistance-center)<1e-9);
+        QVERIFY(std::abs(g->edgeDistance-(center-2))<1e-9); // lower bound, never bare centerline
+        // DFM: parallel wide traces whose centerlines pass but copper edges are closer.
+        Entity w1,w2;w1.kind=Kind::Polyline;w1.points={{0,0},{10,0}};w1.constantWidth=2;
+        w2=w1;w2.points={{0,2.5},{10,2.5}};
+        QCOMPARE(engineering::clearance(w1,w2),0.5);
+        QVERIFY(!engineering::clearances({w1,w2},1.0).isEmpty());
+    }
+    void malformedGeometryFailsExplicitly() {
+        Entity arc;arc.kind=Kind::Arc;arc.radius=5;arc.start=0;arc.sweep=90; // no center point
+        QVERIFY_EXCEPTION_THROWN(contour::assemble({arc},0.001),std::runtime_error);
+        Entity line;line.kind=Kind::Line;line.points={{0,0}};
+        QVERIFY_EXCEPTION_THROWN(edit::offset(line,1),std::runtime_error);
+        Entity good;good.kind=Kind::Line;good.points={{0,0},{1,0}};
+        QVERIFY_EXCEPTION_THROWN(edit::join({good,line},0.001),std::runtime_error);
+        int count=0;
+        auto status=geo::tessellationStatus(std::numeric_limits<double>::quiet_NaN(),1,0.005,2,8192,count);
+        QVERIFY(status.budgetExceeded);
+    }
+    void detectRecordsRejectedCandidates() {
+        Entity square;square.kind=Kind::Polyline;square.closed=true;square.points={{0,0},{10,0},{10,10},{0,10}};
+        Entity bowtie;bowtie.kind=Kind::Polyline;bowtie.closed=true;bowtie.points={{20,0},{30,10},{20,10},{30,0}};
+        contour::Repair repair;
+        auto found=contour::detect({square,bowtie},0.001,0,&repair);
+        QVERIFY(!found.isEmpty());
+        QVERIFY(repair.rejected>=1);
+        QVERIFY(!repair.rejectionReasons.isEmpty());
     }
     void dxfRoundtrip() {
         auto d=Document::demo();auto bytes=io::DxfAdapter::serialize(d);auto loaded=io::DxfAdapter::parse(bytes);

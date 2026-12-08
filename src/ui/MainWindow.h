@@ -4,6 +4,7 @@
 #include <QMainWindow>
 #include <QSettings>
 #include <QPointer>
+#include <QElapsedTimer>
 #include <functional>
 
 class QTabWidget;class QTableWidget;class QComboBox;class QListWidget;class QTextEdit;class QLineEdit;class QLabel;class QAction;class QPushButton;
@@ -48,6 +49,8 @@ private:
     QSet<QString> openingPaths_;
     RecoveryManager* recovery_=nullptr;
     QHash<CadCanvas*,QString> recoveryIds_;
+    bool recoveryFailureWarned_=false;
+    QElapsedTimer recoveryCleanTimer_;
     QAction* action(QString text,std::function<void()> callback,QString shortcut={});
     void buildUi();
     void refresh();

@@ -1,6 +1,7 @@
 #pragma once
 #include "Entity.h"
 #include <QPainterPath>
+#include <QStringList>
 
 namespace cad::contour {
 // Geometric bounds, excluding stroke width, text, and display padding.
@@ -13,6 +14,8 @@ struct Repair {
     int degenerate=0;                         // edges shorter than the join tolerance
     int branches=0;                           // vertices where detail lines met the contour
     QRectF extent;                            // bbox of all measurable input geometry
+    int rejected=0;                           // candidates dropped by validation/budget in detect()
+    QStringList rejectionReasons;             // first distinct failure messages, for diagnosis
 };
 // Join ONLY explicitly selected line/arc/polyline edges. Ambiguous junctions fail.
 // stitchLength>0 additionally bridges open ends up to that length (drawing units).

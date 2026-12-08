@@ -24,6 +24,10 @@ bool closeContours(const Entity& first,const QPainterPath& a,const Entity& secon
 }
 Options referenceLayout(const Entity& source,const Options& current,const Document& reference,double maxShapeDeviation){
     contour::validate(source,current.tolerance);
+    // Templates match the unmirrored outline while generate() would apply the
+    // mirror flags: importing with mirroring on always failed with a misleading
+    // "轮廓版本不符" message. Reject explicitly instead.
+    if(current.mirrorX||current.mirrorY)fail("参考排布导入暂不支持镜像：模板按未镜像外形匹配。请先关闭左右 / 上下镜像后重试。");
     if(!std::isfinite(maxShapeDeviation)||maxShapeDeviation<0||maxShapeDeviation>0.05)fail("参考轮廓允许偏差需为 0–0.05 mm。");
     if(!current.bridges.isEmpty())fail("导入参考排布前请清空手动连接筋；导入后须重新复核。");
     double scale=reference.mmPerUnit();if(!std::isfinite(scale)||scale<=0)fail("参考图单位无效，请先确认参考 DXF 单位。");

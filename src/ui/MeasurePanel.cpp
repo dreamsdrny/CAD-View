@@ -6,6 +6,9 @@
 #include <QHBoxLayout>
 #include <QTime>
 #include <QVariant>
+#include <QFileDialog>
+#include <QMessageBox>
+#include <QSaveFile>
 
 namespace cad::ui {
 MeasurePanel::MeasurePanel(QWidget* parent):QWidget(parent) {
@@ -32,6 +35,18 @@ MeasurePanel::MeasurePanel(QWidget* parent):QWidget(parent) {
     auto* clear=new QPushButton("清空记录");
     connect(clear,&QPushButton::clicked,this,&MeasurePanel::clearRecords);
     buttons->addWidget(clear);
+    auto* exportCsv=new QPushButton("导出 CSV…");exportCsv->setObjectName("measureExportCsv");
+    exportCsv->setToolTip("将全部测量记录导出为 UTF-8 CSV（时间 / 内容 / 对象 ID），可用 Excel 打开做检验记录。");
+    connect(exportCsv,&QPushButton::clicked,this,[this]{
+        if(records_->count()==0){QMessageBox::information(this,"导出测量记录","当前没有测量记录。");return;}
+        auto path=QFileDialog::getSaveFileName(this,"导出测量记录","测量记录.csv","CSV (*.csv)");
+        if(path.isEmpty())return;
+        if(!path.endsWith(".csv",Qt::CaseInsensitive))path+=".csv";
+        QString error;
+        if(exportRecords(path,&error))QMessageBox::information(this,"导出测量记录","已导出 "+QString::number(records_->count())+" 条记录：\n"+path);
+        else QMessageBox::warning(this,"导出测量记录",error);
+    });
+    buttons->addWidget(exportCsv);
     buttons->addStretch(1);
     layout->addLayout(buttons);
     connect(records_,&QListWidget::itemClicked,this,[this](QListWidgetItem* item){
@@ -58,5 +73,29 @@ void MeasurePanel::addRecord(QString text, const QVector<EntityId>& ids) {
 }
 void MeasurePanel::clearRecords() {
     records_->clear();
+}
+bool MeasurePanel::exportRecords(const QString& path,QString* error) const {
+    auto reject=[&](QString text){if(error)*error=std::move(text);return false;};
+    if(path.isEmpty())return reject("导出路径为空。");
+    auto cell=[](QString text){
+        if(text.contains(',')||text.contains('"')||text.contains('\n')||text.contains('\r'))
+            return '"'+text.replace('"',"\"\"")+'"';
+        return text;
+    };
+    QString csv="时间,测量内容,对象ID\n";
+    for(int i=0;i<records_->count();++i) {
+        auto* item=records_->item(i);
+        QString text=item->text(),time,content;
+        int split=text.indexOf(" · ");
+        if(split>=0){time=text.left(split);content=text.mid(split+3);}
+        else content=text;
+        QStringList ids;for(const auto& value:item->data(Qt::UserRole).toList())ids.append(QString::number(value.toULongLong()));
+        csv+=cell(time)+","+cell(content)+","+cell(ids.join(';'))+"\n";
+    }
+    QSaveFile file(path);file.setDirectWriteFallback(false);
+    auto bytes=csv.toUtf8();
+    if(!file.open(QIODevice::WriteOnly))return reject("无法创建 CSV："+file.errorString());
+    if(file.write(bytes)!=bytes.size()||!file.commit())return reject("CSV 原子保存失败："+file.errorString());
+    return true;
 }
 }

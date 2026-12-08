@@ -85,7 +85,10 @@ void StepCanvas::paintEvent(QPaintEvent*){
         const double ca=std::cos(a),sa=std::sin(a),cc=std::cos(c),sc=std::sin(c);
         auto transform=[&](QVector3D point){point-=centre;double x=point.x()*ca-point.y()*sa,y=point.x()*sa+point.y()*ca;return QVector3D(x,y*cc-point.z()*sc,y*sc+point.z()*cc);};
         faces_.clear();faces_.reserve(model_.triangles.size());const auto lamp=QVector3D(0.2,0.4,0.89).normalized();
-        for(int i=0;i<model_.triangles.size();++i){const auto& triangle=model_.triangles[i];auto a1=transform(triangle[0]),b1=transform(triangle[1]),c1=transform(triangle[2]);auto normal=QVector3D::crossProduct(b1-a1,c1-a1).normalized();double light=0.30+0.65*std::abs(QVector3D::dotProduct(normal,lamp));
+        // LOD while the user is dragging: transform/light/sort at most ~20000
+        // triangles so large STEP models rotate smoothly; full quality on release.
+        const int stride=interacting_?std::max(1,int(std::ceil(double(model_.triangles.size())/20000.))):1;
+        for(int i=0;i<model_.triangles.size();i+=stride){const auto& triangle=model_.triangles[i];auto a1=transform(triangle[0]),b1=transform(triangle[1]),c1=transform(triangle[2]);auto normal=QVector3D::crossProduct(b1-a1,c1-a1).normalized();double light=0.30+0.65*std::abs(QVector3D::dotProduct(normal,lamp));
             auto projected=[](QVector3D v){return QPointF(v.x(),-v.y());};
             int node=model_.triangleNodes.value(i,-1);QColor base=model_.triangleColors.value(i);
             if(!base.isValid()&&node>=0&&node<model_.nodes.size())base=model_.nodes[node].color;
@@ -98,8 +101,9 @@ void StepCanvas::paintEvent(QPaintEvent*){
     p.setPen(QColor("#e0eef4"));p.drawText(12,24,"单击选择 · 滚轮缩放 · 左键旋转 · 右键/中键平移");
 }
 void StepCanvas::showEvent(QShowEvent* e){QWidget::showEvent(e);if(initialFit_){initialFit_=false;fitView();}}
-void StepCanvas::mousePressEvent(QMouseEvent* e){last_=pressed_=e->position();setFocus(Qt::MouseFocusReason);e->accept();}
+void StepCanvas::mousePressEvent(QMouseEvent* e){last_=pressed_=e->position();if(e->button()==Qt::LeftButton)interacting_=true;setFocus(Qt::MouseFocusReason);e->accept();}
 void StepCanvas::mouseReleaseEvent(QMouseEvent* e){
+    if(interacting_){interacting_=false;viewDirty_=true;update();}
     if(e->button()==Qt::LeftButton&&(e->position()-pressed_).manhattanLength()<4&&onSelection){
         QPointF point=(e->position()-QPointF(width()/2.,height()/2.)-pan_)/(baseScale()*zoom_);int selected=-1;
         for(auto it=faces_.crbegin();it!=faces_.crend();++it)if(it->node>=0&&visible_.value(it->node,true)&&it->points.containsPoint(point,Qt::OddEvenFill)){selected=it->node;break;}

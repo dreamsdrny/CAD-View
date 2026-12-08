@@ -51,10 +51,18 @@ OptimizeResult autoPanelize(const Entity& source,const Options& fixedOptions,con
     if(input.panelWidth<=input.left+input.right||input.panelHeight<=input.bottom+input.top)fail("四边预留占满 SET 工作区。");
     OptimizeResult out;QElapsedTimer timer;timer.start();QString chosen;double bestArea=std::numeric_limits<double>::infinity();int checked=0,rejected=0;bool truncated=false;
     auto stopped=[&]{return (cancelled&&cancelled())||timer.elapsed()>=settings.maxMilliseconds;};
-    auto publish=[&](const Options& candidate,const QString& method){
+    // Every sub-strategy publishes only layouts that already passed a full
+    // generate(true) manufacturing check and reports their occupied area, so
+    // re-validating them here doubled the search cost. Only the unverified
+    // regular fit-count candidate still needs the validator (and its row/column
+    // conversion); verified results are ranked directly.
+    auto publish=[&](const Options& candidate,const QString& method,int verifiedPieces=0,double verifiedArea=0){
         if(stopped())return;
-        try{auto r=generate(source,candidate,true);if(r.pcs.size()>settings.maxPieces)return;double occupied=r.arrayBounds.width()*r.arrayBounds.height();
-            if(r.pcs.size()>out.pieces||(r.pcs.size()==out.pieces&&occupied<bestArea-1e-8)){out.options=candidate;if(candidate.fitCount){out.options.rows=r.rows;out.options.columns=r.columns;out.options.fitCount=false;}out.pieces=r.pcs.size();bestArea=occupied;chosen=method;out.fillers=out.pieces;}}
+        try{int pieces=verifiedPieces;double occupied=verifiedArea;Options resolved=candidate;
+            if(!verifiedPieces){auto r=generate(source,candidate,true);pieces=r.pcs.size();occupied=r.arrayBounds.width()*r.arrayBounds.height();
+                if(candidate.fitCount){resolved.rows=r.rows;resolved.columns=r.columns;resolved.fitCount=false;}}
+            if(pieces>settings.maxPieces)return;
+            if(pieces>out.pieces||(pieces==out.pieces&&occupied<bestArea-1e-8)){out.options=resolved;out.pieces=pieces;bestArea=occupied;out.occupiedArea=occupied;chosen=method;out.fillers=out.pieces;}}
         catch(const std::exception&){++rejected;}
     };
     Options regular=input;regular.independent=false;regular.placements.clear();regular.fitCount=true;regular.explicitPitch=false;regular.alternateRows=regular.alternateColumns=false;regular.rowOffset=0;
@@ -69,7 +77,7 @@ OptimizeResult autoPanelize(const Entity& source,const Options& fixedOptions,con
         try{auto result=method==3?contactLattice(source,options,local,cancelled):method==0?offsetPairs(source,options,local,cancelled):method==1?alternatingRows(source,options,local,cancelled):nest(source,options,local,cancelled);
             checked+=result.considered;rejected+=result.rejected;truncated|=result.truncated;
             if(result.cancelled)return;
-            if(result.pieces)publish(result.options,method==3?"固定边界互扣 / 交替阵列":method==0?"二维错位对拼":method==1?"交错异形":"异形套排");}
+            if(result.pieces)publish(result.options,method==3?"固定边界互扣 / 交替阵列":method==0?"二维错位对拼":method==1?"交错异形":"异形套排",result.pieces,result.occupiedArea);}
         catch(const std::exception&){++rejected;}
     };
     stage(3,settings.maxChecks/4,std::min(settings.maxMilliseconds/4,int(settings.maxMilliseconds-timer.elapsed())));

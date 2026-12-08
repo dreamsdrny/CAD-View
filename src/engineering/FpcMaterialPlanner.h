@@ -38,7 +38,10 @@ struct SetSpec {
     panel::Options options;
 };
 struct Placement {QRectF box;int rotation=0,variant=0;};
-struct Layout {QString method;QVector<Placement> placements;QVector<QRectF> coupons;};
+struct Layout {QString method;QVector<Placement> placements;QVector<QRectF> coupons;
+    // Diagnostics: budget exhaustion is not geometric infeasibility, and a failed
+    // break pre-check must stay visible instead of silently filtering the layout.
+    bool truncated=false;QString warning;};
 struct Metrics {
     qint64 setsPerPanel=0,piecesPerPanel=0,availableGrossPieces=0,availableShipment=0;
     qint64 panelsRequired=0,requiredGrossPieces=0,expectedShipment=0,excess=0;
@@ -56,7 +59,7 @@ struct SearchOptions {
 };
 struct SearchResult {QVector<Scheme> schemes;int considered=0,rejectedGeometry=0;bool truncated=false;QStringList notes;};
 QRectF workArea(const Material& material);
-QVector<Layout> pack(const Material& material,double setWidth,double setHeight);
+QVector<Layout> pack(const Material& material,double setWidth,double setHeight,QStringList* diagnostics=nullptr);
 void validateLayout(const Material& material,const SetSpec& set,const Layout& layout);
 QVector<BreakLine> findBreaks(const Material& material,const Layout& layout);
 int breakPieceCount(const Material& material,const Layout& layout);

@@ -62,7 +62,10 @@ QRectF bounds(const Entity& e) {
         extrema.append(geo::arcPointAt(arc,arc.start+arc.sweep));
         for(double a:{0.,90.,180.,270.})if(geo::angleOnArc(a,arc.start,arc.sweep))extrema.append(geo::arcPointAt(arc,a));
     };
-    if(e.kind==Kind::Circle||e.kind==Kind::Arc)arcBounds({e.points.value(0),e.radius,e.kind==Kind::Circle?0:e.start,e.kind==Kind::Circle?360:e.sweep});
+    if(e.kind==Kind::Circle||e.kind==Kind::Arc) {
+        if(e.points.isEmpty())fail("圆弧/圆缺少圆心坐标。");
+        arcBounds({e.points[0],e.radius,e.kind==Kind::Circle?0:e.start,e.kind==Kind::Circle?360:e.sweep});
+    }
     else if(e.kind==Kind::Line)extrema=e.points;
     else if(e.kind==Kind::Polyline||e.kind==Kind::Rectangle) {
         extrema=e.points;
@@ -125,12 +128,13 @@ QVector<Entity> assemble(const QVector<Entity>& input,double tolerance,double st
         for(double b:e.bulges)if(!std::isfinite(b))fail("轮廓包含无效 bulge。");
         if(e.kind==Kind::Arc&&(!std::isfinite(e.radius)||!std::isfinite(e.start)||!std::isfinite(e.sweep)))fail("圆弧参数无效。");
         if(e.readOnly)fail("不能将只读标注/样条预览作为 PCS 轮廓，请只选实际外形线。");
+        if((e.kind==Kind::Circle||e.kind==Kind::Arc)&&e.points.size()!=1)fail("圆弧/圆缺少圆心坐标。");
         if(e.kind==Kind::Line||e.kind==Kind::Arc||e.kind==Kind::Circle||e.kind==Kind::Polyline||e.kind==Kind::Rectangle)
             extent=extent.united(contour::bounds(e));
         if(e.kind==Kind::Circle) {auto copy=e;copy.id=0;copy.sourceKey.clear();copy.sourceAttributes.clear();result.append(copy);}
         else if(e.kind==Kind::Line&&e.points.size()==2)add(e.points[0],e.points[1],0);
         else if(e.kind==Kind::Arc&&e.radius>0&&std::abs(e.sweep)>geo::epsilon&&std::abs(e.sweep)<360) {
-            geo::Arc arc{e.points.value(0),e.radius,e.start,e.sweep};
+            geo::Arc arc{e.points[0],e.radius,e.start,e.sweep};
             add(geo::arcPointAt(arc,arc.start),geo::arcPointAt(arc,arc.start+arc.sweep),std::tan(arc.sweep*geo::pi/720));
         } else if((e.kind==Kind::Polyline||e.kind==Kind::Rectangle)&&e.points.size()>=2) {
             for(qsizetype i=0,n=e.closed?e.points.size():e.points.size()-1;i<n;++i)add(e.points[i],e.points[(i+1)%e.points.size()],e.bulges.value(i));
@@ -138,14 +142,23 @@ QVector<Entity> assemble(const QVector<Entity>& input,double tolerance,double st
     }
     if(edges.size()>10000)fail("轮廓超过 10000 条边，请先整理。");
     QVector<QPointF> nodes;QVector<QVector<int>> adjacent;QVector<QPair<int,int>> ends;
+    // Spatial-hash endpoint clustering (same bucket scheme as detect): the previous
+    // all-nodes scan was O(n^2) and stalled near the 10k-edge limit. All matches
+    // within tolerance are still collected so ambiguous junctions fail exactly as before.
+    QHash<QPair<qint64,qint64>,QVector<int>> buckets;
     auto node=[&](QPointF p) {
+        double gx=p.x()/tolerance,gy=p.y()/tolerance;
+        if(!std::isfinite(gx)||!std::isfinite(gy)||std::abs(gx)>4e15||std::abs(gy)>4e15)
+            fail("坐标量级超出轮廓装配范围，请先缩小图形或调整公差。");
+        auto x=qint64(std::floor(gx)),y=qint64(std::floor(gy));
         int found=-1;
-        for(int i=0;i<nodes.size();++i)if(geo::length(p,nodes[i])<=tolerance) {
-            if(found>=0)fail("端点同时匹配多个轮廓节点，请减小连接公差。");
-            found=i;
-        }
+        for(int dx=-1;dx<=1;++dx)for(int dy=-1;dy<=1;++dy)for(int i:buckets.value(qMakePair(x+dx,y+dy)))
+            if(geo::length(p,nodes[i])<=tolerance) {
+                if(found>=0)fail("端点同时匹配多个轮廓节点，请减小连接公差。");
+                found=i;
+            }
         if(found>=0)return found;
-        nodes.append(p);adjacent.append(QVector<int>{});return int(nodes.size()-1);
+        int index=nodes.size();nodes.append(p);adjacent.append(QVector<int>{});buckets[qMakePair(x,y)].append(index);return index;
     };
     // `ends`, `keep` and `edges` must stay index-parallel: the loop walk below
     // reads ends[seed]/keep[seed], so a dropped edge has to leave a placeholder
@@ -235,15 +248,18 @@ QVector<Entity> detect(const QVector<Entity>& input,double tolerance,double stit
     if(!std::isfinite(tolerance)||tolerance<=0)fail("自动识别公差必须为正数。");
     if(!std::isfinite(stitchLength)||stitchLength<0||stitchLength>1e4)fail("断口缝合长度需为 0–10000 图形单位。");
     QVector<Edge> edges;QVector<Entity> candidates;
+    // Dropped candidates must stay diagnosable: record why validation/budget rejected
+    // them instead of swallowing the exception (a silent narrow outline once shipped).
+    auto rejected=[&](const std::exception& err){if(!repair)return;++repair->rejected;QString why=QString::fromUtf8(err.what());if(repair->rejectionReasons.size()<8&&!repair->rejectionReasons.contains(why))repair->rejectionReasons.append(why);};
     auto add=[&](QPointF a,QPointF b,double bulge){if(geo::finite(a)&&geo::finite(b)&&std::isfinite(bulge)&&geo::length(a,b)>tolerance)edges.append({a,b,bulge});};
     QRectF extent;
     for(const auto& e:input) {
         if(e.readOnly)continue;
         if(e.kind==Kind::Line||e.kind==Kind::Arc||e.kind==Kind::Circle||e.kind==Kind::Polyline||e.kind==Kind::Rectangle)
             extent=extent.united(contour::bounds(e));
-        if(e.kind==Kind::Circle){try{validate(e,tolerance);auto copy=e;copy.id=0;copy.sourceKey.clear();copy.sourceAttributes.clear();candidates.append(copy);}catch(const std::exception&){}continue;}
+        if(e.kind==Kind::Circle){try{validate(e,tolerance);auto copy=e;copy.id=0;copy.sourceKey.clear();copy.sourceAttributes.clear();candidates.append(copy);}catch(const std::exception& err){rejected(err);}continue;}
         if((e.kind==Kind::Polyline||e.kind==Kind::Rectangle)&&e.closed) {
-            try{auto list=assemble({e},tolerance);for(auto loop:list){if(loop.area()>tolerance*tolerance*100)candidates.append(loop);}}catch(const std::exception&){}
+            try{auto list=assemble({e},tolerance);for(auto loop:list){if(loop.area()>tolerance*tolerance*100)candidates.append(loop);}}catch(const std::exception& err){rejected(err);}
         }
         if(e.kind==Kind::Line&&e.points.size()==2)add(e.points[0],e.points[1],0);
         else if(e.kind==Kind::Arc&&e.points.size()==1&&e.radius>0&&std::abs(e.sweep)<360) {
@@ -326,7 +342,7 @@ QVector<Entity> detect(const QVector<Entity>& input,double tolerance,double stit
         }
     };
     for(int start=0;start<nodes.size()&&visits<=250000;++start)if(!adjacent[start].isEmpty()){inPath.insert(start);walk(start,start);inPath.clear();}
-    for(const auto& loop:cycles)try{validate(loop,tolerance);candidates.append(loop);}catch(const std::exception&){}
+    for(const auto& loop:cycles)try{validate(loop,tolerance);candidates.append(loop);}catch(const std::exception& err){rejected(err);}
     QSet<int> walked;QPainterPath discovered;
     for(int seed=0;seed<half.size();++seed)if(active[seed]&&!walked.contains(seed)) {
         Entity loop;loop.kind=Kind::Polyline;loop.closed=true;int h=seed;QSet<int> local;bool closed=false;
@@ -340,10 +356,10 @@ QVector<Entity> detect(const QVector<Entity>& input,double tolerance,double stit
         // Normalize such paths as regions instead of rejecting the whole outline.
         auto path=region(loop,tolerance).simplified();
         if(!path.isEmpty())discovered=discovered.isEmpty()?path:discovered.united(path);
-        try {validate(loop,tolerance);if(loop.area()>tolerance*tolerance*100)candidates.append(loop);}catch(const std::exception&){}
+        try {validate(loop,tolerance);if(loop.area()>tolerance*tolerance*100)candidates.append(loop);}catch(const std::exception& err){rejected(err);}
     }
     if(!discovered.isEmpty()) {
-        try{auto merged=boundaries(discovered,tolerance);for(auto& e:merged){e.sourceAttributes="panel-auto-approx";candidates.append(e);}}catch(const std::exception&){}
+        try{auto merged=boundaries(discovered,tolerance);for(auto& e:merged){e.sourceAttributes="panel-auto-approx";candidates.append(e);}}catch(const std::exception& err){rejected(err);}
     }
     // Prefer outer PCS shapes over internal pads/holes; eliminate diagram frames
     // containing several disjoint shapes. Ambiguous alternatives remain selectable.

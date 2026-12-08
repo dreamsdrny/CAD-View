@@ -52,6 +52,12 @@ public:
     void markSaved();
     void markUnsaved();
     quint64 revision() const { return revision_; }
+    // Incremental-sync support: ids touched since the last takeChangeLog().
+    // changeLogFull() means callers must rebuild everything (load / layer / unit
+    // changes); takeChangeLog() clears both the pending ids and the full flag.
+    // GUI-thread only: worker threads hold read-only value snapshots.
+    bool changeLogFull() const { return changeLogFull_; }
+    QVector<EntityId> takeChangeLog();
     bool editable(EntityId id) const;
     bool textEditable(EntityId id) const;
     bool editText(EntityId id, QString text);
@@ -77,6 +83,8 @@ private:
     qint64 savedCursor_=0;
     EntityId nextId_=1;
     quint64 revision_=0;
+    QVector<EntityId> changeLog_;
+    bool changeLogFull_=true;
     void apply(const Change& c,bool forward);
     void push(Change c);
 };

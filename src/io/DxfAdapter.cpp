@@ -26,6 +26,11 @@ struct Pair { int code; QByteArray raw; };
 using Tags=QVector<Pair>;
 struct Record {QString section,type,key;Tags tags;};
 [[noreturn]] void fail(QString s) {throw std::runtime_error(s.toUtf8().constData());}
+// Resource-budget failures must abort the whole parse (documented read limits);
+// only malformed entity geometry is skipped with a warning. The distinct type
+// keeps the entity-level catch from swallowing budget exhaustion.
+struct ReadBudgetExceeded : std::runtime_error { using std::runtime_error::runtime_error; };
+[[noreturn]] void failBudget(QString s) {throw ReadBudgetExceeded(s.toUtf8().constData());}
 QString string(const QByteArray& raw) {
     QString text=QString::fromUtf8(raw);
     if(text.contains(QChar::ReplacementCharacter))text=QString::fromLocal8Bit(raw);
@@ -178,10 +183,29 @@ QVector<Record> records(const Tags& tags,const DxfReadOptions& options={},bool s
     }return result;
 }
 QColor aci(qint64 index) {
+    // Standard AutoCAD ACI palette (ezdxf DXF_DEFAULT_COLORS, AutoCAD 2020 default
+    // model-space background). Indices 1-255 are exact; 0/256 stay BYBLOCK/BYLAYER.
+    static const quint32 table[]={
+        0x000000,0xFF0000,0xFFFF00,0x00FF00,0x00FFFF,0x0000FF,0xFF00FF,0xFFFFFF,0x808080,0xC0C0C0,0xFF0000,0xFF7F7F,0xA50000,0xA55252,0x7F0000,0x7F3F3F,
+        0x4C0000,0x4C2626,0x260000,0x261313,0xFF3F00,0xFF9F7F,0xA52900,0xA56752,0x7F1F00,0x7F4F3F,0x4C1300,0x4C2F26,0x260900,0x261713,0xFF7F00,0xFFBF7F,
+        0xA55200,0xA57C52,0x7F3F00,0x7F5F3F,0x4C2600,0x4C3926,0x261300,0x261C13,0xFFBF00,0xFFDF7F,0xA57C00,0xA59152,0x7F5F00,0x7F6F3F,0x4C3900,0x4C4226,
+        0x261C00,0x262113,0xFFFF00,0xFFFF7F,0xA5A500,0xA5A552,0x7F7F00,0x7F7F3F,0x4C4C00,0x4C4C26,0x262600,0x262613,0xBFFF00,0xDFFF7F,0x7CA500,0x91A552,
+        0x5F7F00,0x6F7F3F,0x394C00,0x424C26,0x1C2600,0x212613,0x7FFF00,0xBFFF7F,0x52A500,0x7CA552,0x3F7F00,0x5F7F3F,0x264C00,0x394C26,0x132600,0x1C2613,
+        0x3FFF00,0x9FFF7F,0x29A500,0x67A552,0x1F7F00,0x4F7F3F,0x134C00,0x2F4C26,0x092600,0x172613,0x00FF00,0x7FFF7F,0x00A500,0x52A552,0x007F00,0x3F7F3F,
+        0x004C00,0x264C26,0x002600,0x132613,0x00FF3F,0x7FFF9F,0x00A529,0x52A567,0x007F1F,0x3F7F4F,0x004C13,0x264C2F,0x002609,0x135817,0x00FF7F,0x7FFFBF,
+        0x00A552,0x52A57C,0x007F3F,0x3F7F5F,0x004C26,0x264C39,0x002613,0x13581C,0x00FFBF,0x7FFFDF,0x00A57C,0x52A591,0x007F5F,0x3F7F6F,0x004C39,0x264C42,
+        0x00261C,0x135858,0x00FFFF,0x7FFFFF,0x00A5A5,0x52A5A5,0x007F7F,0x3F7F7F,0x004C4C,0x264C4C,0x002626,0x135858,0x00BFFF,0x7FDFFF,0x007CA5,0x5291A5,
+        0x005F7F,0x3F6F7F,0x00394C,0x26427E,0x001C26,0x135858,0x007FFF,0x7FBFFF,0x0052A5,0x527CA5,0x003F7F,0x3F5F7F,0x00264C,0x26397E,0x001326,0x131C58,
+        0x003FFF,0x7F9FFF,0x0029A5,0x5267A5,0x001F7F,0x3F4F7F,0x00134C,0x262F7E,0x000926,0x131758,0x0000FF,0x7F7FFF,0x0000A5,0x5252A5,0x00007F,0x3F3F7F,
+        0x00004C,0x26267E,0x000026,0x131358,0x3F00FF,0x9F7FFF,0x2900A5,0x6752A5,0x1F007F,0x4F3F7F,0x13004C,0x2F267E,0x090026,0x171358,0x7F00FF,0xBF7FFF,
+        0x5200A5,0x7C52A5,0x3F007F,0x5F3F7F,0x26004C,0x39267E,0x130026,0x1C1358,0xBF00FF,0xDF7FFF,0x7C00A5,0x9152A5,0x5F007F,0x6F3F7F,0x39004C,0x42264C,
+        0x1C0026,0x581358,0xFF00FF,0xFF7FFF,0xA500A5,0xA552A5,0x7F007F,0x7F3F7F,0x4C004C,0x4C264C,0x260026,0x581358,0xFF00BF,0xFF7FDF,0xA5007C,0xA55291,
+        0x7F005F,0x7F3F6F,0x4C0039,0x4C2642,0x26001C,0x581358,0xFF007F,0xFF7FBF,0xA50052,0xA5527C,0x7F003F,0x7F3F5F,0x4C0026,0x4C2639,0x260013,0x58131C,
+        0xFF003F,0xFF7F9F,0xA50029,0xA55267,0x7F001F,0x7F3F4F,0x4C0013,0x4C262F,0x260009,0x581317,0x000000,0x656565,0x666666,0x999999,0xCCCCCC,0xFFFFFF
+    };
     auto value=std::abs(index);
-    switch(value) {case 1:return QColor("#ff5555");case 2:return QColor("#ffce73");case 3:return QColor("#56d9bd");
-    case 4:return QColor("#66ddee");case 5:return QColor("#7ea7ff");case 6:return QColor("#dd88ee");case 7:return QColor("#dce7ef");}
-    return QColor::fromHsv(int((value*17)%360),160,230);
+    if(value<1||value>255)return {};
+    return QColor::fromRgb(table[value]);
 }
 QColor color(const Tags& t,bool layer=false) {
     if(!raw(t,420).isEmpty())return QColor::fromRgb(colorValue(t,420));
@@ -294,7 +318,7 @@ std::optional<Entity> convert(const Record& r,const DxfReadOptions& options,QHas
         if(intNum(t,70)&2)return {}; // Periodic curves require seam-aware sampling.
         double degreeValue=num(t,71),countValue=num(t,73),knotCountValue=num(t,72);
         if(degreeValue<1||degreeValue>8||degreeValue!=std::floor(degreeValue)||countValue<2||countValue!=std::floor(countValue)||knotCountValue!=std::floor(knotCountValue))return {};
-        if(countValue>options.maxVerticesPerEntity||knotCountValue>options.maxVerticesPerEntity+9)fail("DXF 单个对象的顶点数超过限制。");
+        if(countValue>options.maxVerticesPerEntity||knotCountValue>options.maxVerticesPerEntity+9)failBudget("DXF 单个对象的顶点数超过限制。");
         if(countValue>std::numeric_limits<int>::max()||knotCountValue>std::numeric_limits<int>::max())return {};
         int degree=int(degreeValue),count=int(countValue),knotCount=int(knotCountValue);
         if(count<=degree||knotCount!=count+degree+1)return {};
@@ -321,7 +345,7 @@ std::optional<Entity> convert(const Record& r,const DxfReadOptions& options,QHas
         };
         for(int span=degree;span<count;++span)if(knots[span]<knots[span+1]) {
             checkCancelled(options);
-            if(e.points.size()+samplesPerSpan+1>options.maxVerticesPerEntity)fail("DXF 样条预览顶点数超过限制。");
+            if(e.points.size()+samplesPerSpan+1>options.maxVerticesPerEntity)failBudget("DXF 样条预览顶点数超过限制。");
             if(e.points.size()+samplesPerSpan+1>maxPreviewPoints)return {};
             // Preserve discontinuities by declining unsupported full-multiplicity knots.
             if(span>degree){int multiplicity=0;for(int j=span;j>=0&&knots[j]==knots[span];--j)++multiplicity;if(multiplicity>degree)return {};}
@@ -348,7 +372,7 @@ std::optional<Entity> convert(const Record& r,const DxfReadOptions& options,QHas
             qsizetype end=i;while(end<t.size()&&t[end].code!=92&&t[end].code!=75)++end;
             auto loop=t.mid(i,end-i);double countValue=num(loop,93);
             if(countValue<2||countValue!=std::floor(countValue))return {};
-            if(countValue>options.maxVerticesPerEntity-totalVertices)fail("DXF 单个对象的顶点数超过限制。");
+            if(countValue>options.maxVerticesPerEntity-totalVertices)failBudget("DXF 单个对象的顶点数超过限制。");
             qsizetype count=qsizetype(countValue);totalVertices+=count;
             if(intNum(loop,73)!=1)return {};
             bool include=style==0||(style==1&&(flags&(1|16)))||(style==2&&(flags&1));
@@ -456,7 +480,8 @@ bool expandInsert(const Record& r,const Blocks& blocks,const DxfReadOptions& opt
             complete=false;expandInsert(dimensionReference(child),blocks,options,local,active,complete,layer,byBlock,depth+1,attributesCache,expandedBytes);
         }
         else {
-            auto e=convert(child,options,attributesCache);if(!e){complete=false;continue;}
+            std::optional<Entity> e;try{e=convert(child,options,attributesCache);}catch(const ReadBudgetExceeded&){throw;}catch(const std::runtime_error&){if(options.cancelled&&options.cancelled())throw;complete=false;continue;}
+            if(!e){complete=false;continue;}
             if(e->readOnly)complete=false;
             if(e->layer=="0")e->layer=layer;
             if(num(child.tags,62,256)==0&&!e->color.isValid())e->color=byBlock;
@@ -590,7 +615,16 @@ Tags dimensionBlock(const Entity& e,QString name,int units) {
     for(const auto& part:dimension::graphics(e,units))t+=fresh(part);
     t+={tag(0,"ENDBLK"),tag(100,"AcDbEntity"),tag(8,e.layer),tag(100,"AcDbBlockEnd")};return t;
 }
-Tags newLayer(const Layer& l) {return {tag(0,"LAYER"),tag(100,"AcDbSymbolTableRecord"),tag(100,"AcDbLayerTableRecord"),tag(2,l.name),tag(70,l.locked?4.:0.),tag(62,l.visible?7.:-7.),tag(6,"CONTINUOUS"),tag(420,double(l.color.rgb()&0xffffff)),tag(370,std::round(l.lineweight*100))};}
+int lineweightEnum(double hundredths) {
+    // Snap to the nearest legal DXF lineweight enumeration (1/100 mm). Negative
+    // BYLAYER/BYBLOCK/DEFAULT codes and non-finite values fall back to 0.
+    static const int values[]={0,5,9,13,15,18,20,25,30,35,40,50,53,60,70,80,90,100,106,120,140,158,200,211};
+    if(!std::isfinite(hundredths)||hundredths<=0)return 0;
+    int best=0;double distance=hundredths;
+    for(int v:values){double delta=std::abs(hundredths-v);if(delta<distance){distance=delta;best=v;}}
+    return best;
+}
+Tags newLayer(const Layer& l) {return {tag(0,"LAYER"),tag(100,"AcDbSymbolTableRecord"),tag(100,"AcDbLayerTableRecord"),tag(2,l.name),tag(70,l.locked?4.:0.),tag(62,l.visible?7.:-7.),tag(6,"CONTINUOUS"),tag(420,double(l.color.rgb()&0xffffff)),tag(370,double(lineweightEnum(l.lineweight*100)))};}
 QByteArray encode(const Tags& t){QByteArray out;for(const auto& p:t){out+=QByteArray::number(p.code);out+='\n';out+=p.raw;out+='\n';}return out;}
 }
 QVector<Entity> DxfAdapter::panelSplineEdges(const Document& document,const QVector<Entity>& selected,double maxDeviationMm) {
@@ -667,7 +701,7 @@ Document DxfAdapter::parse(const QByteArray& bytes,const DxfReadOptions& options
     d.units=0;QHash<QString,QByteArray> attributesCache;qsizetype expandedBytes=0;
     for(const auto& r:recs){auto layer=str(r.tags,8);if(!layer.isEmpty())d.sourceLayerKeys[layer].insert(r.key);}
     for(qsizetype i=0;i<tags.size();++i)if(tags[i].code==9&&string(tags[i].raw)=="$INSUNITS"&&i+1<tags.size())d.units=intNum(tags.mid(i+1,1),70);
-    QMap<QString,int> skipped;int partialInserts=0,splinePreviews=0,textPreviews=0,dimensionPreviews=0,dimensionTextEditors=0,paperEntities=0,complexOutlines=0,patternHatchPreviews=0;
+    QMap<QString,int> skipped;int partialInserts=0,splinePreviews=0,textPreviews=0,dimensionPreviews=0,dimensionTextEditors=0,paperEntities=0,complexOutlines=0,patternHatchPreviews=0,badGeometry=0;
     Blocks blocks;QString blockName;
     for(const auto& r:recs)if(r.section=="BLOCKS") {
         checkCancelled(options);
@@ -681,7 +715,7 @@ Document DxfAdapter::parse(const QByteArray& bytes,const DxfReadOptions& options
         if(r.type=="SECTION"&&r.section=="ENTITIES")entitiesSection=true;
         if(r.type=="EOF")eof=true;
         if(r.section=="TABLES"&&r.type=="LAYER") {
-            Layer l;l.name=str(r.tags,2);l.color=color(r.tags,true);int flags=intNum(r.tags,70);l.visible=num(r.tags,62,7)>0&&!(flags&1);l.locked=flags&4;l.lineweight=std::max(0.05,num(r.tags,370,25)/100);d.layers.insert(l.name,l);
+            Layer l;l.name=str(r.tags,2);l.color=color(r.tags,true);int flags=intNum(r.tags,70);l.visible=num(r.tags,62,7)>0&&!(flags&1);l.locked=flags&4;l.lineweight=std::max(0.05,lineweightEnum(num(r.tags,370,25))/100.);d.layers.insert(l.name,l);
         }
         if(r.section=="ENTITIES"&&r.type!="SECTION"&&r.type!="ENDSEC"&&!model(r))++paperEntities;
         if(model(r)&&r.type!="SECTION"&&r.type!="ENDSEC") {
@@ -721,7 +755,7 @@ Document DxfAdapter::parse(const QByteArray& bytes,const DxfReadOptions& options
                 } else skipped[r.type]++;
                 continue;
             }
-            auto e=convert(r,options,&attributesCache);
+            std::optional<Entity> e;try{e=convert(r,options,&attributesCache);}catch(const ReadBudgetExceeded&){throw;}catch(const std::runtime_error&){if(options.cancelled&&options.cancelled())throw;++badGeometry;continue;}
             if(e){if(e->kind==Kind::SplinePreview)++splinePreviews;if(e->kind==Kind::Text&&e->readOnly)++textPreviews;if(r.type=="HATCH"&&e->kind==Kind::Polyline)++patternHatchPreviews;if(e->readOnly)e->sourceKey=r.key+"/preview";d.load(*e);
                 if(!e->readOnly)d.importedKeys.insert(r.key);
             }else skipped[r.type]++;
@@ -733,6 +767,7 @@ Document DxfAdapter::parse(const QByteArray& bytes,const DxfReadOptions& options
         else if(e.kind==Kind::Hatch)for(qsizetype i=0;i<e.hatchLoops.size();++i){auto begin=e.hatchLoops[i],end=i+1<e.hatchLoops.size()?e.hatchLoops[i+1]:e.points.size();if(begin<0||end<=begin||end>e.points.size())continue;Entity loop;loop.kind=Kind::Polyline;loop.closed=true;loop.points=e.points.mid(begin,end-begin);loop.bulges=e.bulges.mid(begin,end-begin);geo::TessellationStatus status;loop.outline(0.001,&status);if(status.budgetExceeded){++complexOutlines;break;}}}
     d.sourceLayers=d.layers;
     for(auto it=skipped.begin();it!=skipped.end();++it)d.warnings.append(QString("%1 × %2 暂不显示/编辑，保存时保留源记录。").arg(it.key()).arg(it.value()));
+    if(badGeometry)d.warnings.append(QString("已跳过 %1 个几何数据非法的对象；保存时保留源记录。").arg(badGeometry));
     if(partialInserts)d.warnings.append(QString("%1 个块部分显示；为保护原始数据，这些块只读，保存时保留原始块引用。").arg(partialInserts));
     if(splinePreviews)d.warnings.append(QString("SPLINE × %1 为近似只读预览，不参与捕捉、长度和工程间距计算；保存时保留原记录。").arg(splinePreviews));
     if(patternHatchPreviews)d.warnings.append(QString("图案 HATCH × %1 仅显示闭合边界，不显示填充线；为只读预览，不参与拼版或工程检查，保存时保留原记录。").arg(patternHatchPreviews));
@@ -875,7 +910,7 @@ QByteArray DxfAdapter::serialize(const Document& d) {
                 set(r.tags,62,QByteArray::number(l.visible?std::abs(aci):-std::abs(aci)));
             }
             if(l.color!=original.color)set(r.tags,420,QByteArray::number(l.color.rgb()&0xffffff));
-            if(l.lineweight!=original.lineweight)set(r.tags,370,QByteArray::number(int(std::round(l.lineweight*100))));
+            if(l.lineweight!=original.lineweight)set(r.tags,370,QByteArray::number(lineweightEnum(l.lineweight*100)));
         }
         if(r.type=="TABLE"&&table=="LAYER")layerTable=true;
         if(r.type=="ENDTAB"&&table=="LAYER")for(const auto& l:d.layers)if(!layerNames.contains(l.name))out+=newLayer(l);
@@ -913,21 +948,25 @@ QByteArray DxfAdapter::serialize(const Document& d) {
     // CADWB XDATA requires an application registry entry. Insert before TABLES end.
     bool hasApp=false;for(const auto& r:recs)if(r.type=="APPID"&&str(r.tags,2)=="CADWB")hasApp=true;
     bool dimensions=false;for(const auto& e:d.entities)if(e.kind==Kind::Dimension)dimensions=true;
+    // Parse the output stream once; the APPID and handle passes reuse these records.
+    auto handled=records(out,{},false);
     if(dimensions&&!hasApp){
-        auto rebuilt=records(out);Tags registered;bool inserted=false;QString registryTable;
-        for(const auto& r:rebuilt){
+        QVector<Record> registered;bool inserted=false;QString registryTable;
+        for(const auto& r:handled){
             if(r.type=="TABLE")registryTable=str(r.tags,2);
             if(!inserted&&r.type=="ENDTAB"&&registryTable=="APPID"){
-                registered+={tag(0,"APPID"),tag(100,"AcDbSymbolTableRecord"),tag(100,"AcDbRegAppTableRecord"),tag(2,"CADWB"),tag(70,0.)};inserted=true;
+                registered.append({r.section,"APPID",QString::number(registered.size()),{tag(0,"APPID"),tag(100,"AcDbSymbolTableRecord"),tag(100,"AcDbRegAppTableRecord"),tag(2,"CADWB"),tag(70,0.)}});inserted=true;
             }
             if(!inserted&&r.section=="TABLES"&&r.type=="ENDSEC"){
-                registered+={tag(0,"TABLE"),tag(2,"APPID"),tag(70,1.),tag(0,"APPID"),tag(100,"AcDbSymbolTableRecord"),tag(100,"AcDbRegAppTableRecord"),tag(2,"CADWB"),tag(70,0.),tag(0,"ENDTAB")};inserted=true;
-            }registered+=r.tags;
+                registered.append({r.section,"TABLE",QString::number(registered.size()),{tag(0,"TABLE"),tag(2,"APPID"),tag(70,1.)}});
+                registered.append({r.section,"APPID",QString::number(registered.size()),{tag(0,"APPID"),tag(100,"AcDbSymbolTableRecord"),tag(100,"AcDbRegAppTableRecord"),tag(2,"CADWB"),tag(70,0.)}});
+                registered.append({r.section,"ENDTAB",QString::number(registered.size()),{tag(0,"ENDTAB")}});inserted=true;
+            }registered.append(r);
             if(r.type=="ENDTAB")registryTable.clear();
-        }out=registered;
+        }handled=registered;
     }
     // Assign unique handles to newly created entities/table entries, and table owners.
-    auto handled=records(out,{},false);quint64 nextHandle=1;
+    quint64 nextHandle=1;
     for(const auto& r:handled) {
         if(r.section=="HEADER") {
             // HANDSEED is already the next unused handle, not an allocated one.
@@ -940,11 +979,11 @@ QByteArray DxfAdapter::serialize(const Document& d) {
             bool ok=false;auto handle=pair.raw.toULongLong(&ok,16);if(ok)nextHandle=std::max(nextHandle,handle+1);
         }
     }
-    for(auto& r:handled){if(r.type=="TABLE"||r.type=="LAYER"||r.type=="APPID"||r.section=="ENTITIES"||r.section=="BLOCKS"){
+    for(auto& r:handled){if(!legacy&&(r.type=="TABLE"||r.type=="LAYER"||r.type=="APPID"||r.section=="ENTITIES"||r.section=="BLOCKS")){
         if(r.type=="SECTION"||r.type=="ENDSEC"||r.type=="ENDTAB")continue;
         if(raw(r.tags,5).isEmpty())r.tags.insert(1,tag(5,QString::number(nextHandle++,16).toUpper()));
     }}
-    for(auto& r:handled)if(r.type=="BLOCK_RECORD"&&raw(r.tags,5).isEmpty())r.tags.insert(1,tag(5,QString::number(nextHandle++,16).toUpper()));
+    for(auto& r:handled)if(!legacy&&r.type=="BLOCK_RECORD"&&raw(r.tags,5).isEmpty())r.tags.insert(1,tag(5,QString::number(nextHandle++,16).toUpper()));
     QHash<QString,QByteArray> blockOwners;
     for(const auto& r:handled)if(r.type=="BLOCK_RECORD")blockOwners.insert(str(r.tags,2),raw(r.tags,5));
     QByteArray blockOwner;
@@ -965,10 +1004,10 @@ QByteArray DxfAdapter::serialize(const Document& d) {
     bool seedWritten=false;
     for(auto& r:handled) {
         if(r.section=="HEADER") {
-            for(qsizetype i=0;i+1<r.tags.size();++i)if(r.tags[i].code==9&&string(r.tags[i].raw)=="$HANDSEED") {
+            if(!legacy)for(qsizetype i=0;i+1<r.tags.size();++i)if(r.tags[i].code==9&&string(r.tags[i].raw)=="$HANDSEED") {
                 r.tags[i+1]=tag(5,QString::number(nextHandle,16).toUpper());seedWritten=true;
             }
-            if(r.type=="ENDSEC"&&!seedWritten)out+={tag(9,"$HANDSEED"),tag(5,QString::number(nextHandle,16).toUpper())};
+            if(!legacy&&r.type=="ENDSEC"&&!seedWritten)out+={tag(9,"$HANDSEED"),tag(5,QString::number(nextHandle,16).toUpper())};
         }
         out+=r.tags;
     }

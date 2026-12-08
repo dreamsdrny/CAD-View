@@ -10,7 +10,7 @@
 #include <QRectF>
 #include <QFutureWatcher>
 
-class QTabWidget;class QTimer;class QPushButton;class QLabel;class QTableWidget;class QComboBox;class QSpinBox;class QDoubleSpinBox;class QCheckBox;
+class QTabWidget;class QTimer;class QPushButton;class QLabel;class QTableWidget;class QComboBox;class QSpinBox;class QDoubleSpinBox;class QCheckBox;class QProgressDialog;
 namespace cad::ui {
 class CadCanvas;
 class MaterialPlanSection;
@@ -18,7 +18,7 @@ class PanelizationDialog : public QDialog {
 public:
     PanelizationDialog(const Document& source,const QSet<EntityId>& selection,QString converter,QWidget* parent=nullptr);
     ~PanelizationDialog() override;
-    Document outputDocument() const;
+    Document outputDocument();
     void accept() override;
     // The merged material tab uses this callback so generated material drawings
     // open in the main window instead of a separate material dialog.
@@ -65,8 +65,11 @@ private:
     QTabWidget* tabs_;
     QTabWidget* modes_;
     QPushButton *zoomIn_,*zoomOut_,*zoomFit_,*fullscreen_;
-    QTimer* previewTimer_;
+    QTimer* regenerateTimer_;
     std::optional<Document> generated_;
+    // Parsed once per interaction; every input mutation marks it dirty so the
+    // generate / fromPanel / outputDocument reads in one regenerate share it.
+    mutable std::optional<engineering::panel::Options> optionsCache_;
     QVector<Entity> candidates_;
     // Measurable geometry of the current input, in millimetres: used to offer
     // the remaining artwork for arraying and to detect a candidate that is
@@ -90,6 +93,12 @@ private:
     std::shared_ptr<std::atomic_bool> optimizeCancelled_;
     QFutureWatcher<engineering::panel::OptimizeResult> optimizeWatcher_;
     QPushButton *optimize_=nullptr,*cancelOptimize_=nullptr;
+    // Export runs in a worker so DXF / ODA writing never blocks the GUI. PDF is
+    // rendered to bytes on the GUI thread first (QWidget rendering is GUI-only).
+    struct ExportJob {QStringList written;QString error;bool cancelled=false;};
+    std::shared_ptr<std::atomic_bool> exportCancelled_;
+    QFutureWatcher<ExportJob> exportWatcher_;
+    QProgressDialog* exportProgress_=nullptr;
     void startOptimize();
     void startAutoPanel();
     void startNest();
@@ -99,6 +108,7 @@ private:
     void previewModeCandidate();
     void applyModeCandidate();
     void cancelOptimizeAndWait();
+    void cancelExportAndWait();
     void confirmContour();
     void automaticPanel();
     bool confirmOutputContour();
@@ -120,6 +130,12 @@ private:
     QString coverageMessage() const;
     QString candidateRole(int index) const;
     void regenerate();
+    // Restart-style debounce: input changes coalesce into one regenerate so
+    // geometry generation does not run on every spin-box keystroke.
+    void scheduleRegenerate();
+    // Run a pending debounced regenerate now: explicit actions (search, apply,
+    // export, drag picking, output) must never observe stale geometry.
+    void flushRegenerate();
     void updatePreview();
     void addBridge(engineering::panel::Bridge bridge);
     void editSuggestedBridges();

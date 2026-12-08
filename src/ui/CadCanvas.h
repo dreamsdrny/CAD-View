@@ -3,10 +3,11 @@
 #include "core/Measure.h"
 #include <QWidget>
 #include <QPainterPath>
+#include <QStringList>
 #include <memory>
 
 namespace cad::ui {
-enum class Tool {Select,Line,Polyline,Rectangle,Circle,Arc,Ellipse,Text,Move,Copy,Mirror,Distance,Gap,Horizontal,Vertical,Continuous,Angle,Coordinate,Dimension,Zoom};
+enum class Tool {Select,Line,Polyline,Rectangle,Circle,Arc,Ellipse,Text,Move,Copy,Mirror,Distance,Gap,Horizontal,Vertical,Continuous,Angle,Coordinate,Dimension,Zoom,PointGap,Radius,LineAngle};
 class CadCanvas : public QWidget {
     Q_OBJECT
 public:
@@ -32,6 +33,14 @@ public:
     void zoomBy(double factor);
     double zoomScale() const {return scale_;}
     void setTool(Tool tool);
+    // View navigation: history-backed zoom restore and fit-to-selection.
+    void zoomPrevious();
+    void zoomToSelection();
+    double viewScale() const {return scale_;}
+    QPointF viewCenter() const {return center_;}
+    // Magnifier loupe: hold M on the canvas, or toggle from the View menu.
+    void setLoupe(bool on);
+    bool loupeActive() const {return loupe_;}
     void acceptPoint(QPointF point);
     void finish(bool closed=false);
     void deleteSelection();
@@ -39,11 +48,14 @@ public:
     void redo();
     void selectIds(QSet<EntityId> ids);
     void centerOnSelection();
-    void renderDocument(QPainter& painter,QRectF target,bool darkBackground=false);
+    void renderDocument(QPainter& painter,QRectF target,bool darkBackground=false,QStringList* warnings=nullptr);
     static QString toolName(Tool tool);
     // document=nullptr keeps the legacy single-unit label; otherwise dimension
     // labels carry a dual mm / mil readout.
     static QPainterPath pathFor(const Entity& entity, const Document* document = nullptr);
+    // budgetFallback (optional) reports that tessellation exceeded its budget and
+    // the path degraded to the entity bounding box; screen and PDF share this path.
+    static QPainterPath pathFor(const Entity& entity, const Document* document, bool* budgetFallback);
 signals:
     void documentChanged();
     void selectionChanged();
@@ -64,9 +76,18 @@ protected:
     void mouseMoveEvent(QMouseEvent*) override;
     void mouseReleaseEvent(QMouseEvent*) override;
     void keyPressEvent(QKeyEvent*) override;
+    void keyReleaseEvent(QKeyEvent*) override;
 private:
-    struct Cached {Entity entity;QPainterPath path;bool pathReady=false;};
+    // GUI-thread-only caches; Document value snapshots shared with worker threads
+    // must stay free of mutable caches. box caches bounds(), pathUnits stamps the
+    // units a dimension path was built with (unit changes force a full synchronize).
+    struct Cached {Entity entity;QPainterPath path;bool pathReady=false;QRectF box;bool boxReady=false;int pathUnits=0;bool budgetFallback=false;};
     QHash<EntityId,Cached> cache_;
+    QSet<EntityId> budgetWarned_;
+    // Original paths of the dragged selection, captured once at drag start so move
+    // previews only translate and mirror previews transform instead of re-tessellating.
+    struct DragGhost {Entity entity;QPainterPath path;bool transformable=false;};
+    QVector<DragGhost> dragGhosts_;
     SpatialIndex index_;
     Tool tool_=Tool::Select;
     QVector<QPointF> points_;
@@ -77,17 +98,28 @@ private:
     QPointF lastPan_,dragStart_,dragEnd_,lastMouseScreen_;
     std::optional<QPair<QPointF,QString>> snapPoint_;
     EntityId gapFirst_=0, gapHover_=0;
+    EntityId angleFirst_=0,angleHover_=0,radiusHover_=0,pointGapHover_=0;
+    std::optional<measure::Gap> pointGapPreview_;
+    bool loupe_=false;
+    // {center, scale} snapshots taken before significant view changes; ZOOM P pops.
+    QVector<QPair<QPointF,double>> viewHistory_;
     EntityId draggedText_=0;
     QPointF textDragStart_,textDragDelta_;
     std::optional<measure::Gap> gapPreview_;
     QTransform viewTransform() const;
     const QPainterPath& cachedPath(EntityId id);
+    const QRectF& cachedBounds(EntityId id);
+    void warnBudgetFallback(EntityId id,bool fallback);
     QPointF constrained(QPointF point);
     void refreshCursorFromMouse();
     EntityId add(Entity entity);
     EntityId pickEntity(QPointF modelPosition, bool measurableOnly = false);
     EntityId pickTextForEditing(QPointF modelPosition);
     void pickForGap(QPointF modelPosition);
+    void pickForRadius(QPointF modelPosition);
+    void pickForLineAngle(QPointF modelPosition);
+    void pickForPointGap(QPointF modelPosition);
+    void rememberView();
     QString gapReport(const Entity& first, const Entity& second, const measure::Gap& result) const;
 };
 }

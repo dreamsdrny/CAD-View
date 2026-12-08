@@ -10,10 +10,12 @@ Entity offset(const Entity& e,double amount) {
     auto r=clone(e);
     if(e.kind==Kind::Circle) {r.radius+=amount;if(r.radius<=geo::epsilon)fail("偏移后的半径必须大于 0。");}
     else if(e.kind==Kind::Line) {
+        if(e.points.size()!=2)fail("直线数据不完整，无法偏移。");
         auto d=e.points[1]-e.points[0];double n=geo::length({},d);
         if(n<geo::epsilon)fail("零长度直线无法偏移。");
         r.translate(QPointF(-d.y(),d.x())*(amount/n));
     } else if((e.kind==Kind::Polyline||e.kind==Kind::Rectangle)&&e.closed) {
+        if(e.points.size()<3)fail("闭合轮廓至少需要 3 个顶点。");
         for(auto b:e.bulges)if(std::abs(b)>geo::epsilon)fail("首版闭合轮廓偏移不支持圆弧段。");
         double positive=0,negative=0;
         for(qsizetype i=0;i<e.points.size();++i) {
@@ -55,6 +57,7 @@ QVector<Entity> explode(const Entity& e) {
 Entity join(const QVector<Entity>& lines,double tolerance) {
     if(lines.size()<2)fail("至少选择两条端点连续的直线。");
     for(const auto& e:lines){if(e.kind!=Kind::Line||e.layer!=lines[0].layer)fail("合并需要同图层直线。");
+        if(e.points.size()!=2)fail("合并需要有效的两点直线。");
         if(!e.sourceKey.isEmpty()||!e.sourceAttributes.isEmpty())fail("合并源 DXF 直线可能丢失线型或扩展属性，请先在专业 CAD 中处理。");
         if(e.color!=lines[0].color)fail("合并直线的颜色属性不同，请先统一属性。");}
     Entity result=clone(lines[0]);result.kind=Kind::Polyline;

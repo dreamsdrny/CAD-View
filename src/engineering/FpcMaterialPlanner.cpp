@@ -91,9 +91,10 @@ QString quote(QString s){
 Entity rectangle(QRectF box,QString layer) {Entity e;e.kind=Kind::Polyline;e.closed=true;e.layer=layer;e.points={box.topLeft(),box.topRight(),box.bottomRight(),box.bottomLeft()};return e;}
 }
 QRectF workArea(const Material& m) {validateMaterial(m);return {m.left,m.bottom,m.width-m.left-m.right,m.height-m.bottom-m.top};}
-QVector<Layout> pack(const Material& m,double w,double h) {
+QVector<Layout> pack(const Material& m,double w,double h,QStringList* diagnostics) {
     auto work=workArea(m);SetSpec spec;spec.width=w;spec.height=h;validateSet(spec);
     QVector<Layout> result;
+    auto note=[&](const QString& text){if(diagnostics&&!text.isEmpty()&&!diagnostics->contains(text)&&diagnostics->size()<40)diagnostics->append(text);};
     auto append=[&](Layout layout){if(layout.placements.isEmpty())return;for(const auto& existing:result)if(existing.placements.size()==layout.placements.size()&&existing.method==layout.method)return;result.append(std::move(layout));};
     append(grid(work,w,h,m.gapX,m.gapY,0));
     if(m.allowRotate)append(grid(work,h,w,m.gapX,m.gapY,90));
@@ -131,16 +132,16 @@ QVector<Layout> pack(const Material& m,double w,double h) {
         double reserve=(side?m.coupon.width:m.coupon.height)+m.coupon.clearance;
         if(side)reserved.left+=reserve;else reserved.bottom+=reserve;
         if(reserved.width-reserved.left-reserved.right<=0||reserved.height-reserved.bottom-reserved.top<=0)continue;
-        for(auto l:pack(reserved,w,h)){l.method+=side?" + 纵向阻抗条预留":" + 横向阻抗条预留";append(std::move(l));}
+        for(auto l:pack(reserved,w,h,diagnostics)){l.method+=side?" + 纵向阻抗条预留":" + 横向阻抗条预留";append(std::move(l));}
     }
     if(m.breaks.enabled&&(m.breaks.horizontalLines||m.breaks.verticalLines)) {
         append(breakGrid(work,w,h,m,0));
         if(m.allowRotate)append(breakGrid(work,w,h,m,90));
     }
-    if(m.coupon.enabled){QVector<Layout> admitted;for(auto l:result)if(placeCoupons(m,l))admitted.append(std::move(l));result=std::move(admitted);}
+    if(m.coupon.enabled){QVector<Layout> admitted;for(auto l:result){if(placeCoupons(m,l))admitted.append(std::move(l));else note(l.warning);}result=std::move(admitted);}
     if(m.breaks.enabled&&(m.breaks.horizontalLines||m.breaks.verticalLines)) {
         QVector<Layout> admitted;
-        for(auto l:result){try{findBreaks(m,l);admitted.append(std::move(l));}catch(const std::exception&){}}
+        for(auto l:result){try{findBreaks(m,l);admitted.append(std::move(l));}catch(const std::exception& e){note(QString("中裁校验过滤排布：%1").arg(QString::fromUtf8(e.what())));}}
         result=std::move(admitted);
     }
     std::stable_sort(result.begin(),result.end(),[](const Layout& a,const Layout& b){return a.placements.size()>b.placements.size();});
@@ -242,7 +243,7 @@ SearchResult search(const Material& m,const Entity& pcs,const panel::Options& pr
             if(timer.elapsed()>45000){output.truncated=true;return;}
             if(seen.contains(key))return;
             seen.insert(key);
-            try{auto layouts=pack(m,s.width,s.height);if(!layouts.isEmpty()){if(proposalPlacements+layouts.first().placements.size()>200000){output.truncated=true;return;}proposalPlacements+=layouts.first().placements.size();proposals.append({s,layouts.first(),calculate(m,s,layouts.first())});}}catch(const std::exception&){++output.rejectedGeometry;}
+            try{auto layouts=pack(m,s.width,s.height,&output.notes);if(!layouts.isEmpty()){if(proposalPlacements+layouts.first().placements.size()>200000){output.truncated=true;return;}proposalPlacements+=layouts.first().placements.size();proposals.append({s,layouts.first(),calculate(m,s,layouts.first())});}}catch(const std::exception&){++output.rejectedGeometry;}
         };
         auto o=process;o.independent=false;o.placements.clear();o.rows=rows;o.columns=cols;o.rotation=angle;o.fixedPanel=false;o.fitCount=false;o.rowOffset=0;o.explicitPitch=false;o.alternateRows=false;o.alternateColumns=false;o.bridges.clear();
         if(process.explicitPitch){o.gapX=o.gapY=std::max(2.,process.minimumGap);}
@@ -272,7 +273,7 @@ SearchResult search(const Material& m,const Entity& pcs,const panel::Options& pr
         const auto& p=proposals[validationOrder[i]];
         try {
             auto r=panel::generate(p.set.source,p.set.options,false);
-            auto s=fromPanel(p.set.name,r,p.set.options);auto layouts=pack(m,s.width,s.height);
+            auto s=fromPanel(p.set.name,r,p.set.options);auto layouts=pack(m,s.width,s.height,&output.notes);
             if(layouts.isEmpty())continue;
             // Keep alternative orientations/mixed shelves for every admitted SET.
             for(const auto& layout:layouts) {

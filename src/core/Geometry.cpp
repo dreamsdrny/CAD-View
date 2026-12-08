@@ -85,6 +85,8 @@ std::optional<Arc> bulgeArc(QPointF a,QPointF b,double bulge) {
 }
 TessellationStatus tessellationStatus(double radius,double sweepRadians,double tolerance,int minSegments,int maxSegments,int& count) {
     TessellationStatus status;
+    // Non-finite inputs must never reach int(NaN) (UB); report them as budget failures.
+    if(!std::isfinite(radius)||!std::isfinite(sweepRadians)||!std::isfinite(tolerance)){count=minSegments;status.budgetExceeded=true;return status;}
     if(radius<=0||sweepRadians==0){count=minSegments;return status;}
     double step=4*std::asin(std::sqrt(std::clamp(tolerance/(2*radius),0.0,1.0)));
     double required=step>0?std::ceil(std::abs(sweepRadians)/step):std::numeric_limits<double>::infinity();
