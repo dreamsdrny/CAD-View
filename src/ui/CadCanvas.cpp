@@ -29,7 +29,7 @@ QPainterPath textHitArea(const Entity& e,const QPainterPath& glyphs) {
 CadCanvas::CadCanvas(std::shared_ptr<Document> d,QWidget* parent):QWidget(parent),document(std::move(d)) {
     qRegisterMetaType<QVector<EntityId>>();
     setMouseTracking(true);setFocusPolicy(Qt::StrongFocus);setMinimumSize(320,240);
-    setToolTip("方向键移动图纸 · Shift 加速 · Ctrl 微调 · + / - 缩放 · 滚轮缩放 · 中键拖动平移 · Home 显示全部");
+    setToolTip("方向键移动视图（↑ 查看上方）· Shift 加速 · Ctrl 微调 · + / - 缩放 · 滚轮缩放 · 中键拖动平移 · Home 显示全部");
     synchronize();
 }
 QTransform CadCanvas::viewTransform() const {
@@ -97,6 +97,7 @@ QPainterPath CadCanvas::pathFor(const Entity& e, const Document* document, bool*
     if(!points.isEmpty()){path.moveTo(points[0]);for(qsizetype i=1;i<points.size();++i)path.lineTo(points[i]);if(e.isClosed())path.closeSubpath();}return path;
 }
 void CadCanvas::synchronize() {
+    drawingBounds_.reset();
     // Keep geometry snapshots, but defer path generation until an entity is visible,
     // hit-tested or exported. Large drawings often contain mostly off-screen objects.
     // A concrete change log allows incremental cache/index updates; load(), layer or
@@ -124,7 +125,7 @@ void CadCanvas::synchronize() {
             else{index_.remove(id);selection.remove(id);}
         }
     }
-    update();emit selectionChanged();
+    update();emit selectionChanged();emit viewChanged();
 }
 const QPainterPath& CadCanvas::cachedPath(EntityId id) {
     auto it=cache_.find(id);
@@ -180,7 +181,12 @@ void CadCanvas::zoomToSelection() {
 }
 void CadCanvas::setLoupe(bool on) {loupe_=on;update();}
 void CadCanvas::fitDrawing() {
-    fitRegion(document->bounds());
+    if(!drawingBounds_)drawingBounds_=document->bounds();
+    fitRegion(*drawingBounds_);
+}
+double CadCanvas::fittedZoomScale() const {
+    if(!drawingBounds_)drawingBounds_=document->bounds();
+    return std::clamp(0.85*std::min(width()/std::max(10.,drawingBounds_->width()),height()/std::max(10.,drawingBounds_->height())),1e-5,1e5);
 }
 void CadCanvas::fitRegion(QRectF b) {rememberView();b=b.normalized();center_=b.center();scale_=std::clamp(std::min(width()/std::max(10.,b.width()),height()/std::max(10.,b.height()))*0.85,1e-5,1e5);update();emit viewChanged();}
 void CadCanvas::panByPixels(QPointF delta) {
@@ -573,7 +579,7 @@ void CadCanvas::mouseDoubleClickEvent(QMouseEvent* e) {
 }
 void CadCanvas::mouseMoveEvent(QMouseEvent* e) {
     lastMouseScreen_=e->position();hasMouseScreen_=true;
-    if(panning_){center_+=modelAt(lastPan_)-modelAt(e->position());lastPan_=e->position();}
+    if(panning_){center_+=modelAt(lastPan_)-modelAt(e->position());lastPan_=e->position();emit viewChanged();}
     if(dragging_)dragEnd_=e->position();
     if(draggedText_)textDragDelta_=modelAt(e->position())-modelAt(textDragStart_);
     hasCursor_=true;cursor_=constrained(modelAt(e->position()));emit coordinates(cursor_);
@@ -661,10 +667,13 @@ void CadCanvas::keyPressEvent(QKeyEvent* e) {
     if(e->matches(QKeySequence::Undo)){undo();e->accept();return;}
     if(e->matches(QKeySequence::Redo)){redo();e->accept();return;}
     double step=e->modifiers().testFlag(Qt::ShiftModifier)?240.:e->modifiers().testFlag(Qt::ControlModifier)?12.:48.;
-    if(e->key()==Qt::Key_Left){panByPixels({-step,0});e->accept();}
-    else if(e->key()==Qt::Key_Right){panByPixels({step,0});e->accept();}
+    // Arrow keys move the VIEW, not the sheet: Up reveals the area above, so the
+    // drawing itself moves down on screen. This matches scrolling expectations.
+    if(e->key()==Qt::Key_Left){panByPixels({step,0});e->accept();}
+    else if(e->key()==Qt::Key_Right){panByPixels({-step,0});e->accept();}
     else if(e->key()==Qt::Key_Up){panByPixels({0,step});e->accept();}
     else if(e->key()==Qt::Key_Down){panByPixels({0,-step});e->accept();}
+    else if(e->key()==Qt::Key_Home){fitDrawing();e->accept();}
     else if(e->key()==Qt::Key_Plus||e->key()==Qt::Key_Equal){zoomBy(1.2);e->accept();}
     else if(e->key()==Qt::Key_Minus){zoomBy(1/1.2);e->accept();}
     else if(e->key()==Qt::Key_Escape)setTool(Tool::Select);

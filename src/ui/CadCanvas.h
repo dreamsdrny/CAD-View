@@ -32,6 +32,8 @@ public:
     // around the viewport centre.
     void zoomBy(double factor);
     double zoomScale() const {return scale_;}
+    // Cached document extent, invalidated by synchronize(), not by panning.
+    double fittedZoomScale() const;
     void setTool(Tool tool);
     // View navigation: history-backed zoom restore and fit-to-selection.
     void zoomPrevious();
@@ -97,6 +99,7 @@ private:
     QPointF center_{},cursor_{};
     QPointF origin_{};
     double scale_=8;
+    mutable std::optional<QRectF> drawingBounds_;
     bool panning_=false,dragging_=false,hasCursor_=false,hasMouseScreen_=false;
     QPointF lastPan_,dragStart_,dragEnd_,lastMouseScreen_;
     std::optional<QPair<QPointF,QString>> snapPoint_;

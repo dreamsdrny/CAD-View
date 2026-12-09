@@ -17,6 +17,11 @@
 #include <QMessageBox>
 #include <QTimer>
 #include <QInputDialog>
+#include <QMimeData>
+#include <QUrl>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QScrollArea>
 #include <QAction>
 #include "branding/AppBrand.h"
 #include "GenesisFixture.h"
@@ -989,9 +994,9 @@ private slots:
             QTest::keyClick(&canvas,Qt::Key_Left,modifiers);
             return delta;
         };
-        QVERIFY(std::abs(panDelta(Qt::NoModifier).x()-48)<0.5);
-        QVERIFY(std::abs(panDelta(Qt::ShiftModifier).x()-240)<0.5);
-        QVERIFY(std::abs(panDelta(Qt::ControlModifier).x()-12)<0.5);
+        QVERIFY(std::abs(panDelta(Qt::NoModifier).x()+48)<0.5);
+        QVERIFY(std::abs(panDelta(Qt::ShiftModifier).x()+240)<0.5);
+        QVERIFY(std::abs(panDelta(Qt::ControlModifier).x()+12)<0.5);
 
         auto beforeDown=canvas.screenAt(probe);QTest::keyClick(&canvas,Qt::Key_Down);
         QVERIFY(beforeDown.y()-canvas.screenAt(probe).y()>47.5);
@@ -1008,9 +1013,101 @@ private slots:
         QTest::keyClick(input,Qt::Key_Left);QTest::keyClicks(input,"3");
         QCOMPARE(input->text(),QString("132"));QCOMPARE(c->screenAt(centre),beforeTyping);
 
-        QAction* panRight=nullptr;for(auto* a:window.findChildren<QAction*>())if(a->text()==QString::fromUtf8("向右移动图纸（→）")){panRight=a;break;}
-        QVERIFY(panRight);panRight->trigger();QVERIFY(c->screenAt(centre).x()-beforeTyping.x()>47.5);
+        QAction* panRight=nullptr;for(auto* a:window.findChildren<QAction*>())if(a->text()==QString::fromUtf8("视图右移（→）")){panRight=a;break;}
+        QVERIFY(panRight);panRight->trigger();QVERIFY(c->screenAt(centre).x()-beforeTyping.x()<-47.5);
         c->document->markSaved();
+    }
+    void arrowsFollowScreenDirectionInAllCanvases() {
+        Document d;d.units=4;Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};d.load(e);d.markSaved();
+        MainWindow main(false);main.addDocument(d);main.show();
+        PanelizationDialog dialog(d,{},{});dialog.show();
+        QTRY_VERIFY(dialog.findChild<QComboBox*>("panelContourCandidates")->count()>0);
+        struct Move {Qt::Key key;QPointF direction;};
+        // Arrow keys move the VIEW: Up reveals content above, so the drawing moves
+        // down on screen; the menu entries share the same convention.
+        const QVector<Move> moves{{Qt::Key_Up,{0,1}},{Qt::Key_Down,{0,-1}},{Qt::Key_Left,{1,0}},{Qt::Key_Right,{-1,0}}};
+        auto check=[&](CadCanvas* canvas){
+            canvas->snap=false;canvas->fitDrawing();
+            auto point=canvas->modelAt({canvas->width()/2.,canvas->height()/2.});
+            for(auto modifiers:{Qt::KeyboardModifiers{},Qt::KeyboardModifiers(Qt::ShiftModifier),Qt::KeyboardModifiers(Qt::ControlModifier)}){
+                double step=modifiers.testFlag(Qt::ShiftModifier)?240:modifiers.testFlag(Qt::ControlModifier)?12:48;
+                for(const auto& move:moves){
+                    auto before=canvas->screenAt(point);QTest::keyClick(canvas,move.key,modifiers);
+                    auto delta=canvas->screenAt(point)-before;
+                    QVERIFY2(geo::length(delta,move.direction*step)<0.01,"Arrow keys and menu must pan the view in the same direction with equal steps");
+                }
+            }
+        };
+        check(main.canvas());
+        auto* tabs=dialog.findChild<QTabWidget*>("panelTabs");tabs->setCurrentIndex(0);check(dialog.findChild<CadCanvas*>("panelSourceCanvas"));
+        tabs->setCurrentIndex(1);auto* preview=dialog.findChild<CadCanvas*>("panelPreviewCanvas");check(preview);
+        QTest::mouseClick(preview,Qt::LeftButton,Qt::NoModifier,QPoint(8,8));QVERIFY(preview->hasFocus());
+        QTest::keyClick(preview,Qt::Key_Home);QVERIFY(std::abs(preview->zoomScale()-preview->fittedZoomScale())<1e-9);
+        for(const auto& move:moves){
+            QAction* action=nullptr;for(auto* a:main.findChildren<QAction*>())if(a->text().contains(QChar(move.key==Qt::Key_Up?0x2191:move.key==Qt::Key_Down?0x2193:move.key==Qt::Key_Left?0x2190:0x2192)))action=a;
+            QVERIFY(action);auto* canvas=main.canvas();auto before=canvas->screenAt({0,0});action->trigger();
+            QVERIFY(geo::length(canvas->screenAt({0,0})-before,move.direction*48)<0.01);
+        }
+    }
+    void panelParametersAreGroupedAndPresetsRemainSafe() {
+        QSettings settings("EngineeringTools","CADWorkbenchNative");
+        const auto oldRigid=settings.value("panelSet/rigidExtra");const auto oldFlex=settings.value("panelSet/flexExtra");
+        auto restore=qScopeGuard([&]{
+            for(const auto& entry:{qMakePair(QString("panelSet/rigidExtra"),oldRigid),qMakePair(QString("panelSet/flexExtra"),oldFlex)})
+                if(entry.second.isValid())settings.setValue(entry.first,entry.second);else settings.remove(entry.first);
+        });
+        Document d;d.units=4;Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};d.load(e);d.markSaved();
+        PanelizationDialog dialog(d,{},{});dialog.resize(1000,740);dialog.show();
+        QTRY_VERIFY(dialog.findChild<QComboBox*>("panelContourCandidates")->count()>0);
+        auto* sections=dialog.findChild<QTabWidget*>("panelParameterTabs");QVERIFY(sections);QCOMPARE(sections->count(),4);
+        QVERIFY(!sections->isTabVisible(2));
+        QVERIFY(sections->widget(0)->isAncestorOf(dialog.findChild<QWidget*>("panelWidth")));
+        QVERIFY(sections->widget(1)->isAncestorOf(dialog.findChild<QWidget*>("panelSetPanelW")));
+        QVERIFY(sections->widget(2)->isAncestorOf(dialog.findChild<QWidget*>("panelBridgeTable")));
+        QVERIFY(sections->widget(3)->isAncestorOf(dialog.findChild<QWidget*>("panelExportDxf")));
+        dialog.findChild<QCheckBox*>("panelAdvancedOptions")->setChecked(true);QVERIFY(sections->isTabVisible(2));
+        sections->setCurrentIndex(1);
+        auto* width=dialog.findChild<QDoubleSpinBox*>("panelSetPanelW");auto* height=dialog.findChild<QDoubleSpinBox*>("panelSetPanelH");
+        width->setValue(321);height->setValue(456);
+        for(const auto& kind:{QString("Rigid"),QString("Flex")}){
+            auto* combo=dialog.findChild<QComboBox*>("panelSet"+kind+"Combo");auto count=combo->count();double savedWidth=width->value();
+            dialog.findChild<QPushButton*>("panelSetSave"+kind)->click();QCOMPARE(combo->count(),count+1);
+            width->setValue(width->value()+1);QCOMPARE(combo->currentText(),QString("自定义"));
+            combo->setCurrentIndex(combo->count()-2);QCOMPARE(width->value(),savedWidth);
+        }
+        QTemporaryDir temp;auto templatePath=temp.filePath("grouped.json");dialog.savePlanningTemplate(templatePath);
+        auto* advanced=dialog.findChild<QCheckBox*>("panelAdvancedOptions");advanced->setChecked(false);
+        dialog.loadPlanningTemplate(templatePath);QVERIFY(advanced->isChecked());QVERIFY(sections->isTabVisible(2));
+        auto* output=dialog.findChild<QTabWidget*>("panelTabs");output->setCurrentIndex(1);
+        QTRY_VERIFY(dialog.findChild<CadCanvas*>("panelPreviewCanvas")->width()>=320);
+        auto* sourceCanvas=dialog.findChild<CadCanvas*>("panelSourceCanvas");auto* preview=dialog.findChild<CadCanvas*>("panelPreviewCanvas");
+        output->setCurrentIndex(0);sourceCanvas->fitDrawing();sourceCanvas->zoomBy(2);
+        auto* zoomLabel=dialog.findChild<QLabel*>("panelZoomScale");QCOMPARE(zoomLabel->text(),QString("缩放 200%"));
+        output->setCurrentIndex(1);preview->fitDrawing();
+        QTRY_COMPARE(zoomLabel->text(),QString("缩放 100%"));
+        output->setCurrentIndex(0);QTRY_COMPARE(zoomLabel->text(),QString("缩放 200%"));output->setCurrentIndex(1);
+        for(const auto& size:{QSize(1000,740),QSize(1344,768)}){
+            dialog.resize(size);QCoreApplication::processEvents();
+            QVERIFY(preview->width()>=320);
+            auto* zoomIn=dialog.findChild<QPushButton*>("panelZoomIn");auto* zoomOut=dialog.findChild<QPushButton*>("panelZoomOut");
+            QVERIFY(zoomIn->geometry().right()<zoomOut->geometry().left());
+            auto* parameterScroll=dialog.findChild<QScrollArea*>("panelParameterScroll");QVERIFY(parameterScroll);
+            QVERIFY(preview->mapTo(&dialog,preview->rect().bottomRight()).x()<parameterScroll->mapTo(&dialog,QPoint(0,0)).x());
+            auto* search=dialog.findChild<QPushButton*>("panelAutoSearch");auto* stagger=dialog.findChild<QPushButton*>("panelAlternatingRows");
+            QVERIFY(!QRect(search->mapTo(&dialog,QPoint(0,0)),search->size()).intersects(QRect(stagger->mapTo(&dialog,QPoint(0,0)),stagger->size())));
+        }
+        auto prefix=qEnvironmentVariable("CAD_TEST_PANEL_UI_REVIEW_OUTPUT");
+        if(!prefix.isEmpty()){sections->setCurrentIndex(0);QCoreApplication::processEvents();QVERIFY(dialog.grab().save(prefix+"-set.png"));sections->setCurrentIndex(1);QCoreApplication::processEvents();QVERIFY(dialog.grab().save(prefix+"-parameters.png"));sections->setCurrentIndex(3);QCoreApplication::processEvents();QVERIFY(dialog.grab().save(prefix+"-output.png"));}
+    }
+    void autoSetDiscardsResultsAfterInputChange() {
+        Document d;d.units=4;Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};d.load(e);
+        PanelizationDialog dialog(d,{},{});dialog.show();QTRY_VERIFY(dialog.findChild<QComboBox*>("panelContourCandidates")->count()>0);
+        dialog.findChild<QPushButton*>("panelSetAutoFromPanel")->click();
+        dialog.findChild<QDoubleSpinBox*>("panelSetPanelW")->setValue(333);
+        auto* cancel=dialog.findChild<QPushButton*>("panelSetAutoCancel");
+        QTRY_VERIFY_WITH_TIMEOUT(!cancel->isEnabled(),60000);
+        QVERIFY(dialog.findChild<QLabel*>("panelStatus")->text().contains("取消"));
+        QCOMPARE(dialog.findChild<QDoubleSpinBox*>("panelWidth")->value(),200.);
     }
     void lazyPathsRemainCorrectAfterEditAndExport() {
         auto document=std::make_shared<Document>();Entity line;line.points={{2,2},{8,2}};document->load(line);
@@ -1222,6 +1319,25 @@ private slots:
     void asyncOpen() {
         QTemporaryDir temp;QString path=temp.filePath("demo.dxf");io::DxfAdapter::write(Document::demo(),path);
         MainWindow w(false);w.openPath(path);QTRY_COMPARE_WITH_TIMEOUT(w.canvas()->document->entities.size(),26,5000);QCOMPARE(w.canvas()->document->path,path);
+        w.canvas()->document->markSaved();
+    }
+    void dragDropOpensDrawingFile() {
+        // Dropping .dxf / .dwg / .stp / .step onto the window opens them via the
+        // same path as File > Open; unsupported files are ignored.
+        QTemporaryDir temp;QString path=temp.filePath("dropped.dxf");io::DxfAdapter::write(Document::demo(),path);
+        MainWindow w(false);w.setProperty("checkOpen",true);w.show();QTest::qWait(20);
+        QSignalSpy opened(&w,&MainWindow::fileOpened);
+        QMimeData mime;mime.setUrls({QUrl::fromLocalFile(path)});
+        QDragEnterEvent enter(QPoint(100,100),Qt::DropActions(Qt::CopyAction),&mime,Qt::MouseButtons(Qt::LeftButton),Qt::KeyboardModifiers(Qt::NoModifier));
+        QApplication::sendEvent(&w,&enter);QVERIFY(enter.isAccepted());
+        QDropEvent drop(QPointF(100,100),Qt::DropActions(Qt::CopyAction),&mime,Qt::MouseButtons(Qt::LeftButton),Qt::KeyboardModifiers(Qt::NoModifier));
+        QApplication::sendEvent(&w,&drop);
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(),1,10000);
+        QCOMPARE(w.canvas()->document->path,path);
+        QMimeData unsupported;unsupported.setUrls({QUrl::fromLocalFile(temp.filePath("note.txt"))});
+        QDropEvent reject(QPointF(100,100),Qt::DropActions(Qt::CopyAction),&unsupported,Qt::MouseButtons(Qt::LeftButton),Qt::KeyboardModifiers(Qt::NoModifier));
+        QApplication::sendEvent(&w,&reject);
+        QCOMPARE(opened.count(),1);
         w.canvas()->document->markSaved();
     }
     void panelSelectionDimensionsWithoutClosedContourOrArea() {

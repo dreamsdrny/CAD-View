@@ -55,6 +55,10 @@
 #include <stdexcept>
 #include <QRegularExpression>
 #include <QCryptographicHash>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QMimeData>
+#include <QUrl>
 #include <algorithm>
 #include <atomic>
 
@@ -108,6 +112,7 @@ MainWindow::MainWindow(bool demo,QString recoveryDirectory) {
     recoveryCleanTimer_.start();
     recovery_=new RecoveryManager(std::move(recoveryDirectory),this);recovery_->setObjectName("recoveryManager");
     setWindowIcon(branding::AppBrand::icon());setMinimumSize(640,480);resize(compactWindowSize());buildUi();
+    setAcceptDrops(true);
     if(!QStandardPaths::isTestModeEnabled()) {
         auto saved=settings_.value("ui/windowGeometry").toByteArray();
         if(!saved.isEmpty())restoreGeometry(saved);
@@ -119,7 +124,7 @@ MainWindow::MainWindow(bool demo,QString recoveryDirectory) {
         if(!recoveryFailureWarned_){recoveryFailureWarned_=true;QMessageBox::warning(this,"自动恢复可能失效","恢复快照写入失败：\n"+text+"\n\n自动恢复可能无法保护未保存的修改，请及时手动保存（Ctrl+S）。后续失败仅记录到控制台。");}});
     addDocument(demo?Document::demo():Document{});
     log("CAD · Qiao / C++ / Qt 6 · 滚轮缩放 / 中键平移 / F3 捕捉 / F8 正交");
-    log("视图：方向键移动图纸（Shift 加速 / Ctrl 微调），+ / - 缩放，Home 显示全部；命令栏输入时方向键仍用于移动光标。");
+    log("视图：方向键移动视图（Shift 加速 / Ctrl 微调），+ / - 缩放，Home 显示全部；命令栏输入时方向键仍用于移动光标。");
     if(demo)log("已打开 PCB 演示板。");
     else log("已新建空白图纸；可从 文件 → 打开演示板 查看 PCB 示例。");
     log("命令：LINE → 0,0 → @20,0；距离<角度：20<45。后台文件读取与工程分析已启用。");
@@ -174,8 +179,10 @@ void MainWindow::buildUi() {
     view->addAction(action("框选缩放",[this]{canvas()->setTool(Tool::Zoom);}));
     auto* navigation=view->addMenu("平移与缩放");
     auto panAction=[&](QString text,QPointF delta){navigation->addAction(action(text,[this,delta]{canvas()->panByPixels(delta);canvas()->setFocus();}));};
-    panAction("向左移动图纸（←）",{-48,0});panAction("向右移动图纸（→）",{48,0});
-    panAction("向上移动图纸（↑）",{0,-48});panAction("向下移动图纸（↓）",{0,48});
+    // Same convention as the arrow keys: move the view, so the drawing moves the
+    // opposite way on screen.
+    panAction("视图左移（←）",{48,0});panAction("视图右移（→）",{-48,0});
+    panAction("视图上移（↑）",{0,48});panAction("视图下移（↓）",{0,-48});
     navigation->addSeparator();
     navigation->addAction(action("放大（+）",[this]{canvas()->zoomBy(1.2);canvas()->setFocus();}));
     navigation->addAction(action("缩小（-）",[this]{canvas()->zoomBy(1/1.2);canvas()->setFocus();}));
@@ -338,6 +345,34 @@ void MainWindow::openPath(QString path) {
     });
     watcher->setFuture(QtConcurrent::run([path,converter,cancelled]{OpenResult r;try{auto before=fileHash(path);io::DxfReadOptions options;options.cancelled=[cancelled]{return cancelled->load();};r.document=io::DwgAdapter::open(path,converter,options);r.sourceHash=fileHash(path);if(before.isEmpty()||before!=r.sourceHash)throw std::runtime_error("文件在读取期间发生变化，请重新打开。");}catch(const std::exception& e){r.error=exceptionText(e);}return r;}));
 }
+namespace {
+bool dropSupportedFile(const QUrl& url) {
+    auto path=url.toLocalFile();
+    if(path.isEmpty())return false;
+    auto info=QFileInfo(path);
+    if(!info.isFile())return false;
+    auto suffix=info.suffix().toLower();
+    return suffix=="dxf"||suffix=="dwg"||suffix=="stp"||suffix=="step";
+}
+}
+void MainWindow::dragEnterEvent(QDragEnterEvent* e) {
+    if(!e->mimeData()->hasUrls())return;
+    for(const auto& url:e->mimeData()->urls())if(dropSupportedFile(url)){e->acceptProposedAction();return;}
+}
+void MainWindow::dropEvent(QDropEvent* e) {
+    if(!e->mimeData()->hasUrls())return;
+    bool opened=false;QStringList skipped;
+    for(const auto& url:e->mimeData()->urls()) {
+        auto path=url.toLocalFile();
+        if(path.isEmpty()||!QFileInfo(path).isFile())continue;
+        auto suffix=QFileInfo(path).suffix().toLower();
+        if(suffix=="dxf"||suffix=="dwg"||suffix=="stp"||suffix=="step"){
+            log("拖入文件："+path);openPath(path);opened=true;
+        } else skipped.append(QFileInfo(path).fileName());
+    }
+    if(opened)e->acceptProposedAction();
+    if(!skipped.isEmpty())log("已忽略不支持的文件（仅支持 .dxf / .dwg / .stp / .step 拖入）："+skipped.join("、"));
+}
 void MainWindow::saveFile(bool saveAs,std::function<void(bool)> completion) {
     auto* c=canvas();if(jobsByCanvas_.value(c)>0){log("当前文档仍有后台任务，请等待完成。");if(completion)completion(false);return;}
     QString path=c->document->path;
@@ -497,8 +532,9 @@ static QString startupTutorialHtml() {
     "<h2 style='margin-bottom:4px;'>欢迎使用 CAD · Qiao</h2>"
     "<p style='color:#555;'>PCB / FPC 二维绘图与测量工具。以下是快速上手操作教程。</p>"
     "<h3>视图导航</h3><ul>"
-    "<li><b>滚轮</b> 缩放；<b>中键拖动</b> 平移；<b>方向键</b> 移动图纸（Shift 加速、Ctrl 微调）；<b>+ / -</b> 缩放；<b>Home</b> 显示全部。</li>"
-    "<li>方向键在画布获得焦点时移动图纸；光标在命令栏时仍正常移动文字光标。单击画布即可重新聚焦。</li>"
+    "<li><b>滚轮</b> 缩放；<b>中键拖动</b> 平移；<b>方向键</b> 移动视图（Shift 加速、Ctrl 微调）；<b>+ / -</b> 缩放；<b>Home</b> 显示全部。</li>"
+    "<li><b>拖放打开</b>：把 .dxf / .dwg / .stp / .step 文件直接拖到窗口即可自动导入打开（与 文件 → 打开 相同，DWG 仍需转换器）。</li>"
+    "<li>方向键在画布获得焦点时移动视图；光标在命令栏时仍正常移动文字光标。单击画布即可重新聚焦。</li>"
     "<li>视图 → 框选缩放：拖一个矩形放大该区域；视图 → 居中选中对象可快速定位。</li></ul>"
     "<h3>选择对象</h3><ul>"
     "<li>单击选择；<b>Shift</b> 加选 / 减选。</li>"

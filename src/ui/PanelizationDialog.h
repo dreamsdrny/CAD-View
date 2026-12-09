@@ -162,6 +162,7 @@ private:
     void zoomActive(double factor);
     void fitActive();
     void updateZoomScale();
+    void bindViewNavigation();
     engineering::panel::Options options() const;
 };
 }

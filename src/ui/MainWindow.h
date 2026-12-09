@@ -26,6 +26,10 @@ signals:
     void fileOpenFailed(QString message);
 protected:
     void closeEvent(QCloseEvent*) override;
+    // Drag-and-drop import: dropping .dxf / .dwg / .stp / .step files onto the
+    // window opens them through the same path as the File > Open action.
+    void dragEnterEvent(QDragEnterEvent*) override;
+    void dropEvent(QDropEvent*) override;
 private:
     QTabWidget* tabs_;
     QTableWidget *properties_,*layers_;
