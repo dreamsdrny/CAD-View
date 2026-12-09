@@ -99,6 +99,31 @@ private slots:
         auto other=b;other.source.points[0]+=QPointF(1,0);QVERIFY_EXCEPTION_THROWN(fpc::compareAB(m,a,other),std::runtime_error);
         m.staggered=true;m.alternateRows=true;auto rows=fpc::pack(m,a.width,a.height);bool stagger=false,alternate=false;for(const auto& l:rows){stagger|=l.method.contains("错位");alternate|=l.method.contains("交替");fpc::validateLayout(m,a,l);}QVERIFY(stagger&&alternate);
     }
+    void comprehensiveOccupancyCoversCouponsAndBreaks() {
+        // Coupons and through-break bands consume real WPNL material; the
+        // comprehensive occupancy must count them on top of the SET boxes while
+        // the headline utilization stays SET-area based.
+        fpc::Material m;m.width=200;m.height=150;m.left=m.right=m.top=m.bottom=5;m.gapX=m.gapY=2;m.coupon={true,true,80,8,2,2};m.order=100;
+        fpc::SetSpec s;s.width=60;s.height=40;s.units=4;s.unitArea=100;
+        auto schemes=fpc::compare(m,{s});QVERIFY(!schemes.isEmpty());
+        for(const auto& scheme:schemes){
+            const auto& x=scheme.metrics;QCOMPARE(scheme.layout.coupons.size(),2);
+            QVERIFY(std::abs(x.couponArea-2.*80.*8.)<1e-6);
+            QCOMPARE(x.breakArea,0.);
+            QCOMPARE(x.occupiedArea,x.setsPerPanel*x.setArea+x.couponArea+x.breakArea);
+            QVERIFY(x.occupiedArea>x.setsPerPanel*x.setArea+1e-9);
+            QVERIFY(x.occupiedPanelUtilization>x.setPanelUtilization+1e-9);
+            QVERIFY(x.occupiedPanelUtilization<=100+1e-8);
+        }
+        fpc::Material b;b.width=200;b.height=150;b.left=b.right=b.top=b.bottom=5;b.gapX=b.gapY=2;b.allowRotate=false;b.mixedOrientations=false;
+        b.breaks={true,4,1,0};
+        auto bs=fpc::compare(b,{s});QVERIFY(!bs.isEmpty());
+        const auto& y=bs.first().metrics;
+        QVERIFY(y.breakArea>0);
+        QCOMPARE(y.couponArea,0.);
+        QCOMPARE(y.occupiedArea,y.setsPerPanel*y.setArea+y.couponArea+y.breakArea);
+        QVERIFY(y.occupiedPanelUtilization>y.setPanelUtilization+1e-9);
+    }
     void wpnlBreaksReserveGapsAndRejectImpossible() {
         fpc::Material m;m.width=200;m.height=150;m.left=m.right=m.top=m.bottom=5;m.gapX=m.gapY=2;m.allowRotate=false;m.mixedOrientations=false;
         fpc::SetSpec s;s.width=60;s.height=40;s.units=4;s.unitArea=100;
@@ -183,6 +208,18 @@ private slots:
         QVERIFY(std::abs(x.setPanelUtilization-100*x.setsPerPanel*s.width*s.height/(m.width*m.height))<1e-10);
         s.unitArea=100;x=fpc::calculate(m,s,layouts.first());QVERIFY(x.trueAreaKnown);QVERIFY(x.pcsSetInnerUtilization>x.pcsSetUtilization);
         s.unitArea=s.width*s.height;QVERIFY_EXCEPTION_THROWN(fpc::calculate(m,s,layouts.first()),std::runtime_error);
+    }
+    void headlineUtilizationIsSetAreaOnly() {
+        // The single panelization utilization is SET area * SET count / WPNL nominal
+        // area; it must not change when the (auxiliary) PCS true area is supplied.
+        fpc::Material m;m.width=200;m.height=150;m.left=m.right=m.top=m.bottom=0;m.gapX=m.gapY=0;m.allowRotate=false;
+        fpc::SetSpec s;s.width=60;s.height=40;s.units=4;
+        auto layout=fpc::pack(m,60,40).first();
+        auto a=fpc::calculate(m,s,layout);
+        s.unitArea=100;auto b=fpc::calculate(m,s,layout);
+        QCOMPARE(a.setPanelUtilization,b.setPanelUtilization);
+        QVERIFY(std::abs(b.setPanelUtilization-100.*b.setsPerPanel*60*40/(200.*150))<1e-9);
+        QVERIFY(!a.trueAreaKnown);QVERIFY(b.trueAreaKnown);QVERIFY(b.pcsPanelUtilization>0);
     }
     void searchValidatesGeometryAndCancels() {
         fpc::Material m;panel::Options process;fpc::SearchOptions o;o.maxRows=o.maxColumns=3;o.maxPieces=9;o.maxResults=12;

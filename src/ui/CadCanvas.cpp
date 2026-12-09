@@ -169,7 +169,7 @@ void CadCanvas::rememberView() {
 void CadCanvas::zoomPrevious() {
     if(viewHistory_.isEmpty()){emit message("没有可回退的视图；缩放 / 平移 / 框选后会自动记录。");return;}
     auto view=viewHistory_.takeLast();center_=view.first;scale_=view.second;
-    refreshCursorFromMouse();update();emit message("已回到上一视图。");
+    refreshCursorFromMouse();update();emit message("已回到上一视图。");emit viewChanged();
 }
 void CadCanvas::zoomToSelection() {
     if(selection.isEmpty()){emit message("请先选择对象，再缩放至选中范围。");return;}
@@ -182,12 +182,12 @@ void CadCanvas::setLoupe(bool on) {loupe_=on;update();}
 void CadCanvas::fitDrawing() {
     fitRegion(document->bounds());
 }
-void CadCanvas::fitRegion(QRectF b) {rememberView();b=b.normalized();center_=b.center();scale_=std::clamp(std::min(width()/std::max(10.,b.width()),height()/std::max(10.,b.height()))*0.85,1e-5,1e5);update();}
+void CadCanvas::fitRegion(QRectF b) {rememberView();b=b.normalized();center_=b.center();scale_=std::clamp(std::min(width()/std::max(10.,b.width()),height()/std::max(10.,b.height()))*0.85,1e-5,1e5);update();emit viewChanged();}
 void CadCanvas::panByPixels(QPointF delta) {
     if(delta.isNull())return;
     // Screen Y is inverted, so moving the sheet down increases center_.y.
     center_+=QPointF(-delta.x()/scale_,delta.y()/scale_);
-    refreshCursorFromMouse();update();
+    refreshCursorFromMouse();update();emit viewChanged();
 }
 void CadCanvas::zoomBy(double factor) {
     if(!(factor>0))return;
@@ -196,7 +196,7 @@ void CadCanvas::zoomBy(double factor) {
     auto before=modelAt(anchor);
     scale_=std::clamp(scale_*factor,1e-5,1e5);
     center_+=before-modelAt(anchor);
-    refreshCursorFromMouse();update();
+    refreshCursorFromMouse();update();emit viewChanged();
 }
 void CadCanvas::refreshCursorFromMouse() {
     if(!hasCursor_||!hasMouseScreen_)return;
@@ -540,7 +540,7 @@ void CadCanvas::paintEvent(QPaintEvent*) {
 }
 void CadCanvas::wheelEvent(QWheelEvent* e) {
     rememberView();
-    auto before=modelAt(e->position());scale_=std::clamp(scale_*(e->angleDelta().y()>0?1.2:1/1.2),1e-5,1e5);center_+=before-modelAt(e->position());update();e->accept();
+    auto before=modelAt(e->position());scale_=std::clamp(scale_*(e->angleDelta().y()>0?1.2:1/1.2),1e-5,1e5);center_+=before-modelAt(e->position());update();e->accept();emit viewChanged();
 }
 void CadCanvas::mousePressEvent(QMouseEvent* e) {
     setFocus();lastMouseScreen_=e->position();hasMouseScreen_=true;
@@ -633,7 +633,7 @@ void CadCanvas::mouseReleaseEvent(QMouseEvent* e) {
     }
     if(e->button()==Qt::MiddleButton){panning_=false;setCursor(tool_==Tool::Select?Qt::ArrowCursor:Qt::CrossCursor);}
     if(e->button()==Qt::LeftButton&&dragging_){dragging_=false;auto end=e->position();auto box=QRectF(modelAt(dragStart_),modelAt(end)).normalized();
-        if(tool_==Tool::Zoom){if(geo::length(dragStart_,end)>5){rememberView();center_=box.center();scale_=std::clamp(std::min(width()/std::max(box.width(),1e-8),height()/std::max(box.height(),1e-8)),1e-5,1e5);}setTool(Tool::Select);}
+        if(tool_==Tool::Zoom){if(geo::length(dragStart_,end)>5){rememberView();center_=box.center();scale_=std::clamp(std::min(width()/std::max(box.width(),1e-8),height()/std::max(box.height(),1e-8)),1e-5,1e5);}setTool(Tool::Select);emit viewChanged();}
         else {bool shift=e->modifiers().testFlag(Qt::ShiftModifier);QSet<EntityId> ids=shift?selection:QSet<EntityId>{};
             if(geo::length(dragStart_,end)<5){auto bestId=pickEntity(modelAt(end));
                 if(bestId){if(shift&&ids.contains(bestId))ids.remove(bestId);else ids.insert(bestId);}
@@ -663,8 +663,8 @@ void CadCanvas::keyPressEvent(QKeyEvent* e) {
     double step=e->modifiers().testFlag(Qt::ShiftModifier)?240.:e->modifiers().testFlag(Qt::ControlModifier)?12.:48.;
     if(e->key()==Qt::Key_Left){panByPixels({-step,0});e->accept();}
     else if(e->key()==Qt::Key_Right){panByPixels({step,0});e->accept();}
-    else if(e->key()==Qt::Key_Up){panByPixels({0,-step});e->accept();}
-    else if(e->key()==Qt::Key_Down){panByPixels({0,step});e->accept();}
+    else if(e->key()==Qt::Key_Up){panByPixels({0,step});e->accept();}
+    else if(e->key()==Qt::Key_Down){panByPixels({0,-step});e->accept();}
     else if(e->key()==Qt::Key_Plus||e->key()==Qt::Key_Equal){zoomBy(1.2);e->accept();}
     else if(e->key()==Qt::Key_Minus){zoomBy(1/1.2);e->accept();}
     else if(e->key()==Qt::Key_Escape)setTool(Tool::Select);

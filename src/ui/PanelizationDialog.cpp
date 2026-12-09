@@ -465,12 +465,12 @@ MaterialPlanSection::MaterialPlanSection(QString converter,QStringList protected
     search_=new QPushButton("搜索不同 PCS→SET 拼法（后台）");search_->setObjectName("panelMaterialSearch");form->addRow(search_);search_->setEnabled(false);
     search_->setToolTip("基于当前 SET 的真实 PCS 外形搜索不同行列、旋转与紧排；逐候选校验几何。");
     cancel_=new QPushButton("取消搜索");cancel_->setEnabled(false);cancel_->setObjectName("panelMaterialCancel");form->addRow(cancel_);
-    sort_=new QComboBox;sort_->setObjectName("panelMaterialSort");sort_->addItems({"每大料 PCS 产出优先","所需材料张数优先","PCS 占大料% 优先","SET 占料率优先"});form->addRow("结果排序",sort_);
+    sort_=new QComboBox;sort_->setObjectName("panelMaterialSort");sort_->addItems({"每大料 PCS 产出优先","所需材料张数优先","辅助PCS 占大料% 优先","拼版利用率(SET占料率)优先"});form->addRow("结果排序",sort_);
     auto* tabs=new QTabWidget;materialTabs_=tabs;tabs->setObjectName("panelMaterialTabs");splitter->addWidget(tabs);auto* comparison=new QWidget;auto* right=new QVBoxLayout(comparison);tabs->addTab(comparison,"方案与产出比较");
     currentLabel_=new QLabel;currentLabel_->setObjectName("panelMaterialCurrent");currentLabel_->setWordWrap(true);right->addWidget(currentLabel_);
     manual_=new QTableWidget(0,9);manual_->setObjectName("panelMaterialManualSets");manual_->setHorizontalHeaderLabels({"方案","SET X mm","SET Y mm","PCS/SET","PCS面积mm²","左边mm","右边mm","下边mm","上边mm"});manual_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);manual_->setMaximumHeight(160);manual_->setToolTip("当前拼版 SET 自动参与，无需重复填写。PCS 面积未知填 0；边距是 SET 工艺边，不是大料预留。");right->addWidget(manual_);
     auto* buttons=new QHBoxLayout;right->addLayout(buttons);auto* add=new QPushButton("增加比较 SET");auto* remove=new QPushButton("删除选中 SET");compare_=new QPushButton("计算 / 比较 SET 方案");compare_->setObjectName("panelMaterialCompare");buttons->addWidget(add);buttons->addWidget(remove);buttons->addWidget(compare_);
-    results_=new QTableWidget(0,17);results_->setObjectName("panelMaterialSchemes");results_->setHorizontalHeaderLabels({"方案","SET尺寸mm","PCS/SET","WPNL排法","SET/WPNL","PCS/WPNL","SET占WPNL%","SET占工作区%","PCS占SET%","PCS占去边SET%","PCS占WPNL%","PCS占工作区%","订单需WPNL","订单出货","超交","现有张可出","相对基准PCS/WPNL"});results_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);results_->setSelectionBehavior(QAbstractItemView::SelectRows);results_->setSelectionMode(QAbstractItemView::SingleSelection);results_->setEditTriggers(QAbstractItemView::NoEditTriggers);right->addWidget(results_,1);
+    results_=new QTableWidget(0,17);results_->setObjectName("panelMaterialSchemes");results_->setHorizontalHeaderLabels({"方案","SET尺寸mm","PCS/SET","WPNL排法","SET/WPNL","PCS/WPNL","拼版利用率SET占WPNL%","辅助SET占工作区%","辅助PCS占SET%","辅助PCS占去边SET%","辅助PCS占WPNL%","辅助PCS占工作区%","订单需WPNL","订单出货","超交","现有张可出","相对基准PCS/WPNL"});results_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);results_->setSelectionBehavior(QAbstractItemView::SelectRows);results_->setSelectionMode(QAbstractItemView::SingleSelection);results_->setEditTriggers(QAbstractItemView::NoEditTriggers);right->addWidget(results_,1);
     auto* abButtons=new QHBoxLayout;captureA_=new QPushButton("当前 SET 存为 A");captureB_=new QPushButton("当前 SET 存为 B");compareAB_=new QPushButton("同料号 A/B 大小拼");captureA_->setObjectName("wpnlCaptureA");captureB_->setObjectName("wpnlCaptureB");compareAB_->setObjectName("wpnlCompareAB");abButtons->addWidget(captureA_);abButtons->addWidget(captureB_);abButtons->addWidget(compareAB_);right->addLayout(abButtons);
     auto* abEdit=new QHBoxLayout;auto* editA=new QPushButton("回到 SET 编辑 A");auto* editB=new QPushButton("回到 SET 编辑 B");editA->setObjectName("wpnlEditA");editB->setObjectName("wpnlEditB");abEdit->addWidget(editA);abEdit->addWidget(editB);right->addLayout(abEdit);
     connect(editA,&QPushButton::clicked,this,[this]{if(!busy_&&setA_&&onApply){auto set=*setA_;onApply(set);}});connect(editB,&QPushButton::clicked,this,[this]{if(!busy_&&setB_&&onApply){auto set=*setB_;onApply(set);}});
@@ -545,9 +545,12 @@ void MaterialPlanSection::moveLayout(int row,QPointF delta){
 void MaterialPlanSection::compareSizes(){
     if(busy_||!current_)return;
     try{if(wpnlSpecs_->rowCount()==0)throw std::runtime_error("请增加 WPNL 规格。");fpc::Material bestMaterial;QVector<fpc::Scheme> best;QStringList report;
-        for(int row=0;row<wpnlSpecs_->rowCount();++row){bool okW=false,okH=false;auto* w=wpnlSpecs_->item(row,0);auto* h=wpnlSpecs_->item(row,1);double width=w?w->text().toDouble(&okW):0,height=h?h->text().toDouble(&okH):0;if(!okW||!okH||!std::isfinite(width)||!std::isfinite(height)||width<=0||height<=0)throw std::runtime_error("WPNL 规格表包含无效尺寸。");try{fpc::cutStock(stock(),width,height);}catch(const std::exception& e){report<<QString("%1×%2: 大料放不下：%3").arg(width).arg(height).arg(errorText(e));continue;}auto m=material();m.width=width;m.height=height;auto candidates=fpc::compare(m,{*current_});if(candidates.isEmpty()){report<<QString("%1×%2: 无可行 SET").arg(width).arg(height);continue;}const auto& first=candidates.first();report<<QString("%1×%2: %3 SET / %4 PCS / 利用率 %5").arg(width).arg(height).arg(first.metrics.setsPerPanel).arg(first.metrics.piecesPerPanel).arg(percentage(first.metrics.pcsPanelUtilization));
-            double ratio=first.metrics.trueAreaKnown?first.metrics.pcsPanelUtilization:first.metrics.setPanelUtilization;double old=best.isEmpty()?-1:(best.first().metrics.trueAreaKnown?best.first().metrics.pcsPanelUtilization:best.first().metrics.setPanelUtilization);if(ratio>old){best=std::move(candidates);bestMaterial=m;}
-        }if(best.isEmpty())throw std::runtime_error("规格表中没有可行 WPNL。");updating_=true;width_->setValue(bestMaterial.width/previousScale_);height_->setValue(bestMaterial.height/previousScale_);updating_=false;calculatedMaterial_=bestMaterial;publish(std::move(best));status_->setText("按面积利用率选取已验证规格（仅比较当前 SET，不改变其 PCS 布局）：\n"+report.join("\n"));
+        for(int row=0;row<wpnlSpecs_->rowCount();++row){bool okW=false,okH=false;auto* w=wpnlSpecs_->item(row,0);auto* h=wpnlSpecs_->item(row,1);double width=w?w->text().toDouble(&okW):0,height=h?h->text().toDouble(&okH):0;if(!okW||!okH||!std::isfinite(width)||!std::isfinite(height)||width<=0||height<=0)throw std::runtime_error("WPNL 规格表包含无效尺寸。");try{fpc::cutStock(stock(),width,height);}catch(const std::exception& e){report<<QString("%1×%2: 大料放不下：%3").arg(width).arg(height).arg(errorText(e));continue;}auto m=material();m.width=width;m.height=height;auto candidates=fpc::compare(m,{*current_});if(candidates.isEmpty()){report<<QString("%1×%2: 无可行 SET").arg(width).arg(height);continue;}const auto& first=candidates.first();report<<QString("%1×%2: %3 SET / %4 PCS / 利用率 %5").arg(width).arg(height).arg(first.metrics.setsPerPanel).arg(first.metrics.piecesPerPanel).arg(percentage(first.metrics.setPanelUtilization));
+            // Headline metric is the single panelization utilization: SET area *
+            // SET count / WPNL nominal area. PCS true-area rates are auxiliary only
+            // and must not drive the "best WPNL" selection.
+            double ratio=first.metrics.setPanelUtilization;double old=best.isEmpty()?-1:best.first().metrics.setPanelUtilization;if(ratio>old){best=std::move(candidates);bestMaterial=m;}
+        }if(best.isEmpty())throw std::runtime_error("规格表中没有可行 WPNL。");updating_=true;width_->setValue(bestMaterial.width/previousScale_);height_->setValue(bestMaterial.height/previousScale_);updating_=false;calculatedMaterial_=bestMaterial;publish(std::move(best));status_->setText("按拼版利用率（SET 面积×SET 数÷WPNL 名义面积）选取已验证规格（仅比较当前 SET，不改变其 PCS 布局）：\n"+report.join("\n"));
     }catch(const std::exception& e){invalidate(errorText(e));}
 }
 namespace {
@@ -737,16 +740,17 @@ void MaterialPlanSection::selectScheme() {
     detail_->setEnabled(s.set.hasGeometry&&(!s.alternative||s.alternative->hasGeometry));if(!detail_->isEnabled()){QSignalBlocker blocker(detail_);detail_->setChecked(false);}
     QString delta;if(baseline_>=0){const auto& b=schemes_[baseline_];delta=QString("相对基准：PCS/Panel %1；SET面积变化 %2%；SET占料率变化 %3 个百分点；所需大料 %4 张。")
         .arg(signedNumber(x.piecesPerPanel-b.metrics.piecesPerPanel),value(100*(x.setArea/b.metrics.setArea-1),2),value(x.setPanelUtilization-b.metrics.setPanelUtilization,2),signedNumber(x.panelsRequired-b.metrics.panelsRequired));}
-    QString utilization=x.trueAreaKnown?QString("%5：PCS/WPNL %1 ｜ /工作区 %2 ｜ /SET %3 ｜ /去边SET %4")
-        .arg(percentage(x.pcsPanelUtilization),percentage(x.pcsWorkUtilization),percentage(x.pcsSetUtilization),percentage(x.pcsSetInnerUtilization)):QString("利用率：未知（无真实 PCS 闭合面积）");
-    if(x.trueAreaKnown)utilization=utilization.arg(s.set.hasGeometry?"外轮廓面积利用率（不扣孔槽）":"手动面积利用率（未经几何验证）");
+    QString auxiliary=x.trueAreaKnown?QString("辅助占料率（%5，非拼版利用率）：PCS/WPNL %1 ｜ /工作区 %2 ｜ /SET %3 ｜ /去边SET %4")
+        .arg(percentage(x.pcsPanelUtilization),percentage(x.pcsWorkUtilization),percentage(x.pcsSetUtilization),percentage(x.pcsSetInnerUtilization)):QString("辅助占料率：未知（无真实 PCS 闭合面积）");
+    if(x.trueAreaKnown)auxiliary=auxiliary.arg(s.set.hasGeometry?"外轮廓面积，不扣孔槽":"手动面积，未经几何验证");
     QString delivery=calculatedMaterial_.delivery==fpc::Delivery::Pieces?"按 PCS 良率":"按整 SET 良率";
     QString breakNote;
     try{auto lines=fpc::findBreaks(calculatedMaterial_,s.layout);if(!lines.isEmpty()){int h=0,v=0;for(const auto& line:lines)line.horizontal?++h:++v;
         breakNote=QString("\n中裁：%1 横 + %2 纵，槽宽 %3 mm → %4 块；槽位已避开 SET / 阻抗条，裁切顺序未验证。").arg(h).arg(v).arg(value(calculatedMaterial_.breaks.width,2)).arg(fpc::breakPieceCount(calculatedMaterial_,s.layout));}}catch(const std::exception& e){breakNote="\n中裁信息不可用（计算失败）："+errorText(e);}
-    summary_->setText(QString("%1\nSET 外框占料：/WPNL %2 ｜ /工作区 %3；%4 SET/WPNL × %5 PCS/SET = %6 PCS/WPNL\n订单 %7 PCS，良率 %8%，%9 → 需 %10 WPNL，预计出货 %11（超交 %12）；现有 %13 WPNL 可出 %14。\n%15")
-        .arg(utilization,percentage(x.setPanelUtilization),percentage(x.setWorkUtilization)).arg(x.setsPerPanel).arg(s.set.units).arg(x.piecesPerPanel)
-        .arg(calculatedMaterial_.order).arg(value(calculatedMaterial_.yieldPercent,2),delivery).arg(x.panelsRequired).arg(x.expectedShipment).arg(x.excess).arg(calculatedMaterial_.availablePanels).arg(x.availableShipment).arg(delta+breakNote));
+    summary_->setText(QString("%1\n拼版利用率 = SET 面积×SET 数÷WPNL 名义面积 = %2（辅助SET占工作区 %3）；%4 SET/WPNL × %5 PCS/SET = %6 PCS/WPNL\n订单 %7 PCS，良率 %8%，%9 → 需 %10 WPNL，预计出货 %11（超交 %12）；现有 %13 WPNL 可出 %14。\n综合占料率（SET+阻抗条+中裁槽，辅助）= %16（阻抗条 %17 mm²，中裁槽 %18 mm²）\n%15")
+        .arg(auxiliary,percentage(x.setPanelUtilization),percentage(x.setWorkUtilization)).arg(x.setsPerPanel).arg(s.set.units).arg(x.piecesPerPanel)
+        .arg(calculatedMaterial_.order).arg(value(calculatedMaterial_.yieldPercent,2),delivery).arg(x.panelsRequired).arg(x.expectedShipment).arg(x.excess).arg(calculatedMaterial_.availablePanels).arg(x.availableShipment).arg(delta+breakNote)
+        .arg(percentage(x.occupiedPanelUtilization)).arg(value(x.couponArea,2)).arg(value(x.breakArea,2)));
     // Generate the four drawings only when the row / detail / stock / scheme
     // revision actually changed; re-clicking the same row (or re-sorting) reuses
     // them. Any input mutation bumps schemeRevision_ or changes the key.
@@ -767,7 +771,7 @@ void MaterialPlanSection::selectScheme() {
 void MaterialPlanSection::writePdf(const QString& path,bool report) {
     QTemporaryDir temp;if(!temp.isValid())throw std::runtime_error("无法创建 PDF 临时目录。");auto temporary=temp.filePath("fpc.pdf");
     {QPdfWriter writer(temporary);writer.setPageSize(QPageSize(QPageSize::A4));writer.setPageOrientation(QPageLayout::Landscape);writer.setResolution(150);
-        if(report){QString html="<h1>SET → WPNL 方案比较</h1><p>WPNL "+value(calculatedMaterial_.width,3)+" × "+value(calculatedMaterial_.height,3)+" mm；订单 "+QString::number(calculatedMaterial_.order)+" PCS；预计良率 "+value(calculatedMaterial_.yieldPercent,2)+"%。</p><p>WPNL预留 左/右/下/上："+value(calculatedMaterial_.left,3)+" / "+value(calculatedMaterial_.right,3)+" / "+value(calculatedMaterial_.bottom,3)+" / "+value(calculatedMaterial_.top,3)+" mm；SET间距 X/Y："+value(calculatedMaterial_.gapX,3)+" / "+value(calculatedMaterial_.gapY,3)+" mm；SET旋转："+(calculatedMaterial_.allowRotate?"允许":"禁止")+"；出货规则："+(calculatedMaterial_.delivery==fpc::Delivery::Pieces?"按PCS良率":"按完整SET良率")+"。</p><p>SET占料=SET外框面积总和/WPNL；PCS利用率使用外轮廓包围面积，不扣孔槽；A/B 按各自 PCS 数求和，完整 SET 良率按 A/B 分别取整。阻抗条仅尺寸占位，不生成电气结构。预计出货非保证。</p><table border='1' cellspacing='0' cellpadding='4'><tr><th>方案</th><th>SET mm (A/B)</th><th>PCS/SET (A/B)</th><th>排法</th><th>SET/WPNL</th><th>PCS/WPNL</th><th>SET占WPNL%</th><th>PCS占WPNL%</th><th>PCS占工作区%</th><th>需WPNL张数</th><th>预计出货PCS</th></tr>";
+        if(report){QString html="<h1>SET → WPNL 方案比较</h1><p>WPNL "+value(calculatedMaterial_.width,3)+" × "+value(calculatedMaterial_.height,3)+" mm；订单 "+QString::number(calculatedMaterial_.order)+" PCS；预计良率 "+value(calculatedMaterial_.yieldPercent,2)+"%。</p><p>WPNL预留 左/右/下/上："+value(calculatedMaterial_.left,3)+" / "+value(calculatedMaterial_.right,3)+" / "+value(calculatedMaterial_.bottom,3)+" / "+value(calculatedMaterial_.top,3)+" mm；SET间距 X/Y："+value(calculatedMaterial_.gapX,3)+" / "+value(calculatedMaterial_.gapY,3)+" mm；SET旋转："+(calculatedMaterial_.allowRotate?"允许":"禁止")+"；出货规则："+(calculatedMaterial_.delivery==fpc::Delivery::Pieces?"按PCS良率":"按完整SET良率")+"。</p><p>拼版利用率（ headline ）= SET 外框面积×SET 数÷WPNL 名义面积；PCS/工作区/去边各率为辅助占料率（外轮廓包围面积，不扣孔槽），非拼版利用率；A/B 按各自 PCS 数求和，完整 SET 良率按 A/B 分别取整。阻抗条仅尺寸占位，不生成电气结构。预计出货非保证。</p><table border='1' cellspacing='0' cellpadding='4'><tr><th>方案</th><th>SET mm (A/B)</th><th>PCS/SET (A/B)</th><th>排法</th><th>SET/WPNL</th><th>PCS/WPNL</th><th>拼版利用率SET占WPNL%</th><th>辅助PCS占WPNL%</th><th>辅助PCS占工作区%</th><th>需WPNL张数</th><th>预计出货PCS</th></tr>";
             for(int i:visibleOrder_){const auto& s=schemes_[i];const auto& x=s.metrics;html+=QString("<tr><td>")+(i==baseline_?"[基准] ":"")+s.set.name.toHtmlEscaped()+"</td><td>"+value(s.set.width,3)+"×"+value(s.set.height,3)+(s.alternative?" / "+value(s.alternative->width,3)+"×"+value(s.alternative->height,3):QString())+"</td><td>"+QString::number(s.set.units)+(s.alternative?" / "+QString::number(s.alternative->units):QString())+"</td><td>"+s.layout.method.toHtmlEscaped()+"</td><td>"+QString::number(x.setsPerPanel)+"</td><td>"+QString::number(x.piecesPerPanel)+"</td><td>"+percentage(x.setPanelUtilization)+"</td><td>"+(x.trueAreaKnown?percentage(x.pcsPanelUtilization):"未知")+"</td><td>"+(x.trueAreaKnown?percentage(x.pcsWorkUtilization):"未知")+"</td><td>"+QString::number(x.panelsRequired)+"</td><td>"+QString::number(x.expectedShipment)+"</td></tr>";}
             html+="</table><h2>变化量（相对选定基准）</h2><table border='1' cellspacing='0' cellpadding='4'><tr><th>方案</th><th>SET面积变化%</th><th>PCS/Panel变化</th><th>SET占料率百分点</th><th>材料张数变化</th></tr>";
             if(baseline_>=0)for(int i:visibleOrder_){const auto& s=schemes_[i];const auto& b=schemes_[baseline_];html+="<tr><td>"+s.set.name.toHtmlEscaped()+"</td><td>"+value(100*(s.metrics.setArea/b.metrics.setArea-1),2)+"</td><td>"+signedNumber(s.metrics.piecesPerPanel-b.metrics.piecesPerPanel)+"</td><td>"+value(s.metrics.setPanelUtilization-b.metrics.setPanelUtilization,2)+"</td><td>"+signedNumber(s.metrics.panelsRequired-b.metrics.panelsRequired)+"</td></tr>";}
@@ -801,10 +805,12 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     setWindowTitle("拼版 · PCS → SET / ARRAY → WPNL → 大料");setObjectName("panelizationDialog");resize(1160,740);
     if(auto* screen=QGuiApplication::primaryScreen())resize(size().boundedTo(screen->availableGeometry().size()*0.92));
     auto* layout=new QVBoxLayout(this);layout->setContentsMargins(8,6,8,6);layout->setSpacing(6);
-    auto* viewBar=new QHBoxLayout;layout->addLayout(viewBar);
-    zoomOut_=new QPushButton("缩小");zoomOut_->setObjectName("panelZoomOut");zoomOut_->setAutoDefault(false);zoomOut_->setToolTip("缩小当前预览（滚轮也可缩放）");viewBar->addWidget(zoomOut_);
-    zoomIn_=new QPushButton("放大");zoomIn_->setObjectName("panelZoomIn");zoomIn_->setAutoDefault(false);zoomIn_->setToolTip("放大当前预览（滚轮也可缩放）");viewBar->addWidget(zoomIn_);
-    zoomFit_=new QPushButton("适应窗口");zoomFit_->setObjectName("panelZoomFit");zoomFit_->setAutoDefault(false);zoomFit_->setToolTip("恢复自动适应");viewBar->addWidget(zoomFit_);
+    auto* viewBar=new QHBoxLayout;layout->addLayout(viewBar);viewBar->setSpacing(6);
+    // Zoom controls in the common CAD order: zoom in, zoom out, fit, live scale.
+    zoomIn_=new QPushButton("放大");zoomIn_->setObjectName("panelZoomIn");zoomIn_->setAutoDefault(false);zoomIn_->setToolTip("放大当前预览（滚轮 / + 键也可缩放）");viewBar->addWidget(zoomIn_);
+    zoomOut_=new QPushButton("缩小");zoomOut_->setObjectName("panelZoomOut");zoomOut_->setAutoDefault(false);zoomOut_->setToolTip("缩小当前预览（滚轮 / - 键也可缩放）");viewBar->addWidget(zoomOut_);
+    zoomFit_=new QPushButton("适应窗口");zoomFit_->setObjectName("panelZoomFit");zoomFit_->setAutoDefault(false);zoomFit_->setToolTip("恢复自动适应（Home 键也可）");viewBar->addWidget(zoomFit_);
+    zoomScale_=new QLabel;zoomScale_->setObjectName("panelZoomScale");zoomScale_->setMinimumWidth(72);zoomScale_->setAlignment(Qt::AlignRight|Qt::AlignVCenter);zoomScale_->setToolTip("当前预览的缩放比例，100% = 适应窗口");zoomScale_->setText("缩放 —");viewBar->addWidget(zoomScale_);
     auto* stretch=new QWidget;stretch->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);viewBar->addWidget(stretch);
     fullscreen_=new QPushButton("全屏 (F11)");fullscreen_->setObjectName("panelFullscreen");fullscreen_->setCheckable(true);fullscreen_->setAutoDefault(false);viewBar->addWidget(fullscreen_);
     auto* modes=new QTabWidget;modes->setObjectName("panelModeTabs");modes_=modes;layout->addWidget(modes,1);
@@ -874,7 +880,7 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     auto* offsetDistance=number("panelPreviewOffsetDistance",1,0.001);offsetDistance->setMaximum(10);offsetDistance->setSuffix(" mm");offsetDistance->setToolTip("对真实 PCS 外形生成近似外偏置线，仅作视觉参考；可选择输出至独立非刀路图层，不用于加工。");displayOptions->addWidget(offsetDistance);
     auto* outputOffset=check("输出双轮廓参考线（非刀路）","panelOutputVisualOffset",false);outputOffset->setToolTip("将上述偏置距离作为可选视觉参考输出到独立图层 PANEL_VISUAL_OFFSET_NOT_FOR_CUT。近似线不是加工刀路，不代替间距、铜层或工艺校验，须人工复核。");displayOptions->addWidget(outputOffset);
     auto* marker=check("显示短线标记（仅预览）","panelPreviewMarkerEnabled",false);marker->setToolTip("按较长直线段自动生成跨双轮廓短线，仅供视觉参考；不是连接筋或刀路，不检查铜层、内部槽或工艺，不导出。");displayOptions->addWidget(marker);
-    auto* details=new QPushButton("对拼细节");details->setObjectName("panelPairDetail");details->setToolTip("放大当前拼版的前两块并显示双轮廓与短线；仅查看，不改变排版或输出。");displayOptions->addWidget(details);displayOptions->addStretch(1);
+    auto* details=new QPushButton("对拼细节");details->setObjectName("panelPairDetail");details->setToolTip("放大当前拼版的前两块并显示双轮廓与短线；仅查看，不改变排版或输出。");displayOptions->addStretch(1);displayOptions->addWidget(details);
     connect(showOffset,&QCheckBox::toggled,this,[this]{updatePreview();});connect(outputOffset,&QCheckBox::toggled,this,[this]{updatePreview();});connect(marker,&QCheckBox::toggled,this,[this]{updatePreview();});connect(offsetDistance,&QDoubleSpinBox::valueChanged,this,[this]{updatePreview();});
     connect(details,&QPushButton::clicked,this,[this,showOffset,marker,panelCanvas]{if(!result_||result_->pcs.size()<2){status_->setText("至少需要两个有效 PCS，才能查看对拼细节。");return;}showOffset->setChecked(true);marker->setChecked(true);updatePreview();
         auto box=contour::bounds(result_->pcs[0]).united(contour::bounds(result_->pcs[1]));panelCanvas->autoFit=false;preview_->fitRegion(box.adjusted(-3,-3,3,3));});
@@ -909,9 +915,9 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     auto* compareHint=new QLabel("固定 SET 的四种排版独立搜索；材料尺寸、四边预留、SET 间距、良率及订单数量使用“WPNL / 材料方案 / 开料”页当前输入。点击行预览，确认后应用。");compareHint->setWordWrap(true);compareLayout->addWidget(compareHint);
     auto* materialBar=new QHBoxLayout;compareLayout->addLayout(materialBar);auto* materialSummary=new QLabel;materialSummary->setObjectName("panelModeMaterialSummary");materialSummary->setWordWrap(true);materialBar->addWidget(materialSummary,1);
     auto* materialSettings=new QPushButton("设置材料尺寸 / 出货");materialSettings->setObjectName("panelModeMaterialSettings");materialSettings->setToolTip("切换到 WPNL 材料页，修改尺寸、边距、间距、订单、已有张数及良率后回到 SET 页重新搜索。");materialBar->addWidget(materialSettings);connect(materialSettings,&QPushButton::clicked,this,[this]{modes_->setCurrentIndex(1);});
-    modeResults_=new QTableWidget(0,13);modeResults_->setObjectName("panelModeResults");modeResults_->setHorizontalHeaderLabels({"排版方式","SET 尺寸 mm","PCS/SET","最小净距 mm","PCS占SET%","SET/WPNL","SET占WPNL%","PCS占WPNL%","毛PCS/WPNL","已有材料预计出货","订单所需WPNL","订单预计出货","状态 / 失败原因"});
+    modeResults_=new QTableWidget(0,13);modeResults_->setObjectName("panelModeResults");modeResults_->setHorizontalHeaderLabels({"排版方式","SET 尺寸 mm","PCS/SET","最小净距 mm","辅助PCS占SET%","SET/WPNL","拼版利用率SET占WPNL%","辅助PCS占WPNL%","毛PCS/WPNL","已有材料预计出货","订单所需WPNL","订单预计出货","状态 / 失败原因"});
     modeResults_->setSelectionBehavior(QAbstractItemView::SelectRows);modeResults_->setSelectionMode(QAbstractItemView::SingleSelection);modeResults_->setEditTriggers(QAbstractItemView::NoEditTriggers);modeResults_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);compareLayout->addWidget(modeResults_);
-    modeResults_->setToolTip("PCS面积利用率按单板外轮廓包围面积计算，不扣内部孔槽；WPNL 是工作板，不是原材料大料。出货按材料页良率和出货规则估算。");
+    modeResults_->setToolTip("拼版利用率 = SET 面积×SET 数÷WPNL 名义面积（headline）；PCS占SET/PCS占WPNL 为辅助占料率，按单板外轮廓包围面积计算，不扣内部孔槽。WPNL 是工作板，不是原材料大料。出货按材料页良率和出货规则估算。");
     modeResults_->horizontalHeaderItem(4)->setToolTip("PCS 外轮廓面积 × PCS/SET ÷ SET 外框面积，不扣内部孔槽。");
     modeResults_->horizontalHeaderItem(6)->setToolTip("SET 数量 × SET 外框面积 ÷ WPNL 整张面积。");
     modeResults_->horizontalHeaderItem(7)->setToolTip("PCS 外轮廓面积 × PCS/WPNL ÷ WPNL 整张面积，不扣内部孔槽。");
@@ -1116,7 +1122,7 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     gapX_->setToolTip("规则阵列：外接框横向净距；自动交错：优先尝试的轮廓净距目标，实际仍受最小净距、SET 和搜索结果限制；步距模式：相邻列基点 ΔX。");gapY_->setToolTip("普通模式：外接矩形纵向净距；步距模式：相邻行基点 ΔY。可用于 180° 交错紧排，但不可重叠。");
     alternate_=check("隔行旋转 180°（非镜像）","panelAlternateRows");form->addRow(alternate_);
     alternateColumns_=check("隔列旋转 180°（非镜像）","panelAlternateColumns");form->addRow(alternateColumns_);
-    offset_=number("panelRowOffset",0,-1e6);minimum_=number("panelMinimumGap",0.2);minimum_->setSuffix(" mm");minimum_->setToolTip("工艺要求的最小 PCS 净距，不是步距。算法据此自动寻找步距与错位；默认仅作几何演示，生产数值须确认。");form->addRow("隔行 X 偏移",offset_);form->addRow("PCS 最小净距（工艺要求）",minimum_);
+    offset_=number("panelRowOffset",0,-1e6);minimum_=number("panelMinimumGap",2);minimum_->setSuffix(" mm");minimum_->setToolTip("工艺要求的最小 PCS 净距，不是步距。默认 2 mm 保证相邻 PCS 有可见距离、不紧贴；算法据此自动寻找步距与错位。生产数值须确认。");form->addRow("隔行 X 偏移",offset_);form->addRow("PCS 最小净距（工艺要求）",minimum_);
     left_=number("panelLeft",5);right_=number("panelRight",5);bottom_=number("panelBottom",5);top_=number("panelTop",5);
     form->addRow("左预留",left_);form->addRow("右预留",right_);form->addRow("下预留",bottom_);form->addRow("上预留",top_);
     rails_=check("整体四边工艺框架","panelRails",true);form->addRow(rails_);
@@ -1209,6 +1215,9 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     material_->onApply=[this,modes](const fpc::SetSpec& set){applyMaterial(set);modes->setCurrentIndex(0);tabs_->setCurrentIndex(1);};
     material_->beforeRead=[this]{flushRegenerate();};
     material_->onDrawing=[this](Document d){if(onDrawing)onDrawing(std::move(d));};
+    // Live zoom readout: every canvas reports view changes; only the active one
+    // refreshes the toolbar label so tab switches keep the correct scale.
+    for(auto* canvas:findChildren<CadCanvas*>())connect(canvas,&CadCanvas::viewChanged,this,[this,canvas]{if(activeCanvas()==canvas)updateZoomScale();});
     // The template stores parameter values only. Break edges and independent
     // PCS positions are geometry-agnostic placements, so they are included.
     material_->templateExtra=[this]{
@@ -1256,12 +1265,23 @@ void PanelizationDialog::zoomActive(double factor) {
     if(auto* p=dynamic_cast<PanelCanvas*>(canvas))p->autoFit=false;
     else if(auto* m=dynamic_cast<MaterialPreviewCanvas*>(canvas))m->autoFit=false;
     canvas->zoomBy(factor);
+    updateZoomScale();
+}
+void PanelizationDialog::updateZoomScale() {
+    if(!zoomScale_)return;
+    auto* canvas=activeCanvas();
+    if(!canvas||!canvas->document||canvas->document->entities.isEmpty()){zoomScale_->setText("缩放 —");return;}
+    auto b=canvas->document->bounds();
+    double fit=0.85*std::min(canvas->width()/std::max(10.,b.width()),canvas->height()/std::max(10.,b.height()));
+    if(!(fit>0)){zoomScale_->setText("缩放 —");return;}
+    zoomScale_->setText(QString("缩放 %1%").arg(QString::number(100.*canvas->zoomScale()/fit,'f',0)));
 }
 void PanelizationDialog::fitActive() {
     auto* canvas=activeCanvas();if(!canvas)return;
     if(auto* p=dynamic_cast<PanelCanvas*>(canvas))p->autoFit=true;
     else if(auto* m=dynamic_cast<MaterialPreviewCanvas*>(canvas))m->autoFit=true;
     canvas->fitDrawing();
+    updateZoomScale();
 }
 
 void PanelizationDialog::reject(){cancelOptimizeAndWait();cancelAutoSetAndWait();cancelExportAndWait();if(material_)material_->cancelAndWait();QDialog::reject();}
@@ -1841,13 +1861,14 @@ void PanelizationDialog::updatePreview() {
         // Clip the offset preview against neighbouring PCS material + clearance
         // so interlocked pairs never show crossing reference lines.
         QPainterPath all;for(const auto& reg:result_->regions)all=all.united(reg);
+        auto dilatedAll=contour::dilateRegion(all,minimum_->value());
         for(int i=0;i<result_->pcs.size();++i){const auto& pcs=result_->pcs[i];auto original=result_->source;int angle=current.rotation;
             if(current.independent)angle=current.placements[i].rotation;
             else {int row=i/result_->columns,col=i%result_->columns;if((current.alternateRows&&(row%2))!=(current.alternateColumns&&(col%2)))angle+=180;}
             auto rotated=original;rotated.rotate({},angle);auto delta=contour::bounds(pcs).topLeft()-contour::bounds(rotated).topLeft();
             if(enabled&&enabled->isChecked()&&(!exported||!exported->isChecked())){
                 QVector<Entity> placed;for(auto outline:base){outline.rotate({},angle);outline.translate(delta);placed.append(outline);}
-                auto exclusion=contour::dilateRegion(all.subtracted(result_->regions[i]),minimum_->value()).united(result_->regions[i]);
+                auto exclusion=dilatedAll.subtracted(contour::dilateRegion(result_->regions[i],minimum_->value()));
                 auto clipped=contour::clipOffsetByExclusion(placed,exclusion,result_->regions,tolerance_->value());
                 for(auto outline:clipped){outline.id=0;outline.layer="PANEL_OFFSET_PREVIEW";outline.readOnly=true;total+=outline.points.size();if(total>maxVertices)throw std::runtime_error("外偏置预览超过顶点预算。");document.load(outline);}
             }

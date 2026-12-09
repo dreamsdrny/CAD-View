@@ -48,6 +48,10 @@ struct Metrics {
     double panelArea=0,workArea=0,setArea=0,setInnerArea=0;
     double setPanelUtilization=0,setWorkUtilization=0,setInnerPanelUtilization=0;
     double pcsSetUtilization=0,pcsSetInnerUtilization=0,pcsPanelUtilization=0,pcsWorkUtilization=0;
+    // Comprehensive WPNL occupancy (auxiliary): SET boxes + coupon strips +
+    // through-break slot bands over the nominal WPNL area. The headline
+    // utilization stays SET-area based; this reports real material take.
+    double couponArea=0,breakArea=0,occupiedArea=0,occupiedPanelUtilization=0;
     bool trueAreaKnown=false;
 };
 struct Scheme {SetSpec set;Layout layout;Metrics metrics;std::optional<SetSpec> alternative=std::nullopt;};

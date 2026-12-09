@@ -176,6 +176,12 @@ Metrics calculate(const Material& m,const SetSpec& s,const Layout& layout) {
     x.setInnerPanelUtilization=100*x.setsPerPanel*x.setInnerArea/x.panelArea;
     x.trueAreaKnown=s.unitArea>0;
     if(x.trueAreaKnown){x.pcsSetUtilization=100*s.unitArea*s.units/x.setArea;x.pcsSetInnerUtilization=100*s.unitArea*s.units/x.setInnerArea;x.pcsPanelUtilization=100*s.unitArea*x.piecesPerPanel/x.panelArea;x.pcsWorkUtilization=100*s.unitArea*x.piecesPerPanel/x.workArea;}
+    // Comprehensive occupancy: coupons and verified through-break slot bands are
+    // real WPNL material take and must not stay invisible in the utilization.
+    for(const auto& c:layout.coupons)x.couponArea+=c.width()*c.height();
+    if(m.breaks.enabled){try{for(const auto& line:findBreaks(m,layout))x.breakArea+=(line.horizontal?work.width():work.height())*m.breaks.width;}catch(const std::exception&){x.breakArea=0;}}
+    x.occupiedArea=x.setsPerPanel*x.setArea+x.couponArea+x.breakArea;
+    x.occupiedPanelUtilization=100*x.occupiedArea/x.panelArea;
     long double yield=m.yieldPercent/100.L;
     auto shipment=[&](qint64 panels){return m.delivery==Delivery::Pieces?floorCount(multiply(panels,x.piecesPerPanel)*yield):multiply(floorCount(multiply(panels,x.setsPerPanel)*yield),s.units);};
     x.availableGrossPieces=multiply(m.availablePanels,x.piecesPerPanel);x.availableShipment=shipment(m.availablePanels);
@@ -335,20 +341,20 @@ Document drawing(const Material& m,const Scheme& s,bool detailed) {
     double h=std::clamp(std::min(m.width,m.height)/80,2.,6.);Entity dim;dim.kind=Kind::Dimension;dim.layer="FPC_DIM";dim.dimensionFormat=1;dim.height=h;dim.text="PANEL <>";
     dim.text="WPNL <>";dim.points={{0,0},{m.width,0},{m.width/2,-h*5}};d.load(dim);dim.points={{m.width,0},{m.width,m.height},{m.width+h*5,m.height/2}};d.load(dim);
     auto info=[&](QString text,int line){Entity e;e.kind=Kind::Text;e.layer="FPC_INFO";e.height=h;e.points={{0,m.height+h*(3+line*2)}};e.text=std::move(text);d.load(e);};
-    info(QString("WPNL: %1 SET / %2 PCS; SET occupancy %3%; %4").arg(metrics.setsPerPanel).arg(metrics.piecesPerPanel).arg(value(metrics.setPanelUtilization,2)).arg(metrics.trueAreaKnown?QString("PCS outline area %1% (WPNL), %2% (work area), excludes holes").arg(value(metrics.pcsPanelUtilization,2),value(metrics.pcsWorkUtilization,2)):QString("PCS area unknown")),0);
+    info(QString("WPNL: %1 SET / %2 PCS; panelization utilization (SET area x count / WPNL) %3%; %4").arg(metrics.setsPerPanel).arg(metrics.piecesPerPanel).arg(value(metrics.setPanelUtilization,2)).arg(metrics.trueAreaKnown?QString("auxiliary PCS outline area %1% (WPNL), %2% (work area), excludes holes").arg(value(metrics.pcsPanelUtilization,2),value(metrics.pcsWorkUtilization,2)):QString("PCS area unknown")),0);
     info(QString("SET A %1 x %2 mm%7; gap %3/%4 mm; rotation %5; %6").arg(value(s.set.width,3),value(s.set.height,3),value(m.gapX,3),value(m.gapY,3),m.allowRotate?"allowed":"forbidden",s.layout.method).arg(s.alternative?QString("; B %1 x %2 mm").arg(value(s.alternative->width,3),value(s.alternative->height,3)):QString()),1);
     info(QString("Order %1 PCS; expected yield %2%; required %3 WPNL; expected shipment %4 PCS (estimate, not guaranteed); coupons %5 outline only; breaks %6 -> %7 pieces (slot width verified, cut sequence not verified)").arg(m.order).arg(value(m.yieldPercent,2)).arg(metrics.panelsRequired).arg(metrics.expectedShipment).arg(s.layout.coupons.size()).arg(m.breaks.enabled?QString("%1H/%2V @%3mm").arg(m.breaks.horizontalLines).arg(m.breaks.verticalLines).arg(value(m.breaks.width,2)):QString("off"),breakPieceCount(m,s.layout)),2);
     d.markUnsaved();return d;
 }
 QString csv(const Material& m,const QVector<Scheme>& schemes,int baseline) {
     QString text(QChar(0xFEFF));
-    text+="软板方案,大料宽mm,大料高mm,SET宽mm,SET高mm,PCS每SET,排布方式,SET每Panel,PCS每Panel,SET面积占大料%,SET面积占工作区%,去边SET面积占大料%,PCS实际面积占SET%,PCS实际面积占去边SET%,PCS实际面积占大料%,PCS实际面积占工作区%,订单PCS,预计良率%,出货规则,所需大料张数,预计出货PCS,预计超交PCS,已有材料张数,已有材料预计出货PCS,基准方案,相对基准SET面积变化%,相对基准PCS每Panel变化,相对基准SET占料百分点,相对基准材料张数变化,大料左预留mm,大料右预留mm,大料下预留mm,大料上预留mm,SET在材料上X间距mm,SET在材料上Y间距mm,SET左工艺边mm,SET右工艺边mm,SET下工艺边mm,SET上工艺边mm,允许SET转90,PCS实际面积mm2,PCS来源,层级口径,A数量,B数量,B宽mm,B高mm,B每SETPCS,阻抗条数量,阻抗条宽mm,阻抗条高mm,阻抗条净距mm,中裁启用,中裁槽宽mm,中裁水平线数,中裁垂直线数,中裁块数\r\n";
+    text+="软板方案,大料宽mm,大料高mm,SET宽mm,SET高mm,PCS每SET,排布方式,SET每Panel,PCS每Panel,SET面积占大料%,SET面积占工作区%,去边SET面积占大料%,PCS实际面积占SET%,PCS实际面积占去边SET%,PCS实际面积占大料%,PCS实际面积占工作区%,订单PCS,预计良率%,出货规则,所需大料张数,预计出货PCS,预计超交PCS,已有材料张数,已有材料预计出货PCS,基准方案,相对基准SET面积变化%,相对基准PCS每Panel变化,相对基准SET占料百分点,相对基准材料张数变化,大料左预留mm,大料右预留mm,大料下预留mm,大料上预留mm,SET在材料上X间距mm,SET在材料上Y间距mm,SET左工艺边mm,SET右工艺边mm,SET下工艺边mm,SET上工艺边mm,允许SET转90,PCS实际面积mm2,PCS来源,层级口径,A数量,B数量,B宽mm,B高mm,B每SETPCS,阻抗条数量,阻抗条宽mm,阻抗条高mm,阻抗条净距mm,中裁启用,中裁槽宽mm,中裁水平线数,中裁垂直线数,中裁块数,阻抗条面积mm2,中裁槽面积mm2,综合占料率%\r\n";
     for(const auto& s:schemes){auto x=calculateScheme(m,s);QStringList cells{quote(s.set.name),value(m.width,6),value(m.height,6),value(s.set.width,6),value(s.set.height,6),QString::number(s.set.units),quote(s.layout.method),QString::number(x.setsPerPanel),QString::number(x.piecesPerPanel),value(x.setPanelUtilization,4),value(x.setWorkUtilization,4),value(x.setInnerPanelUtilization,4),x.trueAreaKnown?value(x.pcsSetUtilization,4):"未知",x.trueAreaKnown?value(x.pcsSetInnerUtilization,4):"未知",x.trueAreaKnown?value(x.pcsPanelUtilization,4):"未知",x.trueAreaKnown?value(x.pcsWorkUtilization,4):"未知",QString::number(m.order),value(m.yieldPercent,4),m.delivery==Delivery::Pieces?"按PCS预计良率":"整SET预计良率",QString::number(x.panelsRequired),QString::number(x.expectedShipment),QString::number(x.excess),QString::number(m.availablePanels),QString::number(x.availableShipment)};
         if(baseline>=0&&baseline<schemes.size()){const auto& b=schemes[baseline];auto bm=calculateScheme(m,b);cells<<quote(b.set.name)<<value(100*(x.setArea/bm.setArea-1),4)<<QString::number(x.piecesPerPanel-bm.piecesPerPanel)<<value(x.setPanelUtilization-bm.setPanelUtilization,4)<<QString::number(x.panelsRequired-bm.panelsRequired);}else cells<<""<<""<<""<<""<<"";
         cells<<value(m.left,6)<<value(m.right,6)<<value(m.bottom,6)<<value(m.top,6)<<value(m.gapX,6)<<value(m.gapY,6)<<value(s.set.left,6)<<value(s.set.right,6)<<value(s.set.bottom,6)<<value(s.set.top,6)<<(m.allowRotate?"是":"否")<<value(s.set.unitArea,6)<<(s.set.hasGeometry?"CAD外轮廓包围面积；不扣内部孔槽":"手动尺寸/面积；未验证PCS内部几何");
         int a=0,b=0;for(const auto& p:s.layout.placements)(p.variant?b:a)++;
         cells<<"SET→WPNL；旧Panel/大料列表示WPNL"<<QString::number(a)<<QString::number(b)<<(s.alternative?value(s.alternative->width,6):"")<<(s.alternative?value(s.alternative->height,6):"")<<(s.alternative?QString::number(s.alternative->units):"")<<QString::number(s.layout.coupons.size())<<value(m.coupon.width,6)<<value(m.coupon.height,6)<<value(m.coupon.clearance,6);
-        cells<<(m.breaks.enabled?"是":"否")<<value(m.breaks.width,6)<<QString::number(m.breaks.horizontalLines)<<QString::number(m.breaks.verticalLines)<<QString::number(breakPieceCount(m,s.layout));
+        cells<<(m.breaks.enabled?"是":"否")<<value(m.breaks.width,6)<<QString::number(m.breaks.horizontalLines)<<QString::number(m.breaks.verticalLines)<<QString::number(breakPieceCount(m,s.layout))<<value(x.couponArea,6)<<value(x.breakArea,6)<<value(x.occupiedPanelUtilization,4);
         text+=cells.join(',')+"\r\n";}
     return text;
 }

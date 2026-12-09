@@ -650,6 +650,10 @@ Document drawing(const Result& r,const Options& o,bool fused,bool dimensions,boo
         // the required clearance): interlocked pairs otherwise show crossing
         // reference lines that read as PCS overlap.
         QPainterPath all;for(const auto& reg:r.regions)all=all.united(reg);
+        // Dilate the union once; per-PCS exclusion = dilatedAll - dilatedOwn, i.e.
+        // neighbours' material + clearance without the own ring (avoids an O(N^2)
+        // whole-panel boolean per PCS, which caused preview/output lag).
+        auto dilatedAll=contour::dilateRegion(all,o.minimumGap);
         for(int i=0;i<r.pcs.size();++i) {
             int angle=o.rotation;
             if(o.independent)angle=o.placements.value(i).rotation;
@@ -657,10 +661,7 @@ Document drawing(const Result& r,const Options& o,bool fused,bool dimensions,boo
             auto rotated=r.source;rotated.rotate({},angle);auto delta=contour::bounds(r.pcs[i]).topLeft()-contour::bounds(rotated).topLeft();
             QVector<Entity> placed;
             for(auto offset:offsets){offset.rotate({},angle);offset.translate(delta);placed.append(offset);}
-            // Dilate AFTER removing own region (dilation distributes over union):
-            // neighbours' material + clearance. Union own region back so concave
-            // offset notches that dip into own material are also removed.
-            auto exclusion=contour::dilateRegion(all.subtracted(r.regions[i]),o.minimumGap).united(r.regions[i]);
+            auto exclusion=dilatedAll.subtracted(contour::dilateRegion(r.regions[i],o.minimumGap));
             auto clipped=contour::clipOffsetByExclusion(placed,exclusion,r.regions,o.tolerance);
             for(auto offset:clipped){vertices+=offset.points.size();if(vertices>200000)fail("输出参考偏置线超过顶点预算；请减小拼版数量。");
                 offset.id=0;offset.sourceKey.clear();offset.sourceAttributes.clear();offset.layer="PANEL_VISUAL_OFFSET_NOT_FOR_CUT";d.load(offset);}

@@ -30,18 +30,21 @@
 
 所有面积单位 mm²，百分比乘 100：
 
-| 指标 | 公式 |
-| --- | --- |
-| 大料面积 | PanelX × PanelY |
-| 工作区面积 | (PanelX−左−右) × (PanelY−下−上) |
-| SET 面积 | SetX × SetY（含 SET 工艺边） |
-| 去工艺边 SET 区域 | (SetX−SET左−SET右) × (SetY−SET下−SET上) |
-| SET 占整张大料 | SET/Panel × SET面积 / 大料面积 |
-| SET 占工作区 | SET/Panel × SET面积 / 工作区面积 |
-| 去边 SET 占大料 | SET/Panel × 去边SET面积 / 大料面积 |
-| PCS 真面积占 SET | PCS/SET × 单PCS真实面积 / SET面积 |
-| PCS 真面积占去边 SET | PCS/SET × 单PCS真实面积 / 去边SET区域 |
-| PCS 真面积占大料 | PCS/Panel × 单PCS真实面积 / 大料面积 |
+| 指标 | 公式 | 口径 |
+| --- | --- | --- |
+| 大料面积 | PanelX × PanelY | 分母 |
+| 工作区面积 | (PanelX−左−右) × (PanelY−下−上) | 辅助分母 |
+| SET 面积 | SetX × SetY（含 SET 工艺边） | 分子 |
+| 去工艺边 SET 区域 | (SetX−SET左−SET右) × (SetY−SET下−SET上) | 辅助分子 |
+| **拼版利用率（headline）SET 占整张大料** | SET/Panel × SET面积 / 大料面积 | **唯一拼版利用率** |
+| 综合占料率（辅助） | (SET数×SET面积 + 阻抗条面积 + 中裁槽带面积) / 大料面积 | 辅助·实际材料占用 |
+| SET 占工作区 | SET/Panel × SET面积 / 工作区面积 | 辅助 |
+| 去边 SET 占大料 | SET/Panel × 去边SET面积 / 大料面积 | 辅助 |
+| PCS 真面积占 SET | PCS/SET × 单PCS真实面积 / SET面积 | 辅助 |
+| PCS 真面积占去边 SET | PCS/SET × 单PCS真实面积 / 去边SET区域 | 辅助 |
+| PCS 真面积占大料 | PCS/Panel × 单PCS真实面积 / 大料面积 | 辅助 |
+
+**拼版利用率统一为 SET(Array) 面积 × SET 数量 ÷ 大料(WPNL) 名义面积 ×100%**，与拼版页单一指标同口径；其余均为辅助占料率，明确标注、不作 headline。**WPNL 规格自动选取与利用率主排序均按拼版利用率**，PCS 真面积率只作辅助参考。
 
 面积利用率高不一定件数更多；在相同材料、单板外形和工艺条件下通常优先比较 **PCS/Panel**。PCS 面积来自确认后的闭合外轮廓，没有扣除本版不参与模板的详细孔/铜层，不是净铜面积、钻孔后的材料量或 CAM 精度承诺。
 

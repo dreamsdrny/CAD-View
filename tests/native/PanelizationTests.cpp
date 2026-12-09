@@ -145,6 +145,17 @@ private slots:
         QVERIFY(offsets>0);
         } catch(const std::exception& ex) { QFAIL((QString("clip test exception: ")+ex.what()).toUtf8().constData()); }
     }
+    void visualOffsetKeepsClosedContourWhenClear() {
+        // With ample clearance the offset reference must stay a complete closed
+        // contour per PCS (the closing edge must not be dropped by clipping).
+        Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};
+        Options o;o.fixedPanel=true;o.panelWidth=55;o.panelHeight=35;o.rows=2;o.columns=2;o.gapX=o.gapY=5;o.minimumGap=2;o.tolerance=0.001;o.rails=false;o.automaticBridges=false;
+        auto r=generate(e,o,true);
+        auto d=drawing(r,o,false,false,false,1.0,false);
+        int closed=0,total=0;
+        for(const auto& ent:d.entities)if(ent.layer=="PANEL_VISUAL_OFFSET_NOT_FOR_CUT"&&ent.kind==Kind::Polyline){++total;closed+=ent.closed;}
+        QCOMPARE(total,r.pcs.size());QCOMPARE(closed,r.pcs.size());
+    }
     void autoSetFromPanelMatchesEnvelopeForRectangles() {
         Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};
         AutoSetOptions o;o.panel=QSizeF(200,150);o.maxCandidates=2;o.maxChecks=20000;o.maxMilliseconds=8000;o.allowMirror=false;

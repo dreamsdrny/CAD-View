@@ -62,6 +62,12 @@ Metrics calculateScheme(const Material& m,const Scheme& s){
     for(const auto& p:s.layout.placements){const auto& set=p.variant?*s.alternative:s.set;++counts[p.variant];x.piecesPerPanel+=set.units;totalArea+=set.width*set.height;innerArea+=(set.width-set.left-set.right)*(set.height-set.bottom-set.top);pcsArea+=set.unitArea*set.units;if(set.unitArea<=0)x.trueAreaKnown=false;}
     x.setArea=totalArea/x.setsPerPanel;x.setInnerArea=innerArea/x.setsPerPanel;x.setPanelUtilization=100*totalArea/x.panelArea;x.setWorkUtilization=100*totalArea/x.workArea;x.setInnerPanelUtilization=100*innerArea/x.panelArea;
     if(x.trueAreaKnown){x.pcsSetUtilization=100*pcsArea/totalArea;x.pcsSetInnerUtilization=100*pcsArea/innerArea;x.pcsPanelUtilization=100*pcsArea/x.panelArea;x.pcsWorkUtilization=100*pcsArea/x.workArea;}
+    // Same comprehensive occupancy as the plain path: A/B SET boxes + coupons +
+    // through-break bands, so mixed and single schemes compare on equal terms.
+    for(const auto& c:s.layout.coupons)x.couponArea+=c.width()*c.height();
+    if(m.breaks.enabled){try{for(const auto& line:findBreaks(m,s.layout))x.breakArea+=(line.horizontal?work.width():work.height())*m.breaks.width;}catch(const std::exception&){x.breakArea=0;}}
+    x.occupiedArea=totalArea+x.couponArea+x.breakArea;
+    x.occupiedPanelUtilization=100*x.occupiedArea/x.panelArea;
     auto shipment=[&](qint64 panels){long double value=m.delivery==Delivery::Pieces?std::floor((long double)panels*x.piecesPerPanel*m.yieldPercent/100+1e-9L):std::floor((long double)panels*counts[0]*m.yieldPercent/100+1e-9L)*s.set.units+std::floor((long double)panels*counts[1]*m.yieldPercent/100+1e-9L)*s.alternative->units;if(value>1e15L)fail("预计出货超出数量上限。");return qint64(value);};
     qint64 lo=0,hi=m.order?1:0;
     while(m.order&&shipment(hi)<m.order){if(hi>=1000000000LL)fail("订单超过支持的备料上限。");hi=std::min(1000000000LL,hi*2);}

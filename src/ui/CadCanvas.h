@@ -58,6 +58,9 @@ public:
     static QPainterPath pathFor(const Entity& entity, const Document* document, bool* budgetFallback);
 signals:
     void documentChanged();
+    // Any view transform (zoom / pan / fit / box-zoom / previous) so toolbars can
+    // refresh a live zoom readout.
+    void viewChanged();
     void selectionChanged();
     void textEditRequested();
     void message(QString text);

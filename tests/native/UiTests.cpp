@@ -209,6 +209,7 @@ private slots:
         if(!artifacts.isEmpty())io::DxfAdapter::write(generated,artifacts+"-cut.dxf");
         dialog.findChild<QTabWidget*>("panelMaterialTabs")->setCurrentIndex(3);QVERIFY(dialog.findChild<QSplitter*>("panelThreeViews"));QVERIFY(!dialog.findChild<CadCanvas*>("linkedSetPreview")->document->entities.isEmpty());
         dialog.findChild<QPushButton*>("wpnlCompareSizes")->click();QVERIFY(dialog.findChild<QTableWidget*>("panelMaterialSchemes")->rowCount()>0);
+        QVERIFY2(dialog.findChild<QLabel*>("panelMaterialStatus")->text().contains("拼版利用率"),qPrintable(dialog.findChild<QLabel*>("panelMaterialStatus")->text()));
         auto* breakEnabled=dialog.findChild<QCheckBox*>("wpnlBreakEnabled");QVERIFY(breakEnabled);breakEnabled->setChecked(true);dialog.findChild<QDoubleSpinBox*>("wpnlBreakWidth")->setValue(4);dialog.findChild<QSpinBox*>("wpnlBreakHorizontal")->setValue(1);
         auto* table=dialog.findChild<QTableWidget*>("panelMaterialSchemes");dialog.findChild<QPushButton*>("panelMaterialCompare")->click();QVERIFY(table->rowCount()>0);
         Document breakDrawing;dialog.onDrawing=[&](Document out){breakDrawing=std::move(out);};dialog.findChild<QPushButton*>("panelMaterialGenerate")->click();int bands=0,arrows=0;for(const auto& entity:breakDrawing.entities){if(entity.layer=="WPNL_BREAK")++bands;if(entity.layer=="WPNL_BREAK_DIM")++arrows;}QCOMPARE(bands,1);QCOMPARE(arrows,1);
@@ -766,6 +767,7 @@ private slots:
         dialog.findChild<QCheckBox*>("panelRails")->setChecked(false);dialog.findChild<QCheckBox*>("panelAutomaticBridges")->setChecked(false);
         for(const char* name:{"panelLeft","panelRight","panelBottom","panelTop"})dialog.findChild<QDoubleSpinBox*>(name)->setValue(5);
         dialog.findChild<QCheckBox*>("panelFixed")->setChecked(true);dialog.findChild<QDoubleSpinBox*>("panelWidth")->setValue(110);dialog.findChild<QDoubleSpinBox*>("panelHeight")->setValue(65);dialog.findChild<QCheckBox*>("panelNestQuarter")->setChecked(false);
+        dialog.findChild<QDoubleSpinBox*>("panelMinimumGap")->setValue(0.2);
         dialog.findChild<QPushButton*>("panelNest")->click();QTRY_VERIFY_WITH_TIMEOUT(!dialog.findChild<QPushButton*>("panelOptimizeCancel")->isEnabled(),30000);
         auto* locations=dialog.findChild<QTableWidget*>("panelPcsPlacements");QVERIFY(locations);QCOMPARE(locations->rowCount(),5);QCOMPARE(dialog.findChild<QComboBox*>("panelLayoutMode")->currentIndex(),1);
         QVERIFY(!dialog.findChild<QSpinBox*>("panelRows")->isEnabled());auto output=dialog.outputDocument();int pcs=0;for(const auto& item:output.entities)if(item.layer=="PANEL_PCS")++pcs;QCOMPARE(pcs,5);
@@ -857,6 +859,8 @@ private slots:
         auto* zoomIn=dialog.findChild<QPushButton*>("panelZoomIn");auto* zoomOut=dialog.findChild<QPushButton*>("panelZoomOut");auto* fit=dialog.findChild<QPushButton*>("panelZoomFit");
         QVERIFY(zoomIn&&zoomOut&&fit);QVERIFY(dialog.findChild<QPushButton*>("panelFullscreen"));
         double base=preview->zoomScale();zoomIn->click();QVERIFY(preview->zoomScale()>base);zoomOut->click();QVERIFY(preview->zoomScale()<base*1.02);fit->click();
+        auto* scale=dialog.findChild<QLabel*>("panelZoomScale");QVERIFY(scale);
+        QVERIFY2(scale->text().contains(QRegularExpression("\\d")),qPrintable(scale->text()));
         auto* full=dialog.findChild<QPushButton*>("panelFullscreen");full->click();QVERIFY(dialog.isFullScreen());full->click();QVERIFY(!dialog.isFullScreen());
         QPointF center(preview->width()/2.,preview->height()/2.);QWheelEvent wheel(center,center,QPoint(),QPoint(0,120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
         QApplication::sendEvent(preview,&wheel);double zoomed=preview->zoomScale();dialog.resize(dialog.width()+40,dialog.height()+30);QCoreApplication::processEvents();QCOMPARE(preview->zoomScale(),zoomed);
@@ -990,7 +994,7 @@ private slots:
         QVERIFY(std::abs(panDelta(Qt::ControlModifier).x()-12)<0.5);
 
         auto beforeDown=canvas.screenAt(probe);QTest::keyClick(&canvas,Qt::Key_Down);
-        QVERIFY(canvas.screenAt(probe).y()-beforeDown.y()>47.5);
+        QVERIFY(beforeDown.y()-canvas.screenAt(probe).y()>47.5);
         QTest::keyClick(&canvas,Qt::Key_Up);QVERIFY(std::abs(canvas.screenAt(probe).y()-beforeDown.y())<0.5);
 
         auto leftOfCentre=canvas.modelAt({300,300});QTest::keyClick(&canvas,Qt::Key_Plus);
@@ -1297,8 +1301,9 @@ private slots:
         dialog.findChild<QDoubleSpinBox*>("panelSetPanelH")->setValue(150);
         QCOMPARE(dialog.findChild<QDoubleSpinBox*>("panelSetFlexW")->value(),200.); // custom spin synced
         QCOMPARE(flexCombo->currentText(),QString("自定义"));
-        // Keep the historical hand-derived expectation: rib width 0 -> gap 0.2.
+        // Keep the historical hand-derived expectation: rib width 0 + min gap 0.2.
         dialog.findChild<QDoubleSpinBox*>("panelSetRibWidth")->setValue(0);
+        dialog.findChild<QDoubleSpinBox*>("panelMinimumGap")->setValue(0.2);
         dialog.findChild<QPushButton*>("panelSetAutoFromPanel")->click();
         auto* status=dialog.findChild<QLabel*>("panelStatus");
         QTRY_VERIFY_WITH_TIMEOUT(status->text().contains("已按真实轮廓重新校验"),60000);
@@ -1323,6 +1328,13 @@ private slots:
         int pcs=0;for(const auto& x:dialog.outputDocument().entities)pcs+=x.layer=="PANEL_PCS";
         QCOMPARE(pcs,88);
         QCOMPARE(d.entities.size(),1);QVERIFY(!d.modified());
+    }
+    void defaultPcsClearanceIsTwoMillimetres() {
+        // PCS-to-PCS must have a visible separation by default across all paths.
+        Document d;d.units=4;Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};d.load(e);d.markSaved();
+        PanelizationDialog dialog(d,{},{});dialog.show();
+        QCOMPARE(dialog.findChild<QDoubleSpinBox*>("panelMinimumGap")->value(),2.);
+        QCOMPARE(dialog.findChild<QDoubleSpinBox*>("panelSetRibWidth")->value(),2.);
     }
     void actual905AutoSetFromPanelMaximizesPcs() {
         auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_905");if(path.isEmpty())QSKIP("Set CAD_TEST_PANEL_SOURCE_905");

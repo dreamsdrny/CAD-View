@@ -218,7 +218,22 @@ QVector<Entity> previewOuterOffset(const Entity& e,double distance,double tolera
     if(!std::isfinite(distance)||distance<=tolerance||distance>10)fail("预览偏置距离需大于公差且不超过 10 mm。");
     validate(e,tolerance);auto pts=samples(e,tolerance);QPainterPath boundary;boundary.moveTo(pts.first());for(qsizetype i=1;i<pts.size();++i)boundary.lineTo(pts[i]);boundary.closeSubpath();
     QPainterPathStroker stroke;stroke.setWidth(distance*2);stroke.setJoinStyle(Qt::RoundJoin);stroke.setCapStyle(Qt::RoundCap);stroke.setCurveThreshold(std::clamp(tolerance/distance,1e-5,0.01));
-    auto expanded=region(e,tolerance).united(stroke.createStroke(boundary)).simplified();auto contours=boundaries(expanded,tolerance);
+    auto ring=stroke.createStroke(boundary);
+    // The outward offset is the largest-area stroke subpath. Simplifying it with
+    // winding fill removes the bowtie self-intersections at concave corners without
+    // dipping into the part's own material (the OddEven region/ring union opened a
+    // hole band through notches and broke the reference line into missing segments).
+    QPainterPath outer;double bestArea=0;
+    for(const auto& poly:ring.toSubpathPolygons()){
+        QVector<QPointF> v(poly.constBegin(),poly.constEnd());
+        double a=std::abs(geo::signedArea(v));
+        if(a>bestArea){bestArea=a;outer=QPainterPath();outer.moveTo(v.first());for(qsizetype i=1;i<v.size();++i)outer.lineTo(v[i]);outer.closeSubpath();}
+    }
+    outer.setFillRule(Qt::WindingFill);
+    auto contours=boundaries(outer.simplified(),tolerance);
+    if(contours.size()!=1||contours.first().area()<=e.area()){
+        auto expanded=region(e,tolerance).united(ring).simplified();contours=boundaries(expanded,tolerance);
+    }
     if(contours.size()!=1)fail("预览偏置产生多个轮廓或孔洞，无法安全显示；请检查凹口或减小偏置。");
     if(contours.first().area()<=e.area())fail("预览偏置结果无效。");
     return contours;
@@ -401,18 +416,23 @@ QVector<Entity> clipOffsetByExclusion(const QVector<Entity>& offsets,const QPain
     Q_UNUSED(tolerance);
     if(offsets.isEmpty())return {};
     if(exclusion.isEmpty()&&materials.isEmpty())return offsets;
-    // Point-level clipping: robust against concave stroke self-intersection and
-    // boolean coordinate rounding; open runs are acceptable for reference lines.
+    // Point-level clipping with bounding-box pre-checks (contains only when the
+    // point is near a region) to keep preview/output responsive. When nothing
+    // intrudes, the closed contour stays closed so its closing edge is not lost;
+    // true intrusions split the line into open reference runs.
+    const QRectF exBox=exclusion.boundingRect();
+    QVector<QRectF> mBoxes;for(const auto& m:materials)mBoxes.append(m.boundingRect());
     QVector<Entity> result;
     for(const auto& e:offsets) {
-        QVector<QPointF> run;
+        QVector<QPointF> run;bool dropped=false;
         auto flush=[&]{if(run.size()>=2){Entity line;line.kind=Kind::Polyline;line.closed=false;line.points=run;result.append(line);}run.clear();};
         for(auto p:e.points){
-            bool inside=exclusion.contains(p);
-            for(const auto& m:materials)if(!inside&&m.contains(p))inside=true;
-            if(inside)flush();else run.append(p);
+            bool inside=exBox.contains(p)&&exclusion.contains(p);
+            for(qsizetype k=0;k<materials.size()&&!inside;++k)if(mBoxes[k].contains(p)&&materials[k].contains(p))inside=true;
+            if(inside){dropped=true;flush();}else run.append(p);
         }
         flush();
+        if(!dropped&&e.closed&&!result.isEmpty())result.last().closed=true;
     }
     return result;
 }
