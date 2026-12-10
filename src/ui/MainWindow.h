@@ -7,7 +7,7 @@
 #include <QElapsedTimer>
 #include <functional>
 
-class QTabWidget;class QTableWidget;class QComboBox;class QListWidget;class QTextEdit;class QLineEdit;class QLabel;class QAction;class QPushButton;
+class QTabWidget;class QTableWidget;class QComboBox;class QListWidget;class QTextEdit;class QLineEdit;class QLabel;class QAction;class QPushButton;class QDoubleSpinBox;
 namespace cad::ui {
 class MeasurePanel;
 class RecoveryManager;
@@ -42,6 +42,12 @@ private:
     QLabel* textEditHint_=nullptr;
     QPushButton* textEditButton_=nullptr;
     QAction* editTextAction_=nullptr;
+    // Keyboard-driven precise drawing: origin (default 0,0) plus per-tool sizes.
+    QWidget* precisionBar_=nullptr;
+    QDoubleSpinBox *precX_=nullptr,*precY_=nullptr,*precA_=nullptr,*precB_=nullptr,*precC_=nullptr;
+    QLabel *precLabelA_=nullptr,*precLabelB_=nullptr,*precLabelC_=nullptr;
+    void updatePrecisionBar();
+    void applyPrecision();
     QAction *undo_,*redo_,*snap_,*ortho_,*polar_,*grid_;
     QMap<Tool,QAction*> tools_;
     QSettings settings_{"EngineeringTools","CADWorkbenchNative"};

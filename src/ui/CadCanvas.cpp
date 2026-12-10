@@ -292,14 +292,38 @@ EntityId CadCanvas::pickEntity(QPointF position, bool measurableOnly) {
 }
 EntityId CadCanvas::pickTextForEditing(QPointF position) {
     auto id=pickEntity(position);
-    if(!id)return 0;
-    if(document->textEditable(id))return id;
+    if(id&&document->textEditable(id))return id;
     // A dimension's lines/arrows and its label share the same source root.
     // Double-clicking that dimension can open the label editor without exploding it.
-    auto root=document->entities.value(id).sourceKey.section('/',0,0);
-    if(root.isEmpty())return 0;
-    for(const auto& e:document->entities)
-        if(e.dimensionTextKey==root&&document->textEditable(e.id))return e.id;
+    if(id){
+        auto root=document->entities.value(id).sourceKey.section('/',0,0);
+        if(!root.isEmpty())
+            for(const auto& e:document->entities)
+                if(e.dimensionTextKey==root&&document->textEditable(e.id))return e.id;
+    }
+    // Fallback 1: any editable text box under the cursor, even when the spatial
+    // index preferred a neighbouring line/arrow over the glyphs.
+    EntityId best=0;double bestArea=std::numeric_limits<double>::infinity();
+    for(const auto& e:document->entities){
+        if(e.kind!=Kind::Text||!document->textEditable(e.id))continue;
+        auto box=textHitArea(e,cachedPath(e.id)).boundingRect();
+        if(box.contains(position)){double a=box.width()*box.height();if(a<bestArea){bestArea=a;best=e.id;}}
+    }
+    if(best)return best;
+    // Fallback 2: double-clicking any part of an imported annotation (leader line,
+    // arrow, symbol) opens its text. Prefer a numeric/value label over a pure note.
+    if(id){
+        auto root=document->entities.value(id).sourceKey.section('/',0,0);
+        if(!root.isEmpty()){
+            EntityId fallback=0;
+            for(const auto& e:document->entities){
+                if(e.kind!=Kind::Text||e.sourceKey.section('/',0,0)!=root||!document->textEditable(e.id))continue;
+                if(!fallback)fallback=e.id;
+                for(QChar ch:e.text)if(ch.isDigit())return e.id;
+            }
+            if(fallback)return fallback;
+        }
+    }
     return 0;
 }
 QString CadCanvas::gapReport(const Entity& first, const Entity& second, const measure::Gap& result) const {

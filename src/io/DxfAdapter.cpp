@@ -786,6 +786,7 @@ QByteArray DxfAdapter::serialize(const Document& d) {
     QHash<QString,Entity> current;QVector<Entity> additions;QSet<QString> layerNames;
     for(const auto& e:d.entities){if(e.sourceKey.isEmpty())additions.append(e);else current.insert(e.sourceKey,e);}
     QHash<QString,Entity> dimensionEdits;
+    QHash<QString,Entity> textEdits;
     for(auto it=d.baseline.cbegin();it!=d.baseline.cend();++it)if(it.value().readOnly) {
         if(d.deletedSources.contains(it.key().section('/',0,0))) {
             if(current.contains(it.key()))fail("已删除的源实例仍有残留预览对象。");
@@ -795,6 +796,11 @@ QByteArray DxfAdapter::serialize(const Document& d) {
         auto e=current.value(it.key()),original=it.value();
         if(e==original)continue;
         auto geometry=e;geometry.text=original.text;geometry.dimensionTextOverride=original.dimensionTextOverride;geometry.height=original.height;geometry.points=original.points;
+        // Edited top-level read-only TEXT/MTEXT previews are rewritten in place on
+        // save (same record, new content) instead of being rejected or duplicated.
+        auto plainGeo=geometry;plainGeo.readOnly=original.readOnly;
+        if(it.key().endsWith("/preview")&&original.kind==Kind::Text&&e.kind==Kind::Text&&e.dimensionTextKey.isEmpty()&&!e.readOnly&&plainGeo==original
+           &&e.points.size()==1&&e.height>0&&saneGeometry(e,1e9)&&!e.text.contains('\n')&&!e.text.contains('\r')){textEdits.insert(it.key(),e);continue;}
         if(original.dimensionTextKey.isEmpty()||geometry!=original||!singleLineDimensionText(e.dimensionTextOverride))
             fail("只读的 DXF 预览对象仅允许编辑受支持标注的文字、字高及位置；原始记录已保留。");
         if(e.points.size()!=1||!saneGeometry(e,1e9)||e.height<=0)fail("标注文字字高或位置无效。");
@@ -874,6 +880,11 @@ QByteArray DxfAdapter::serialize(const Document& d) {
         }
         if(!labelWritten)fail("找不到可编辑标注文字。");
     }
+    QHash<QString,Entity> textEditByRecord;
+    for(auto it=textEdits.cbegin();it!=textEdits.cend();++it){
+        const QString key=it.key();
+        if(key.endsWith("/preview"))textEditByRecord.insert(key.left(key.size()-8),it.value());
+    }
     auto add=[&](const Entity& e){if(e.kind==Kind::Dimension&&!legacy){QString name="*DCADWB"+QString::number(e.id)+"_"+QString::number(recs.size());
         while(blockNames.contains(name))name+="_";
         blockNames.insert(name);
@@ -943,6 +954,22 @@ QByteArray DxfAdapter::serialize(const Document& d) {
         if(r.section=="BLOCKS"&&r.type=="ENDSEC")out+=extraBlocks;
         if(r.section=="ENTITIES"&&r.type=="SECTION"&&!sawBlocks&&!extraBlocks.isEmpty()) {out+={tag(0,"SECTION"),tag(2,"BLOCKS")};out+=extraBlocks;out.append(tag(0,"ENDSEC"));sawBlocks=true;}
         if(r.section=="ENTITIES"&&r.type=="ENDSEC")out+=extraEntities;
+        if(model(r)&&textEditByRecord.contains(r.key)){
+            const auto e=textEditByRecord.value(r.key);const auto original=d.baseline.value(e.sourceKey);
+            if(r.type=="MTEXT"){
+                r.tags.removeIf([](const Pair&p){return p.code==1||p.code==3;});
+                auto content=tag(1,QString("\\A1;")+e.text);
+                qsizetype at=r.tags.size();for(qsizetype i=0;i<r.tags.size();++i)if(r.tags[i].code==1001){at=i;break;}
+                r.tags.insert(at,content);
+            } else set(r.tags,1,tag(1,e.text).raw);
+            if(e.height!=original.height)set(r.tags,40,tag(40,e.height).raw);
+            if(e.points!=original.points){
+                auto delta=e.points.first()-original.points.first();
+                for(int code:r.type=="TEXT"?QVector<int>{10,11}:QVector<int>{10})if(!raw(r.tags,code).isEmpty()){
+                    auto p=point(r.tags,code)+delta;set(r.tags,code,tag(code,p.x()).raw);set(r.tags,code+10,tag(code+10,p.y()).raw);
+                }
+            }
+        }
         out+=r.tags;if(r.type=="ENDTAB")table.clear();
     }
     // CADWB XDATA requires an application registry entry. Insert before TABLES end.

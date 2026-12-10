@@ -233,7 +233,25 @@ void MainWindow::buildUi() {
     // measurement tool is selected and remains available from the View menu.
     measureDock->hide();
     connect(measurePanel_,&MeasurePanel::recordActivated,this,[this](const QVector<EntityId>& ids){if(ids.isEmpty())return;canvas()->selectIds(QSet<EntityId>(ids.begin(),ids.end()));canvas()->centerOnSelection();});
-    auto* consoleWidget=new QWidget;auto* consoleLayout=new QVBoxLayout(consoleWidget);console_=new QTextEdit;console_->setReadOnly(true);console_->setMaximumHeight(64);console_->document()->setMaximumBlockCount(5000);consoleLayout->addWidget(console_);command_=new QLineEdit;command_->setObjectName("commandInput");command_->setPlaceholderText("命令 > LINE / CIRCLE / DIST · X,Y · @ΔX,ΔY · 距离<角度");consoleLayout->addWidget(command_);auto* consoleDock=dock("命令与测量记录",consoleWidget,Qt::BottomDockWidgetArea);
+    auto* consoleWidget=new QWidget;auto* consoleLayout=new QVBoxLayout(consoleWidget);console_=new QTextEdit;console_->setReadOnly(true);console_->setMaximumHeight(64);console_->document()->setMaximumBlockCount(5000);consoleLayout->addWidget(console_);
+    precisionBar_=new QWidget;precisionBar_->setObjectName("precisionDrawBar");
+    auto* precLayout=new QHBoxLayout(precisionBar_);precLayout->setContentsMargins(0,0,0,0);precLayout->setSpacing(4);
+    precLayout->addWidget(new QLabel("精确绘图"));
+    auto* xLabel=new QLabel("X");precLayout->addWidget(xLabel);
+    precX_=new QDoubleSpinBox;precX_->setObjectName("precisionX");precX_->setRange(-1e6,1e6);precX_->setDecimals(3);precX_->setValue(0);precX_->setSuffix(" mm");precLayout->addWidget(precX_);
+    auto* yLabel=new QLabel("Y");precLayout->addWidget(yLabel);
+    precY_=new QDoubleSpinBox;precY_->setObjectName("precisionY");precY_->setRange(-1e6,1e6);precY_->setDecimals(3);precY_->setValue(0);precY_->setSuffix(" mm");precLayout->addWidget(precY_);
+    precLabelA_=new QLabel;precLayout->addWidget(precLabelA_);
+    precA_=new QDoubleSpinBox;precA_->setObjectName("precisionA");precA_->setRange(-1e6,1e6);precA_->setDecimals(3);precLayout->addWidget(precA_);
+    precLabelB_=new QLabel;precLayout->addWidget(precLabelB_);
+    precB_=new QDoubleSpinBox;precB_->setObjectName("precisionB");precB_->setRange(-1e6,1e6);precB_->setDecimals(3);precLayout->addWidget(precB_);
+    precLabelC_=new QLabel;precLayout->addWidget(precLabelC_);
+    precC_=new QDoubleSpinBox;precC_->setObjectName("precisionC");precC_->setRange(-1e6,1e6);precC_->setDecimals(3);precLayout->addWidget(precC_);
+    auto* precisionApply=new QPushButton("按输入绘制");precisionApply->setObjectName("precisionApply");precLayout->addWidget(precisionApply);
+    precLayout->addStretch(1);
+    consoleLayout->addWidget(precisionBar_);precisionBar_->hide();
+    connect(precisionApply,&QPushButton::clicked,this,&MainWindow::applyPrecision);
+    command_=new QLineEdit;command_->setObjectName("commandInput");command_->setPlaceholderText("命令 > LINE / CIRCLE / DIST · X,Y · @ΔX,ΔY · 距离<角度");consoleLayout->addWidget(command_);auto* consoleDock=dock("命令与测量记录",consoleWidget,Qt::BottomDockWidgetArea);
     resizeDocks({consoleDock},{104},Qt::Vertical);resizeDocks({layersDock},{230},Qt::Horizontal);
     connect(command_,&QLineEdit::returnPressed,this,[this]{auto text=command_->text();command_->clear();executeCommand(text);});
     coordinate_=new QLabel;count_=new QLabel;statusBar()->addPermanentWidget(count_);statusBar()->addPermanentWidget(coordinate_);
@@ -252,7 +270,8 @@ void MainWindow::addDocument(Document document,QString recoveredFrom) {
     connect(c,&CadCanvas::coordinates,this,[this,c](QPointF p){if(c==canvas()){QPointF r=p-c->coordinateOrigin();coordinate_->setText("X "+c->document->dualLength(r.x())+" · Y "+c->document->dualLength(r.y()));}});
     connect(c,&CadCanvas::toolChanged,this,[this]{if(!canvas())return;for(auto it=tools_.begin();it!=tools_.end();++it)it.value()->setChecked(it.key()==canvas()->tool());measurePanel_->setLive("—");
         auto tool=canvas()->tool();if(tool==Tool::Distance||tool==Tool::Gap||tool==Tool::Horizontal||tool==Tool::Vertical||tool==Tool::Continuous||tool==Tool::Angle||tool==Tool::Coordinate)
-            if(auto* dock=findChild<QDockWidget*>("标注测量")){dock->show();dock->raise();}});
+            if(auto* dock=findChild<QDockWidget*>("标注测量")){dock->show();dock->raise();}
+        updatePrecisionBar();});
     connect(c,&CadCanvas::liveMeasure,this,[this,c](QString text){if(c==canvas())measurePanel_->setLive(text);});
     connect(c,&CadCanvas::measured,this,[this,c](QString text,const QVector<EntityId>& ids){if(c==canvas())measurePanel_->addRecord(text,ids);});
     tabs_->setCurrentIndex(tabs_->addTab(c,c->document->title));refresh();QTimer::singleShot(0,c,[c]{c->fitDrawing();c->setFocus();});
@@ -686,12 +705,51 @@ void MainWindow::runAnalysis(QString op) {
         if(op=="板框")r.findings=engineering::board(*board,unit);else if(op=="孔径")r.findings=engineering::holes(scope);else if(op=="间距")r.findings=engineering::clearances(scope,first);else if(op=="焊盘")r.findings=engineering::pads(scope,first,second);else if(op=="工艺边")r.findings=engineering::edges(*board,scope,first);else r.findings=engineering::duplicates(scope);}catch(const std::exception& e){r.error=exceptionText(e);}return r;}));
     log("分析按图形单位；曲线间距离散公差 0.005。不包含线宽、网络与叠层规则。");
 }
+void MainWindow::updatePrecisionBar() {
+    if(!precisionBar_)return;
+    if(!canvas()){precisionBar_->hide();return;}
+    const auto t=canvas()->tool();
+    auto showABC=[&](bool b,bool c){precLabelB_->setVisible(b);precB_->setVisible(b);precLabelC_->setVisible(c);precC_->setVisible(c);};
+    if(t==Tool::Line||t==Tool::Rectangle){precLabelA_->setText("宽/ΔX");precLabelB_->setText("高/ΔY");precA_->setValue(10);precB_->setValue(10);showABC(true,false);}
+    else if(t==Tool::Circle){precLabelA_->setText("半径");precA_->setValue(5);showABC(false,false);}
+    else if(t==Tool::Arc){precLabelA_->setText("半径");precLabelB_->setText("起始角°");precLabelC_->setText("扫掠角°");precA_->setValue(5);precB_->setValue(0);precC_->setValue(90);showABC(true,true);}
+    else if(t==Tool::Ellipse){precLabelA_->setText("长半轴");precLabelB_->setText("短/长比");precLabelC_->setText("旋转°");precA_->setValue(5);precB_->setValue(0.5);precC_->setValue(0);showABC(true,true);}
+    else {precisionBar_->hide();return;}
+    precLabelA_->show();precA_->show();
+    precisionBar_->show();
+}
+void MainWindow::applyPrecision() {
+    auto* c=canvas();if(!c||!precisionBar_||!precisionBar_->isVisible())return;
+    const auto t=c->tool();
+    const QPointF origin(precX_->value(),precY_->value());
+    const double a=precA_->value(),b=precB_->value(),cc=precC_->value();
+    auto rad=[](double deg){return deg*geo::pi/180.;};
+    if(t==Tool::Line||t==Tool::Rectangle){
+        if(std::abs(a)<=geo::epsilon||std::abs(b)<=geo::epsilon){log("宽/高需大于 0。");return;}
+        c->acceptPoint(origin);c->acceptPoint(origin+QPointF(a,b));
+    } else if(t==Tool::Circle){
+        if(a<=geo::epsilon){log("半径需大于 0。");return;}
+        c->acceptPoint(origin);c->acceptPoint(origin+QPointF(a,0));
+    } else if(t==Tool::Arc){
+        if(a<=geo::epsilon||cc<=geo::epsilon){log("半径与扫掠角需大于 0。");return;}
+        c->acceptPoint(origin);
+        c->acceptPoint(origin+QPointF(a*std::cos(rad(b)),a*std::sin(rad(b))));
+        c->acceptPoint(origin+QPointF(a*std::cos(rad(b+cc)),a*std::sin(rad(b+cc))));
+    } else if(t==Tool::Ellipse){
+        if(a<=geo::epsilon||b<=0||b>1){log("长半轴需大于 0，短/长比需在 (0,1]。");return;}
+        const QPointF major(a*std::cos(rad(cc)),a*std::sin(rad(cc)));
+        const QPointF perp(-major.y(),major.x());
+        c->acceptPoint(origin);c->acceptPoint(origin+major);c->acceptPoint(origin+perp*b);
+    } else return;
+    log(QString("已按输入绘制：原点 (%1, %2) mm。").arg(origin.x()).arg(origin.y()));
+    c->setFocus(Qt::OtherFocusReason);
+}
 void MainWindow::executeCommand(QString text) {
     text=text.trimmed();if(text.isEmpty()){canvas()->finish();return;}log("> "+text);auto cmd=text.toUpper();
     if(cmd=="PANEL"||cmd=="PANELARRAY"){panelize();return;}
     if(cmd=="FPCPLAN"||cmd=="MATERIAL"){panelize();return;}
     if(cmd=="DDEDIT"||cmd=="TEXTEDIT"||cmd=="DIMEDIT"){editText();return;}
-    QMap<QString,Tool> aliases{{"L",Tool::Line},{"LINE",Tool::Line},{"PL",Tool::Polyline},{"PLINE",Tool::Polyline},{"REC",Tool::Rectangle},{"RECTANG",Tool::Rectangle},{"C",Tool::Circle},{"CIRCLE",Tool::Circle},{"ARC",Tool::Arc},{"ELLIPSE",Tool::Ellipse},{"TEXT",Tool::Text},{"M",Tool::Move},{"MOVE",Tool::Move},{"CO",Tool::Copy},{"COPY",Tool::Copy},{"MI",Tool::Mirror},{"MIRROR",Tool::Mirror},{"DI",Tool::Distance},{"DIST",Tool::Distance},{"GAP",Tool::Gap},{"MEASURE",Tool::Gap},{"PTGAP",Tool::PointGap},{"POINTGAP",Tool::PointGap},{"RAD",Tool::Radius},{"RADIUS",Tool::Radius},{"ANG2",Tool::LineAngle},{"LINEANGLE",Tool::LineAngle},{"ANGLE",Tool::Angle},{"ID",Tool::Coordinate},{"DIM",Tool::Dimension},{"DIMALIGNED",Tool::Dimension},{"SELECT",Tool::Select}};
+    QMap<QString,Tool> aliases{{"L",Tool::Line},{"LINE",Tool::Line},{"PL",Tool::Polyline},{"PLINE",Tool::Polyline},{"REC",Tool::Rectangle},{"RECT",Tool::Rectangle},{"RECTANG",Tool::Rectangle},{"C",Tool::Circle},{"CIRCLE",Tool::Circle},{"ARC",Tool::Arc},{"ELLIPSE",Tool::Ellipse},{"TEXT",Tool::Text},{"M",Tool::Move},{"MOVE",Tool::Move},{"CO",Tool::Copy},{"COPY",Tool::Copy},{"MI",Tool::Mirror},{"MIRROR",Tool::Mirror},{"DI",Tool::Distance},{"DIST",Tool::Distance},{"GAP",Tool::Gap},{"MEASURE",Tool::Gap},{"PTGAP",Tool::PointGap},{"POINTGAP",Tool::PointGap},{"RAD",Tool::Radius},{"RADIUS",Tool::Radius},{"ANG2",Tool::LineAngle},{"LINEANGLE",Tool::LineAngle},{"ANGLE",Tool::Angle},{"ID",Tool::Coordinate},{"DIM",Tool::Dimension},{"DIMALIGNED",Tool::Dimension},{"SELECT",Tool::Select}};
     if(cmd=="ZP"||cmd=="VIEWPREV"){canvas()->zoomPrevious();return;}
     if(cmd=="ZS"||cmd=="ZOOMS"){canvas()->zoomToSelection();return;}
     if(cmd=="LOUPE"){canvas()->setLoupe(!canvas()->loupeActive());log(canvas()->loupeActive()?"放大镜已开启（3×）；移动鼠标查看局部，再次输入 LOUPE 关闭。":"放大镜已关闭。");return;}

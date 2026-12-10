@@ -1938,6 +1938,64 @@ private slots:
         // Button focus must not send Ctrl+Z to the underlying main document.
         remove->setFocus();QTest::keyClick(remove,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(source->document->entities.size(),count);
     }
+    void importedReadOnlyTextIsEditableByDoubleClick() {
+        MainWindow window(false);auto* c=window.canvas();
+        Entity text;text.kind=Kind::Text;text.readOnly=true;text.points={{5,5}};text.height=3;text.text="OLD";
+        c->document->load(text);c->synchronize();window.show();QTest::qWait(20);c->fitDrawing();
+        auto id=c->document->entities.begin().key();
+        QVERIFY(c->document->textEditable(id));
+        auto glyphs=CadCanvas::pathFor(c->document->entities.value(id));
+        QPointF hit;for(int i=0;i<glyphs.elementCount();++i){auto e=glyphs.elementAt(i);if(e.isLineTo()){hit={e.x,e.y};break;}}
+        bool shown=false;
+        QTimer::singleShot(0,[&]{auto* d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d||d->objectName()!="textEditDialog")return;shown=true;auto* in=d->findChild<QLineEdit*>("textOverrideInput");in->setText("NEW");d->accept();});
+        QTest::mouseDClick(c,Qt::LeftButton,Qt::NoModifier,c->screenAt(hit).toPoint());
+        QVERIFY(shown);
+        QCOMPARE(c->document->entities.value(id).text,QString("NEW"));
+        QVERIFY(!c->document->entities.value(id).readOnly);
+        c->document->markSaved();
+    }
+    void readOnlyThicknessTextDoubleClickEditAndSave() {
+        // A centre-justified TEXT imports as a read-only preview; the user must be
+        // able to double-click it, change the thickness, and save the change.
+        const QByteArray source="0\nSECTION\n2\nENTITIES\n0\nTEXT\n8\n0\n10\n5\n20\n5\n40\n2.5\n1\n0.20%%p0.05\n72\n1\n11\n5\n21\n5\n0\nENDSEC\n0\nEOF\n";
+        MainWindow window(false);window.addDocument(io::DxfAdapter::parse(source));window.show();QTest::qWait(20);
+        auto* c=window.canvas();c->fitDrawing();
+        Entity label;for(const auto& e:c->document->entities)if(e.kind==Kind::Text)label=e;
+        QVERIFY(label.id);QVERIFY(label.readOnly);QVERIFY(c->document->textEditable(label.id));
+        auto glyphs=CadCanvas::pathFor(label);QPointF hit;
+        for(int i=0;i<glyphs.elementCount();++i){auto e=glyphs.elementAt(i);if(e.isLineTo()){hit={e.x,e.y};break;}}
+        bool shown=false;
+        QTimer::singleShot(0,[&]{auto* d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d||d->objectName()!="textEditDialog")return;shown=true;auto* in=d->findChild<QLineEdit*>("textOverrideInput");in->setText("0.30%%p0.05");d->accept();});
+        QTest::mouseDClick(c,Qt::LeftButton,Qt::NoModifier,c->screenAt(hit).toPoint());
+        QVERIFY(shown);
+        QCOMPARE(c->document->entities.value(label.id).text,QString("0.30%%p0.05"));
+        QVERIFY(!c->document->entities.value(label.id).readOnly);
+        auto saved=io::DxfAdapter::parse(io::DxfAdapter::serialize(*c->document));
+        int texts=0;bool found=false;for(const auto& e:saved.entities)if(e.kind==Kind::Text){++texts;if(e.text=="0.30%%p0.05")found=true;}
+        QCOMPARE(texts,1);QVERIFY(found);
+        c->document->markSaved();
+    }
+    void precisionKeyboardDrawingPlacesAtOrigin() {
+        MainWindow window(false);window.show();QTest::qWait(20);auto* c=window.canvas();
+        window.executeCommand("RECT");
+        auto* bar=window.findChild<QWidget*>("precisionDrawBar");QVERIFY(bar);QVERIFY(bar->isVisible());
+        window.findChild<QDoubleSpinBox*>("precisionX")->setValue(0);
+        window.findChild<QDoubleSpinBox*>("precisionY")->setValue(0);
+        window.findChild<QDoubleSpinBox*>("precisionA")->setValue(20);
+        window.findChild<QDoubleSpinBox*>("precisionB")->setValue(10);
+        window.findChild<QPushButton*>("precisionApply")->click();
+        int rects=0;QRectF box;for(const auto& e:c->document->entities)if(e.kind==Kind::Rectangle){++rects;box=e.bounds();}
+        QCOMPARE(rects,1);
+        QVERIFY(qAbs(box.left())<0.01&&qAbs(box.top())<0.01&&qAbs(box.width()-20)<0.02&&qAbs(box.height()-10)<0.02);
+        window.executeCommand("CIRCLE");
+        window.findChild<QDoubleSpinBox*>("precisionX")->setValue(5);
+        window.findChild<QDoubleSpinBox*>("precisionY")->setValue(7);
+        window.findChild<QDoubleSpinBox*>("precisionA")->setValue(3);
+        window.findChild<QPushButton*>("precisionApply")->click();
+        int circles=0;for(const auto& e:c->document->entities)if(e.kind==Kind::Circle){++circles;QCOMPARE(e.points[0],QPointF(5,7));QCOMPARE(e.radius,3.);}
+        QCOMPARE(circles,1);
+        c->document->markSaved();
+    }
     void dimensionTextDoubleClickEditAndUndo() {
         auto source=editableDimensionFixture();source.replace("0\nDIMENSION\n5\n12", "0\nDIMENSION\n67\n1\n5\n12");
         MainWindow window(false);window.addDocument(io::DxfAdapter::parse(source));window.show();QTest::qWait(30);

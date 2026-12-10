@@ -62,7 +62,10 @@ bool Document::editable(EntityId id) const {
 bool Document::textEditable(EntityId id) const {
     if(!entities.contains(id))return false;
     const auto& e=entities[id];const auto l=layers.value(e.layer);
-    return l.visible&&!l.locked&&((!e.readOnly&&(e.kind==Kind::Text||e.kind==Kind::Dimension))||!e.dimensionTextKey.isEmpty());
+    // Imported TEXT/MTEXT arrive as read-only previews so the original record is
+    // preserved on save. The user must still be able to edit the displayed text;
+    // editText() clears readOnly so the edited label becomes a normal entity.
+    return l.visible&&!l.locked&&(e.kind==Kind::Text||e.kind==Kind::Dimension||!e.dimensionTextKey.isEmpty());
 }
 bool Document::editText(EntityId id,QString text) {
     if(!textEditable(id))return false;
@@ -83,6 +86,9 @@ bool Document::editText(EntityId id,QString text,double height,QPointF position)
         after.dimensionTextOverride=text;after.text=text;
         after.text.replace("<>",before.dimensionAutoText);
     } else after.text=text;
+    // Editing an imported read-only preview converts it into a normal editable
+    // label so the change is written on save instead of being silently dropped.
+    if(after.dimensionTextKey.isEmpty())after.readOnly=false;
     after.height=height;
     if(after.kind==Kind::Dimension) {
         // Keep automatic positioning until the user actually moves the label.
@@ -96,7 +102,9 @@ bool Document::moveEntities(const QSet<EntityId>& ids,QPointF delta) {
     if(!geo::finite(delta))return false;
     QVector<Entity> before,after;
     for(const auto& e:selected(ids))if(editable(e.id)||textEditable(e.id)) {
-        auto moved=e;moved.translate(delta);before.append(e);after.append(moved);
+        auto moved=e;moved.translate(delta);
+        if(moved.kind==Kind::Text&&moved.dimensionTextKey.isEmpty())moved.readOnly=false;
+        before.append(e);after.append(moved);
     }
     return !commit("移动",before,after).isEmpty();
 }
