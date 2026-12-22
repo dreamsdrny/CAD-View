@@ -12,6 +12,7 @@
 #include <QFutureWatcher>
 
 class QTabWidget;class QTimer;class QPushButton;class QLabel;class QTableWidget;class QComboBox;class QSpinBox;class QDoubleSpinBox;class QCheckBox;class QProgressDialog;
+namespace cad::contour{struct Repair;}
 namespace cad::ui {
 class CadCanvas;
 class MaterialPlanSection;
@@ -29,6 +30,8 @@ public:
     void savePlanningTemplate(QString path);
     void loadPlanningTemplate(QString path);
     void applyReferenceLayout(QString path,double maxShapeDeviation=0);
+    // Set a dimension group's line offset (0=PCS,1=ARRAY,2=SET) in mm and redraw.
+    void setDimensionOffset(int group,double mm);
 protected:
     void reject() override;
 private:
@@ -36,6 +39,9 @@ private:
     QString converter_;
     QStringList referenceSources_;
     CadCanvas *sourceCanvas_,*preview_;
+    CadCanvas *arrayDiagram_=nullptr,*panelDiagram_=nullptr;
+    QLabel *arrayDiagramSummary_=nullptr,*panelDiagramSummary_=nullptr;
+    bool diagramsDirty_=true;
     MaterialPlanSection* material_=nullptr;
     QComboBox *contours_,*rotation_,*content_;
     QSpinBox *rows_,*columns_,*precision_;
@@ -71,6 +77,7 @@ private:
     // Parsed once per interaction; every input mutation marks it dirty so the
     // generate / fromPanel / outputDocument reads in one regenerate share it.
     mutable std::optional<engineering::panel::Options> optionsCache_;
+    mutable int ambiguousSlots_=0;
     QVector<Entity> candidates_;
     // Measurable geometry of the current input, in millimetres: used to offer
     // the remaining artwork for arraying and to detect a candidate that is
@@ -106,6 +113,27 @@ private:
     QFutureWatcher<engineering::panel::AutoSetResult> autoSetWatcher_;
     bool autoSetBusy_=false;
     QPushButton* autoSetCancel_=nullptr;
+    // Multi-material auto panelization: run the real-outline SET search for every
+    // preset material size, rank by total PCS, auto-apply the best and keep the
+    // comparison list for manual selection.
+    std::shared_ptr<std::atomic_bool> multiCancelled_;
+    QFutureWatcher<engineering::panel::MultiPanelSetResult> multiWatcher_;
+    bool multiBusy_=false;
+    QVector<engineering::panel::AutoSetResult> multiData_;
+    Entity multiSource_;
+    QTableWidget* multiResults_=nullptr;
+    CadCanvas* multiPreview_=nullptr;
+    QPushButton* multiApply_=nullptr;
+    QLabel* multiStatus_=nullptr;
+    void startMultiMaterialAuto();
+    void cancelMultiMaterialAndWait();
+    void applyMultiMaterial(int row);
+    void showMultiPreview(int row);
+    // Interactive preview adjustments: rail inner edge -> rail width; dimension
+    // line -> per-group offset override. Geometry is re-validated on every change.
+    engineering::panel::DimensionOffsets dimOffsets_;
+    void moveRail(int side,QPointF delta);
+    void moveDimension(int code,QPointF delta);
     QDoubleSpinBox *panelSetW_=nullptr,*panelSetH_=nullptr,*panelSetMargin_=nullptr,*panelSetGap_=nullptr,*panelSetGift_=nullptr;
     QLabel* panelUtilization_=nullptr;
     // Live zoom readout for the currently active preview canvas.
@@ -118,6 +146,7 @@ private:
     void startAutoSetFromPanel();
     void cancelAutoSetAndWait();
     void updatePanelUtilization();
+    void updateLayoutDiagram();
     void invalidateModeComparison();
     void previewModeCandidate();
     void applyModeCandidate();
@@ -132,6 +161,9 @@ private:
     // records; anything left unconverted is recorded so a slot cannot silently pass
     // as the PCS outline.
     bool approximateSourceSplines(QVector<Entity>& input);
+    // Recognise the outer contour, escalating the stitch length when the drawing
+    // has missing segments, until a candidate covers the measurable selection.
+    QVector<Entity> detectWithStitchEscalation(const QVector<Entity>& input,double joinMm,double baseStitchMm,contour::Repair& repair,double& usedStitchMm);
     bool contourIncomplete() const;
     QString incompleteContourMessage() const;
     // Remember the measurable input so the remaining artwork can be offered

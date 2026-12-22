@@ -606,7 +606,7 @@ OptimizeResult optimize(const Entity& source,const Options& base,const std::func
     if(!out.pieces&&!firstRejection.isEmpty())out.message+="\n首个方案校验失败："+firstRejection;
     return out;
 }
-Document drawing(const Result& r,const Options& o,bool fused,bool dimensions,bool reference,double visualOffset,bool artwork) {
+Document drawing(const Result& r,const Options& o,bool fused,bool dimensions,bool reference,double visualOffset,bool artwork,const DimensionOffsets& dimOffsets) {
     if(!std::isfinite(visualOffset)||visualOffset<0||visualOffset>10)fail("显示参考线偏置距离必须为 0–10 mm。");
     Document d;d.units=4;d.title="PCB-FPC 拼版";
     for(auto [name,color]:QVector<QPair<QString,QString>>{{"PANEL_PCS","#56d9bd"},{"PANEL_SLOT","#8196a6"},{"PANEL_RAIL","#ffce73"},{"PANEL_BRIDGE","#e59cff"},{"PANEL_FUSED","#56d9bd"},
@@ -676,9 +676,9 @@ Document drawing(const Result& r,const Options& o,bool fused,bool dimensions,boo
             x.points=verticalOnLeft?QVector<QPointF>{box.topLeft(),box.bottomLeft(),box.topLeft()+QPointF(-offset,box.height()/2)}
                                    :QVector<QPointF>{box.topRight(),box.bottomRight(),box.topRight()+QPointF(offset,box.height()/2)};d.load(x);
         };
-        dims(contour::bounds(r.pcs.first()),"PANEL_DIM_PCS","PCS",h*3,true);
-        dims(r.arrayBounds,"PANEL_DIM_ARRAY","ARRAY",h*6);
-        dims(r.panelBounds,"PANEL_DIM_SET","SET",h*10);
+        dims(contour::bounds(r.pcs.first()),"PANEL_DIM_PCS","PCS",dimOffsets.pcs>0?dimOffsets.pcs:h*3,true);
+        dims(r.arrayBounds,"PANEL_DIM_ARRAY","ARRAY",dimOffsets.array>0?dimOffsets.array:h*6);
+        dims(r.panelBounds,"PANEL_DIM_SET","SET",dimOffsets.set>0?dimOffsets.set:h*10);
         Entity info;info.kind=Kind::Text;info.layer="PANEL_INFO";info.height=h;info.points={{0,r.panelBounds.height()+h*3}};
         QString mirror=o.mirrorX&&o.mirrorY?"MIRROR X + Y - REVIEW MANUFACTURING DIRECTION":
             o.mirrorX?"MIRROR X - REVIEW MANUFACTURING DIRECTION":o.mirrorY?"MIRROR Y - REVIEW MANUFACTURING DIRECTION":"NO MIRROR";

@@ -30,6 +30,8 @@ cad_io              cad_engineering
 - `EntityId` 为文档内单调递增 ID，`QHash` 按 ID 查询；图层以名称索引。
 - `sourceKey` 为源 DXF 记录身份，与 ID 独立；复制产生新的 ID 和空 sourceKey。
 - `Entity` 存储真实几何与 bulge，显示路径是缓存派生数据。圆/多段线面积和长度采用解析计算。
+- `Entity` 和 `Layer` 保存线型、线型比例与线宽；`core/Styles` 统一映射 DXF 线型到屏幕/PDF 画笔，画布使用恒定像素宽，打印使用真实毫米宽。
+- 标注类型（对齐、水平、垂直、半径、直径、角度）共享 `core/DimensionLayout` 的布局与文字入口；画布、DXF 图形块和 PDF 使用同一组尺寸线/箭头/文字。
 - `Document` 管理单位、图层、图元与修改状态；当前绘图图层和选择是交互状态，不计为图形编辑。
 
 ## 增量历史
@@ -75,7 +77,7 @@ QtConcurrent 线程池执行 DXF/DWG 读写和工程检查，QFutureWatcher 在�
 2. 支持的二维模型对象转为 Entity，存 baseline 和 sourceKey。
 3. 未支持对象保留在原始文档数据中，界面报告。
 4. 保存保留未修改对象记录；已修改对象更新几何字段与属性；删除对象移除源记录。
-5. 新对象输出标准 DXF 图元；对齐标注输出 DIMENSION 及匿名图形块。
+5. 新对象输出标准 DXF 图元；对齐/水平/垂直/半径/直径/角度标注输出 DIMENSION 及匿名图形块。
 6. 补齐新增句柄、表记录计数和注册应用，避免独立读取器自动修复。
 7. QSaveFile 原子提交，失败不截断目标。
 

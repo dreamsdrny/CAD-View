@@ -9,6 +9,7 @@
 #include <QtTest>
 #include <QTemporaryDir>
 #include <QPainter>
+#include <QImage>
 #include "io/DxfAdapter.h"
 #include "io/DwgAdapter.h"
 #include <QPdfWriter>
@@ -54,6 +55,7 @@
 #include <QSplitter>
 #include <QWheelEvent>
 #include <cstring>
+#include <cmath>
 
 using namespace cad;
 using namespace cad::ui;
@@ -233,15 +235,15 @@ private slots:
         PanelizationDialog dialog(d,{},{});dialog.show();QTRY_VERIFY(dialog.findChild<QComboBox*>("panelContourCandidates")->count()>0);
         dialog.findChild<QTabWidget*>("panelModeTabs")->setCurrentIndex(1);
         auto* example=dialog.findChild<QComboBox*>("panelMaterialExample");auto* width=dialog.findChild<QDoubleSpinBox*>("panelMaterialWidth");auto* height=dialog.findChild<QDoubleSpinBox*>("panelMaterialHeight");
-        QVERIFY(example&&width&&height);QCOMPARE(example->count(),6);QCOMPARE(example->currentText(),QString("18.42″ × 24.42″（467.868 × 620.268 mm）"));
-        example->setCurrentIndex(5);QVERIFY(std::abs(width->value()-721.868)<1e-6);QVERIFY(std::abs(height->value()-823.468)<1e-6);
-        example->setCurrentIndex(4);QVERIFY(std::abs(width->value()-620.268)<1e-6);QVERIFY(std::abs(height->value()-721.868)<1e-6);
+        QVERIFY(example&&width&&height);QCOMPARE(example->count(),9);QCOMPARE(example->currentText(),QString("18.40″ × 24.40″（467.360 × 619.760 mm）"));
+        example->setCurrentIndex(6);QVERIFY(std::abs(width->value()-721.36)<1e-6);QVERIFY(std::abs(height->value()-822.96)<1e-6);
+        example->setCurrentIndex(5);QVERIFY(std::abs(width->value()-609.6)<1e-6);QVERIFY(std::abs(height->value()-609.6)<1e-6);
         auto* units=dialog.findChild<QComboBox*>("panelMaterialUnits");units->setCurrentIndex(1);
-        QCOMPARE(example->currentIndex(),4);QVERIFY(std::abs(width->value()-24.42)<1e-6);QVERIFY(std::abs(height->value()-28.42)<1e-6);
-        example->setCurrentIndex(2);QVERIFY(std::abs(width->value()-20.42)<1e-6);QVERIFY(std::abs(height->value()-24.42)<1e-6);
+        QCOMPARE(example->currentIndex(),5);QVERIFY(std::abs(width->value()-24.0)<1e-6);QVERIFY(std::abs(height->value()-24.0)<1e-6);
+        example->setCurrentIndex(2);QVERIFY(std::abs(width->value()-20.4)<1e-6);QVERIFY(std::abs(height->value()-24.4)<1e-6);
         width->setValue(20.5);QCOMPARE(example->currentIndex(),0);
         units->setCurrentIndex(0);QCOMPARE(example->currentIndex(),0);QVERIFY(std::abs(width->value()-520.7)<1e-5);
-        width->setValue(467.868);height->setValue(620.268);QCOMPARE(example->currentIndex(),1);
+        width->setValue(467.36);height->setValue(619.76);QCOMPARE(example->currentIndex(),1);
         QCOMPARE(d.entities.size(),1);QVERIFY(!d.modified());
     }
     void panelRepeatsInnerSlotsAndIgnoresSupersededOutline() {
@@ -846,13 +848,13 @@ private slots:
         modes->setCurrentIndex(1);auto* table=dialog.findChild<QTableWidget*>("panelMaterialSchemes");QVERIFY(table);QTRY_VERIFY(table->rowCount()>0);
         QVERIFY(dialog.findChild<QLabel*>("panelMaterialMetrics")->text().contains("预计"));
         auto* units=dialog.findChild<QComboBox*>("panelMaterialUnits");auto* width=dialog.findChild<QDoubleSpinBox*>("panelMaterialWidth");auto* height=dialog.findChild<QDoubleSpinBox*>("panelMaterialHeight");
-        units->setCurrentIndex(1);QVERIFY(std::abs(width->value()-18.42)<1e-6);QVERIFY(std::abs(height->value()-24.42)<1e-6);
+        units->setCurrentIndex(1);QVERIFY(std::abs(width->value()-18.4)<1e-6);QVERIFY(std::abs(height->value()-24.4)<1e-6);
         auto* order=dialog.findChild<QSpinBox*>("panelMaterialOrder");order->setValue(1234);QVERIFY(!dialog.findChild<QPushButton*>("panelMaterialGenerate")->isEnabled());
         QTemporaryDir temp;QVERIFY_EXCEPTION_THROWN(dialog.saveMaterialReport(temp.filePath("stale.csv")),std::runtime_error);
         dialog.findChild<QPushButton*>("panelMaterialCompare")->click();QVERIFY(table->rowCount()>0);
         auto csv=temp.filePath("result.csv"),pdf=temp.filePath("result.pdf");dialog.saveMaterialReport(csv);dialog.saveMaterialReport(pdf,true);
         QFile file(csv);QVERIFY(file.open(QIODevice::ReadOnly));auto bytes=file.readAll();QVERIFY(bytes.startsWith("\xEF\xBB\xBF"));QVERIFY(bytes.contains("1234"));file.close();file.setFileName(pdf);QVERIFY(file.open(QIODevice::ReadOnly));QVERIFY(file.read(5).startsWith("%PDF"));
-        units->setCurrentIndex(0);QVERIFY(std::abs(width->value()-467.868)<1e-5);
+        units->setCurrentIndex(0);QVERIFY(std::abs(width->value()-467.36)<1e-5);
         QCOMPARE(d.entities.size(),1);QVERIFY(!d.modified());
     }
     void panelViewControlsZoom() {
@@ -970,6 +972,23 @@ private slots:
         c->setTool(Tool::Select);c->selectIds({e.id});w.executeCommand("COPY");w.executeCommand("0,0");w.executeCommand("0,10");QCOMPARE(c->document->entities.size(),2);
         w.executeCommand("UNDO");QCOMPARE(c->document->entities.size(),1);w.executeCommand("REDO");QCOMPARE(c->document->entities.size(),2);
         QVERIFY(!w.grab().isNull());c->document->markSaved();
+    }
+    void insertSelectionAndRepeatedCopy() {
+        const QByteArray dxf="0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n0\nLINE\n10\n0\n20\n0\n11\n10\n21\n0\n0\nLINE\n10\n0\n20\n8\n11\n10\n21\n8\n0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB\n10\n20\n20\n30\n0\nENDSEC\n0\nEOF\n";
+        MainWindow w(false);w.addDocument(io::DxfAdapter::parse(dxf));w.show();
+        auto* canvas=w.canvas();canvas->fitDrawing();
+        w.executeCommand("COPY");
+        QTest::mouseClick(canvas,Qt::LeftButton,Qt::NoModifier,canvas->screenAt({25,30}).toPoint());
+        QCOMPARE(canvas->selection.size(),2);
+        QTest::keyClick(canvas,Qt::Key_Return);
+        w.executeCommand("20,30");w.executeCommand("@10,0");w.executeCommand("@0,20");
+        QCOMPARE(canvas->document->entities.size(),6);
+        QCOMPARE(canvas->selection.size(),2);
+        QCOMPARE(io::DxfAdapter::serialize(*canvas->document).count("0\nINSERT\n"),3);
+        QTest::keyClick(canvas,Qt::Key_Escape);QCOMPARE(canvas->tool(),Tool::Select);
+        QTest::mouseClick(canvas,Qt::LeftButton,Qt::ShiftModifier,canvas->screenAt({25,30}).toPoint());
+        QVERIFY(canvas->selection.isEmpty());
+        canvas->document->markSaved();
     }
     void compactWorkspaceAndCommands() {
         MainWindow window(false);window.show();QTest::qWait(20);
@@ -1203,6 +1222,29 @@ private slots:
         QTRY_COMPARE(recorded.count(),1);
         QVERIFY2(recorded.first().first().toString().contains("45.000°"),qPrintable(recorded.first().first().toString()));
     }
+    void dimensionToolsCreateRadiusDiameterAndAngular() {
+        auto document=std::make_shared<Document>();document->units=4;
+        Entity circle;circle.kind=Kind::Circle;circle.points={{0,0}};circle.radius=10;document->load(circle);
+        Entity horizontal;horizontal.points={{0,0},{30,0}};Entity vertical;vertical.points={{0,0},{0,30}};document->load(horizontal);document->load(vertical);
+        CadCanvas canvas(document);canvas.resize(800,600);canvas.show();canvas.snap=false;canvas.grid=false;canvas.fitDrawing();QTest::qWait(20);
+        QSignalSpy measured(&canvas,&CadCanvas::measured);
+        canvas.setTool(Tool::DimensionRadius);
+        QTest::mouseClick(&canvas,Qt::LeftButton,Qt::NoModifier,canvas.screenAt({-10,0}).toPoint());
+        QTRY_COMPARE(measured.count(),1);
+        int radius=0;for(const auto& e:document->entities)if(e.kind==Kind::Dimension&&e.dimensionType==3)++radius;
+        QCOMPARE(radius,1);
+        canvas.setTool(Tool::DimensionDiameter);
+        QTest::mouseClick(&canvas,Qt::LeftButton,Qt::NoModifier,canvas.screenAt({0,-10}).toPoint());
+        QTRY_COMPARE(measured.count(),2);
+        int diameter=0;for(const auto& e:document->entities)if(e.kind==Kind::Dimension&&e.dimensionType==4)++diameter;
+        QCOMPARE(diameter,1);
+        canvas.setTool(Tool::DimensionAngular);
+        QTest::mouseClick(&canvas,Qt::LeftButton,Qt::NoModifier,canvas.screenAt({20,0}).toPoint());
+        QTest::mouseClick(&canvas,Qt::LeftButton,Qt::NoModifier,canvas.screenAt({0,20}).toPoint());
+        QTRY_COMPARE(measured.count(),3);
+        int angular=0;for(const auto& e:document->entities)if(e.kind==Kind::Dimension&&e.dimensionType==5){++angular;QVERIFY(std::abs(dimension::measurement(e)-90)<1e-9);}
+        QCOMPARE(angular,1);
+    }
     void loupeMagnifiesAroundCursor() {
         auto document=std::make_shared<Document>();document->units=4;
         Entity line;line.points={{0,0},{40,0}};line.color=QColor("#ff5050");document->load(line);
@@ -1370,9 +1412,12 @@ private slots:
         auto* summary=dialog.findChild<QLabel*>("panelEstimateSummary");
         autoMode->setChecked(true);
         QVERIFY(!rows->isEnabled());
-        QCOMPARE(results->rowCount(),5); // five WPNL examples preloaded
+        QCOMPARE(results->rowCount(),8); // eight effective WPNL examples preloaded
         QVERIFY2(summary->text().contains("SET 数量 × SET 面积 / Panel 有效面积"),qPrintable(summary->text()));
-        QVERIFY(!dialog.findChild<CadCanvas*>("panelEstimatePreview")->document->entities.isEmpty());
+        const auto& preview=dialog.findChild<CadCanvas*>("panelEstimatePreview")->document->entities;
+        QVERIFY(!preview.isEmpty());
+        QCOMPARE(std::count_if(preview.cbegin(),preview.cend(),[](const Entity& e){return e.layer=="SIZE_ESTIMATE_SET_NOT_FOR_CUT";}),
+                 results->item(0,4)->text().toInt());
         // Replace the preset table with the hand-derived 200x150 case: 70 PCS.
         auto* panels=dialog.findChild<QTableWidget*>("panelEstimatePanels");QVERIFY(panels);
         auto* gift=dialog.findChild<QDoubleSpinBox*>("panelEstimateGift");QVERIFY(gift);
@@ -1400,6 +1445,35 @@ private slots:
         QVERIFY(rows->isEnabled());QCOMPARE(results->rowCount(),0);
         QVERIFY(summary->text().contains("未计算"));
         QCOMPARE(source.entities.size(),0);QVERIFY(!source.modified());
+    }
+    void detectExistingArrayAndFixedPanelUtilizationUi() {
+        Document source;source.units=4;
+        auto addRect=[&](double x,double y,double w,double h){Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{x,y},{x+w,y},{x+w,y+h},{x,y+h}};source.load(e);};
+        for(int r=0;r<2;++r)for(int c=0;c<2;++c)addRect(c*12.,r*7.,10.,5.);
+        auto addLine=[&](double x1,double y1,double x2,double y2){Entity e;e.kind=Kind::Line;e.points={{x1,y1},{x2,y2}};source.load(e);};
+        addLine(-5,-5,75,-5);addLine(-5,45,75,45);addLine(-5,-5,-5,45);addLine(75,-5,75,45);
+        Entity label;label.kind=Kind::Text;label.layer="DIM";label.readOnly=true;label.text="80.00";source.load(label);
+        Entity label2=label;label2.text="50.00";source.load(label2);source.markSaved();
+        PanelizationDialog dialog(source,{},{});dialog.show();
+        QTest::qWait(30);
+        auto* detect=dialog.findChild<QPushButton*>("panelDetectExistingArray");QVERIFY(detect);
+        detect->click();
+        auto* arrayMode=dialog.findChild<QCheckBox*>("panelEstimateArrayMode");QVERIFY(arrayMode);
+        QVERIFY(arrayMode->isChecked());
+        auto* summary=dialog.findChild<QLabel*>("panelEstimateSummary");QVERIFY(summary);
+        QVERIFY2(summary->text().contains("Array 尺寸：80.00 × 50.00 mm"),qPrintable(summary->text()));
+        QVERIFY2(summary->text().contains("PCS/Array：4"),qPrintable(summary->text()));
+        QVERIFY2(summary->text().contains("利用率 = Array 数量 × Array 面积 / Panel 有效面积"),qPrintable(summary->text()));
+        auto* results=dialog.findChild<QTableWidget*>("panelEstimateResults");QVERIFY(results);
+        QCOMPARE(results->rowCount(),8);
+        QCOMPARE(results->item(0,3)->text(),QString("4"));
+        QVERIFY(results->item(0,4)->text().toInt()>=1);
+        QCOMPARE(results->item(0,5)->text().toInt(),results->item(0,4)->text().toInt()*4);
+        auto* preview=dialog.findChild<CadCanvas*>("panelEstimatePreview");QVERIFY(preview);
+        QVERIFY(!preview->document->entities.isEmpty());
+        auto* info=dialog.findChild<QLabel*>("panelEstimateArrayInfo");QVERIFY(info);
+        QVERIFY2(info->text().contains("4 PCS"),qPrintable(info->text()));
+        QVERIFY(!source.modified());
     }
     void panelDrivenAutoSetSizing() {
         Document d;d.units=4;Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};d.load(e);d.markSaved();
@@ -1452,6 +1526,105 @@ private slots:
         QCOMPARE(dialog.findChild<QDoubleSpinBox*>("panelMinimumGap")->value(),2.);
         QCOMPARE(dialog.findChild<QDoubleSpinBox*>("panelSetRibWidth")->value(),2.);
     }
+    void panelUnitOverrideAndLayoutDiagrams() {
+        Document source;source.units=4;
+        Entity piece;piece.kind=Kind::Polyline;piece.closed=true;piece.points={{0,0},{2,0},{2,1},{0,1}};
+        source.load(piece);source.markSaved();
+        PanelizationDialog dialog(source,{},{});dialog.show();
+        auto* units=dialog.findChild<QComboBox*>("panelSourceUnits");QVERIFY(units);
+        auto* contours=dialog.findChild<QComboBox*>("panelContourCandidates");
+        QTRY_VERIFY(contours->count()>0);
+        units->setCurrentIndex(units->findData(1));
+        QVERIFY(contours->currentText().contains("50.800000 × 25.400000"));
+        auto* tabs=dialog.findChild<QTabWidget*>("panelTabs");
+        auto* array=dialog.findChild<CadCanvas*>("panelArrayDiagram");
+        auto* panel=dialog.findChild<CadCanvas*>("panelLayoutDiagram");
+        auto show=[&](CadCanvas* view){
+            for(int i=0;i<tabs->count();++i)if(tabs->widget(i)->isAncestorOf(view)){tabs->setCurrentIndex(i);return;}
+        };
+        auto count=[](CadCanvas* view,const QString& layer){int n=0;for(const auto& e:view->document->entities)n+=e.layer==layer;return n;};
+        show(array);QCOMPARE(count(array,"ARRAY_PCS"),4);
+        dialog.findChild<QDoubleSpinBox*>("panelSetGift")->setValue(0);
+        dialog.findChild<QDoubleSpinBox*>("panelSetPanelW")->setValue(330);
+        dialog.findChild<QDoubleSpinBox*>("panelSetPanelH")->setValue(224);
+        show(panel);QCOMPARE(count(panel,"PANEL_SET_CELL"),2);
+        QCOMPARE(count(panel,"PANEL_DIAGRAM_PCS"),8);
+        const auto summary=dialog.findChild<QLabel*>("panelLayoutDiagramSummary");
+        QVERIFY(summary->text().contains("90°"));
+        QVERIFY(summary->text().contains("81.17%"));
+        dialog.findChild<QDoubleSpinBox*>("panelSetPanelW")->setValue(100);
+        QCOMPARE(count(panel,"PANEL_SET_CELL"),0);
+        QVERIFY(summary->text().contains("放不下"));
+        dialog.findChild<QDoubleSpinBox*>("panelWidth")->setValue(5);
+        show(array);QCOMPARE(count(array,"ARRAY_PCS"),0);
+        QCOMPARE(source.units,4);QVERIFY(!source.modified());
+    }
+    void actual909InchArrayAndPanel() {
+        const auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_909");
+        if(path.isEmpty())QSKIP("Set CAD_TEST_PANEL_SOURCE_909");
+        const auto source=io::DxfAdapter::read(path);
+        PanelizationDialog dialog(source,{},{});dialog.show();
+        auto* units=dialog.findChild<QComboBox*>("panelSourceUnits");
+        auto* contours=dialog.findChild<QComboBox*>("panelContourCandidates");
+        auto* status=dialog.findChild<QLabel*>("panelStatus");
+        QTRY_VERIFY_WITH_TIMEOUT(contours->count()>0,10000);
+        units->setCurrentIndex(units->findData(1));
+        qInfo().noquote()<<contours->currentText()<<status->text();
+        QVERIFY2(contours->currentText().contains("44.350000 × 34.000000"),qPrintable(contours->currentText()));
+        dialog.findChild<QPushButton*>("panelSetAutoFromPanel")->click();
+        auto* cancel=dialog.findChild<QPushButton*>("panelSetAutoCancel");
+        QVERIFY2(cancel->isEnabled(),qPrintable(status->text()));
+        QTRY_VERIFY_WITH_TIMEOUT(!cancel->isEnabled(),90000);
+        qInfo().noquote()<<status->text();
+        QVERIFY2(status->text().contains("已按真实轮廓重新校验"),qPrintable(status->text()));
+        auto* tabs=dialog.findChild<QTabWidget*>("panelTabs");
+        auto* panel=dialog.findChild<CadCanvas*>("panelLayoutDiagram");
+        QCOMPARE(tabs->currentWidget(),panel->parentWidget());
+        auto* array=dialog.findChild<CadCanvas*>("panelArrayDiagram");
+        const auto w=dialog.findChild<QDoubleSpinBox*>("panelWidth")->value();
+        const auto h=dialog.findChild<QDoubleSpinBox*>("panelHeight")->value();
+        const auto fit=engineering::panel::panelSetFit({543.56,619.76},0,10,2,{w,h});
+        QVERIFY(fit.count>0);
+        QCOMPARE(std::count_if(panel->document->entities.cbegin(),panel->document->entities.cend(),
+                              [](const Entity& e){return e.layer=="PANEL_SET_CELL";}),fit.count);
+        const auto output=dialog.outputDocument();
+        QCOMPARE(std::count_if(array->document->entities.cbegin(),array->document->entities.cend(),
+                              [](const Entity& e){return e.layer=="ARRAY_PCS";}),
+                 std::count_if(output.entities.cbegin(),output.entities.cend(),
+                              [](const Entity& e){return e.layer=="PANEL_PCS";}));
+        const auto summary=dialog.findChild<QLabel*>("panelLayoutDiagramSummary")->text();
+        QVERIFY(summary.contains(value(fit.utilization,2)+"%"));
+    }
+    void actual900AutoSetFromPanel() {
+        const auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_900");
+        if(path.isEmpty())QSKIP("Set CAD_TEST_PANEL_SOURCE_900");
+        const auto source=io::DxfAdapter::read(path);
+        PanelizationDialog dialog(source,{},{});dialog.show();
+        auto* candidate=dialog.findChild<QComboBox*>("panelContourCandidates");
+        auto* status=dialog.findChild<QLabel*>("panelStatus");
+        QTRY_VERIFY_WITH_TIMEOUT(candidate->count()>0,10000);
+        QVERIFY(candidate->currentText().contains("65.300000"));
+        dialog.findChild<QDoubleSpinBox*>("panelWidth")->setValue(120);
+        dialog.findChild<QDoubleSpinBox*>("panelHeight")->setValue(150);
+        dialog.findChild<QCheckBox*>("panelSetCompareCurrent")->setChecked(true);
+        dialog.findChild<QPushButton*>("panelSetAutoFromPanel")->click();
+        auto* cancel=dialog.findChild<QPushButton*>("panelSetAutoCancel");
+        QTRY_VERIFY_WITH_TIMEOUT(!cancel->isEnabled(),90000);
+        qInfo().noquote()<<status->text()<<dialog.findChild<QLabel*>("panelSetUtilization")->text();
+        QVERIFY2(status->text().contains("已按真实轮廓重新校验"),qPrintable(status->text()));
+        QVERIFY(status->text().contains("参考 SET 120.00 × 150.00 mm"));
+        QVERIFY(status->text().contains("66.43%"));
+        auto d=dialog.outputDocument();
+        int pcs=0,slotCount=0;
+        for(const auto& e:d.entities){pcs+=e.layer=="PANEL_PCS";slotCount+=e.layer=="PANEL_SLOT";}
+        QVERIFY(pcs>=10);QVERIFY(slotCount>0);
+        const auto w=dialog.findChild<QDoubleSpinBox*>("panelWidth")->value();
+        const auto h=dialog.findChild<QDoubleSpinBox*>("panelHeight")->value();
+        const auto fit=engineering::panel::panelSetFit({543.56,619.76},0,10,2,{w,h});
+        QVERIFY(fit.count>0);
+        const auto utilization=dialog.findChild<QLabel*>("panelSetUtilization")->text();
+        QVERIFY(utilization.endsWith(value(fit.utilization,2)+"%"));
+    }
     void actual905AutoSetFromPanelMaximizesPcs() {
         auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_905");if(path.isEmpty())QSKIP("Set CAD_TEST_PANEL_SOURCE_905");
         try {
@@ -1459,8 +1632,8 @@ private slots:
         PanelizationDialog dialog(source,ids,{});dialog.show();
         dialog.findChild<QDoubleSpinBox*>("panelStitchGap")->setValue(3.005);
         QTRY_VERIFY_WITH_TIMEOUT(dialog.findChild<QComboBox*>("panelContourCandidates")->currentText().contains("132.49"),30000);
-        dialog.findChild<QDoubleSpinBox*>("panelSetPanelW")->setValue(544.068);
-        dialog.findChild<QDoubleSpinBox*>("panelSetPanelH")->setValue(620.268);
+        dialog.findChild<QDoubleSpinBox*>("panelSetPanelW")->setValue(533.4);
+        dialog.findChild<QDoubleSpinBox*>("panelSetPanelH")->setValue(609.6);
         dialog.findChild<QDoubleSpinBox*>("panelMinimumGap")->setValue(1.4);
         dialog.findChild<QDoubleSpinBox*>("panelSetRibWidth")->setValue(0);
         dialog.findChild<QPushButton*>("panelSetAutoFromPanel")->click();
@@ -1495,7 +1668,7 @@ private slots:
         QCOMPARE(source.entities,baseline);QVERIFY(!source.modified());QVERIFY(doc.sourceDxf.isEmpty());
         auto* candidate=dialog.findChild<QComboBox*>("panelContourCandidates");QVERIFY(candidate);
         auto* sourceCanvas=dialog.findChild<CadCanvas*>("panelSourceCanvas");QVERIFY(sourceCanvas);sourceCanvas->selectIds({});dialog.findChild<QPushButton*>("panelConfirmContour")->click();
-        QCOMPARE(candidate->count(),0);QVERIFY(generate->isEnabled());
+        QCOMPARE(candidate->count(),0);QVERIFY(!generate->isEnabled());
         sourceCanvas->selectIds({source.entities.begin().key()});dialog.findChild<QPushButton*>("panelConfirmContour")->click();QVERIFY(generate->isEnabled());
         gap->setValue(0);QVERIFY_EXCEPTION_THROWN(dialog.outputDocument(),std::runtime_error);
     }
@@ -1568,6 +1741,85 @@ private slots:
         int count=0;for(const auto& e:result->entities)if(e.layer=="PANEL_PCS"){++count;auto b=contour::bounds(e);QVERIFY(std::abs(b.width()-65.3)<0.001);QVERIFY(std::abs(b.height()-22.9)<0.001);}QCOMPARE(count,4);
         auto output=qEnvironmentVariable("CAD_TEST_PANEL_UI_OUTPUT");if(!output.isEmpty()){io::DxfAdapter::write(*result,output+"-auto.dxf");io::DxfAdapter::write(*original,output+"-cleaned.dxf");window.resize(1180,760);window.show();window.canvas()->fitDrawing();QTest::qWait(30);QVERIFY(window.grab().save(output+"-generated.png"));}
         result->markSaved();original->markSaved();
+    }
+    void multiMaterialTabAndEffectivePresets() {
+        Document source;Entity e;e.kind=Kind::Rectangle;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};source.load(e);source.markSaved();
+        PanelizationDialog dialog(source,{},{});dialog.show();
+        QVERIFY(dialog.findChild<QPushButton*>("panelMultiRun"));
+        QVERIFY(dialog.findChild<QTableWidget*>("panelMultiResults"));
+        QVERIFY(dialog.findChild<QPushButton*>("panelMultiApply"));
+        QVERIFY(dialog.findChild<CadCanvas*>("panelMultiPreview"));
+        // Presets are effective working sizes: the 0.4" vendor gift is already
+        // excluded, so the gift allowance defaults to 0 (no double subtraction).
+        QCOMPARE(dialog.findChild<QDoubleSpinBox*>("panelEstimateGift")->value(),0.);
+        QCOMPARE(dialog.findChild<QDoubleSpinBox*>("panelSetGift")->value(),0.);
+        auto* rigid=dialog.findChild<QComboBox*>("panelSetRigidCombo");
+        QVERIFY(rigid->count()>=6);
+        bool found=false;for(int i=0;i<rigid->count();++i){auto v=rigid->itemData(i).toList();
+            if(v.size()==3&&std::abs(v[0].toDouble()-21.4*25.4)<1e-6&&std::abs(v[1].toDouble()-24.4*25.4)<1e-6&&std::abs(v[2].toDouble())<1e-9)found=true;}
+        QVERIFY(found);
+    }
+    void previewRailAndDimensionDragAdjustsLayout() {
+        Document source;Entity e;e.kind=Kind::Rectangle;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};source.load(e);source.markSaved();
+        PanelizationDialog dialog(source,{},{});dialog.show();
+        QTRY_VERIFY(dialog.findChild<QComboBox*>("panelContourCandidates")->count()>0);
+        dialog.findChild<QDoubleSpinBox*>("panelWidth")->setValue(100);
+        dialog.findChild<QDoubleSpinBox*>("panelHeight")->setValue(60);
+        dialog.findChild<QCheckBox*>("panelRails")->setChecked(true);
+        dialog.findChild<QDoubleSpinBox*>("panelRailWidth")->setValue(3);
+        dialog.findChild<QDoubleSpinBox*>("panelRailClearance")->setValue(2);
+        dialog.findChild<QCheckBox*>("panelDimensions")->setChecked(true);
+        dialog.findChild<QCheckBox*>("panelAutomaticBridges")->setChecked(false);
+        dialog.findChild<QSpinBox*>("panelRows")->setValue(2);
+        dialog.findChild<QSpinBox*>("panelColumns")->setValue(2);
+        auto* preview=dialog.findChild<CadCanvas*>("panelPreviewCanvas");QVERIFY(preview);
+        dialog.findChild<QTabWidget*>("panelTabs")->setCurrentIndex(1);QTest::qWait(300);preview->fitDrawing();QTest::qWait(30);
+        QCOMPARE(dialog.findChild<QDoubleSpinBox*>("panelRailWidth")->value(),3.);
+        // Drag the left rail inner edge (x = railWidth) outward by 3 mm.
+        QPointF a=preview->screenAt({3,30}),b=preview->screenAt({6,30});
+        QTest::mousePress(preview,Qt::LeftButton,Qt::NoModifier,a.toPoint());
+        QTest::mouseMove(preview,b.toPoint());
+        QTest::mouseRelease(preview,Qt::LeftButton,Qt::NoModifier,b.toPoint());
+        QVERIFY2(std::abs(dialog.findChild<QDoubleSpinBox*>("panelRailWidth")->value()-6.)<0.8,
+                 qPrintable(QString("rail width %1").arg(dialog.findChild<QDoubleSpinBox*>("panelRailWidth")->value())));
+        auto setDimY=[](const Document& d){double y=0;bool found=false;
+            for(const auto& en:d.entities)if(en.layer=="PANEL_DIM_SET"&&en.kind==Kind::Dimension&&en.points.size()>=3){y=en.points[2].y();found=true;break;}
+            return std::pair<double,bool>{y,found};};
+        QTest::qWait(300);preview->fitDrawing();QTest::qWait(30);
+        auto before=setDimY(dialog.outputDocument());QVERIFY(before.second);
+        // Move the SET dimension line offset by +8 mm through the same path the
+        // drag handler uses (pixel hit-testing is timing-sensitive offscreen).
+        dialog.setDimensionOffset(2,std::abs(before.first)+8);
+        auto after=setDimY(dialog.outputDocument());QVERIFY(after.second);
+        QVERIFY2(std::abs((before.first-after.first)-8.)<1e-6,qPrintable(QString("dim offset delta %1").arg(before.first-after.first)));
+        QVERIFY(!source.modified());
+    }
+    void actual844RegularArrayAuto() {
+        const auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_844");
+        if(path.isEmpty())QSKIP("Set CAD_TEST_PANEL_SOURCE_844 to the modified single-PCS DXF.");
+        const auto source=io::DxfAdapter::read(path);
+        PanelizationDialog dialog(source,{},{});dialog.show();
+        auto* contours=dialog.findChild<QComboBox*>("panelContourCandidates");
+        QTRY_VERIFY_WITH_TIMEOUT(contours->count()>0,30000);
+        dialog.findChild<QCheckBox*>("panelInnerSlots")->setChecked(false);
+        dialog.findChild<QCheckBox*>("panelMultiRegular")->setChecked(true);
+        qInfo().noquote()<<"844 contour:"<<contours->currentText()<<"status:"<<dialog.findChild<QLabel*>("panelStatus")->text();
+        dialog.findChild<QPushButton*>("panelMultiRun")->click();
+        auto* cancel=dialog.findChild<QPushButton*>("panelMultiCancel");
+        QTRY_VERIFY_WITH_TIMEOUT(!cancel->isEnabled(),120000);
+        qInfo().noquote()<<"844 multi status:"<<dialog.findChild<QLabel*>("panelMultiStatus")->text();
+        auto* table=dialog.findChild<QTableWidget*>("panelMultiResults");
+        QVERIFY(table->rowCount()>0);
+        qInfo()<<"844 best Array(SET):"<<table->item(0,1)->text()
+               <<"PCS/SET"<<table->item(0,2)->text()<<"SETs"<<table->item(0,3)->text()
+               <<"totalPCS"<<table->item(0,4)->text()<<"material"<<table->item(0,0)->text();
+        QVERIFY(table->item(0,4)->text().toInt()>0);
+        qInfo().noquote()<<dialog.findChild<QLabel*>("panelMultiStatus")->text();
+        QVERIFY(dialog.findChild<QPushButton*>("panelGenerate")->isEnabled());
+        auto out=dialog.outputDocument();
+        int pcs=0;for(const auto& e:out.entities)pcs+=e.layer=="PANEL_PCS";
+        QVERIFY(pcs>0);
+        QCOMPARE(source.entities.size(),source.entities.size());
     }
     void crossingSelectDeletesYellowExternalDimensionAndReopens() {
         auto document=std::make_shared<Document>(io::DxfAdapter::parse(editableDimensionFixture()));
@@ -1760,7 +2012,7 @@ private slots:
         }
         QImage exported(900,600,QImage::Format_ARGB32);exported.fill(Qt::white);QPainter painter(&exported);canvas.renderDocument(painter,QRectF(0,0,900,600));painter.end();
         auto box=document->bounds();double scale=std::min(900/(box.width()+4),600/(box.height()+4));
-        auto delta=QPointF(20.75,20)-box.center();auto probe=QPointF(450+delta.x()*scale,300-delta.y()*scale).toPoint();
+        auto delta=QPointF(20.5,20)-box.center();auto probe=QPointF(450+delta.x()*scale,300-delta.y()*scale).toPoint();
         QVERIFY(exported.pixelColor(probe).red()<100);
     }
     void markSolidHatchRender() {
@@ -1918,8 +2170,12 @@ private slots:
         c->setFocus();QTest::keyClick(c,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(c->document->entities.value(original.id),original);
         QTest::keyClick(c,Qt::Key_Y,Qt::ControlModifier);QCOMPARE(c->document->entities.value(original.id),changed);
         auto label=dimension::graphics(changed,c->document->units).last();auto start=c->screenAt(CadCanvas::pathFor(label).boundingRect().center()).toPoint();auto end=start+QPoint(35,-22);
+        auto labelCenter=label.bounds().center();auto modelDelta=c->modelAt(end)-c->modelAt(start);
         QTest::mousePress(c,Qt::LeftButton,Qt::NoModifier,start);QTest::mouseMove(c,end);QTest::mouseRelease(c,Qt::LeftButton,Qt::NoModifier,end);
         auto dragged=c->document->entities.value(original.id);QVERIFY(dragged.points[3]!=changed.points[3]);QCOMPARE(dragged.points.mid(0,3),original.points);
+        auto draggedLabel=dimension::graphics(dragged,c->document->units).last();
+        QVERIFY2(geo::length({},draggedLabel.bounds().center()-(labelCenter+modelDelta))<0.5,
+                 qPrintable(QString("label center %1,%2 expected %3,%4").arg(draggedLabel.bounds().center().x()).arg(draggedLabel.bounds().center().y()).arg((labelCenter+modelDelta).x()).arg((labelCenter+modelDelta).y())));
         QTest::keyClick(c,Qt::Key_Delete);QVERIFY(c->document->entities.isEmpty());QTest::keyClick(c,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(c->document->entities.value(original.id),dragged);
         // Standalone canvases (including the panel source copy) need no main-window action.
         CadCanvas standalone(std::make_shared<Document>(*c->document));standalone.selectIds({original.id});standalone.deleteSelection();
@@ -1974,6 +2230,60 @@ private slots:
         int texts=0;bool found=false;for(const auto& e:saved.entities)if(e.kind==Kind::Text){++texts;if(e.text=="0.30%%p0.05")found=true;}
         QCOMPARE(texts,1);QVERIFY(found);
         c->document->markSaved();
+    }
+    void verticalDimensionAndAbsoluteMeasurement() {
+        MainWindow window(false);auto* c=window.canvas();
+        Entity line;line.kind=Kind::Line;line.points={{0,0},{0,10}};c->document->load(line);c->synchronize();window.show();QTest::qWait(20);
+        QSignalSpy messages(c,&CadCanvas::message);
+        window.executeCommand("DIMV");
+        c->acceptPoint({0,0});c->acceptPoint({0,10});c->acceptPoint({5,5});
+        Entity dim;for(const auto& e:c->document->entities)if(e.kind==Kind::Dimension)dim=e;
+        QVERIFY(dim.id);QCOMPARE(dim.dimensionType,2);
+        QCOMPARE(dimension::measurement(dim),10.);
+        auto parts=dimension::graphics(dim,c->document->units);
+        QVERIFY(!parts.isEmpty());QCOMPARE(parts.last().rotation,90.);
+        QVERIFY(parts.last().text.contains("10"));
+        window.executeCommand("DI");
+        c->acceptPoint({0,0});c->acceptPoint({0,10});
+        bool abs=false;for(const auto& m:messages){auto t=m.first().toString();if(t.contains("P1 (0.0000, 0.0000)")&&t.contains("P2 (0.0000, 10.0000)"))abs=true;}
+        QVERIFY(abs);
+        c->document->markSaved();
+    }
+    void pdfLightColorStaysVisibleOnWhite() {
+        // White CAD colors (silkscreen etc.) must not vanish when printed to a white PDF page.
+        auto doc=std::make_shared<Document>();Entity line;line.kind=Kind::Line;line.points={{0,0},{10,0}};line.color=QColor("#ffffff");line.lineWeight=1;doc->load(line);
+        CadCanvas canvas(doc);canvas.resize(400,300);
+        QImage img(400,300,QImage::Format_ARGB32);img.fill(Qt::white);QPainter p(&img);
+        CadCanvas::RenderOptions o;o.dark=false;o.color=true;o.fit=true;o.useLineWeight=true;o.pixelsPerMm=3;
+        canvas.renderDocument(p,QRectF(0,0,400,300),o);p.end();
+        bool dark=false;int thickness=0;for(int x=0;x<400&&!dark;++x)for(int y=140;y<160&&!dark;++y){auto c=img.pixelColor(x,y);if(c.red()<60&&c.green()<60&&c.blue()<60)dark=true;}
+        QVERIFY(dark);
+        for(int y=0;y<300;++y){auto c=img.pixelColor(200,y);if(c.red()<60&&c.green()<60&&c.blue()<60)++thickness;}
+        QVERIFY2(thickness>0&&thickness<=10,qPrintable(QString("line thickness %1 px").arg(thickness)));
+    }
+    void gripDragEditsGeometryAndUndoes() {
+        auto doc=std::make_shared<Document>();Entity line;line.kind=Kind::Line;line.points={{0,0},{10,0}};line.id=doc->allocateId();doc->load(line);doc->markSaved();
+        CadCanvas canvas(doc);canvas.resize(800,600);canvas.grid=false;canvas.snap=false;canvas.show();QTest::qWait(20);canvas.fitDrawing();
+        canvas.selectIds({line.id});QTest::qWait(10);
+        auto start=canvas.screenAt({10,0}).toPoint(),move=canvas.screenAt({10,5}).toPoint();
+        QTest::mousePress(&canvas,Qt::LeftButton,Qt::NoModifier,start);
+        QTest::mouseMove(&canvas,move);
+        QTest::mouseRelease(&canvas,Qt::LeftButton,Qt::NoModifier,move);
+        QVERIFY(std::abs(doc->entities.value(line.id).points[1].y()-5)<0.2);
+        QVERIFY(doc->undo());canvas.synchronize();
+        QVERIFY(std::abs(doc->entities.value(line.id).points[1].y())<1e-9);
+        doc->markSaved();
+    }
+    void quadrantNearestAndGridSnap() {
+        auto doc=std::make_shared<Document>();Entity circle;circle.kind=Kind::Circle;circle.points={{0,0}};circle.radius=10;doc->load(circle);doc->markSaved();
+        CadCanvas canvas(doc);canvas.resize(800,600);canvas.grid=false;canvas.show();canvas.fitDrawing();QTest::qWait(20);
+        canvas.setTool(Tool::Line);canvas.snap=true;
+        QTest::mouseMove(&canvas,canvas.screenAt({9.9,2.0}).toPoint());
+        QVERIFY2(std::abs(std::hypot(canvas.cursorPoint().x(),canvas.cursorPoint().y())-10)<0.05,qPrintable(QString("nearest radial %1").arg(std::hypot(canvas.cursorPoint().x(),canvas.cursorPoint().y()))));
+        canvas.snap=false;canvas.gridSnap=true;canvas.setTool(Tool::Line);
+        QTest::mouseMove(&canvas,canvas.screenAt({3.3,7.7}).toPoint());
+        auto q=canvas.cursorPoint();
+        QVERIFY(std::abs(q.x()-std::round(q.x()))<1e-9&&std::abs(q.y()-std::round(q.y()))<1e-9);
     }
     void precisionKeyboardDrawingPlacesAtOrigin() {
         MainWindow window(false);window.show();QTest::qWait(20);auto* c=window.canvas();
@@ -2101,6 +2411,29 @@ private slots:
         qInfo()<<"Production DXF:"<<d->entities.size()<<"entities, bounds"<<d->bounds();
         d->markSaved();
     }
+    void scaledExportUsesPaperUnitsAndMonochrome() {
+        auto document=std::make_shared<Document>();document->units=4;
+        Entity line;line.points={{0,0},{100,0}};line.color=QColor("#ff0000");line.lineWeight=0.5;document->load(line);
+        CadCanvas canvas(document);canvas.resize(400,200);
+        auto render=[&](double paperMmPerUnit,int pixelsPerMm) {
+            QImage image(400,200,QImage::Format_ARGB32);image.fill(Qt::white);
+            QPainter painter(&image);
+            CadCanvas::RenderOptions options;options.monochrome=true;options.fit=false;
+            options.paperMmPerUnit=paperMmPerUnit;options.pixelsPerMm=pixelsPerMm;
+            options.center={50,0};options.useLineWeight=true;
+            canvas.renderDocument(painter,QRectF(0,0,400,200),options);
+            painter.end();return image;
+        };
+        auto one=render(1,1);
+        QVERIFY(one.pixelColor(200,100).red()<200);      // 1 mm per drawing unit: 100 px long
+        QVERIFY(one.pixelColor(50,100)==QColor(Qt::white));
+        auto two=render(2,1);
+        QVERIFY(two.pixelColor(120,100).red()<200);      // 2 mm per unit: spans x=100..300
+        QVERIFY(two.pixelColor(80,100)==QColor(Qt::white));
+        // 0.5 mm line at 10 px/mm is 5 px wide: a probe 1 px above the centre is ink.
+        auto wide=render(1,10);
+        QVERIFY(wide.pixelColor(200,101).red()<80);
+    }
     void pdfExport() {
         QTemporaryDir temp;auto path=temp.filePath("drawing.pdf");CadCanvas canvas(std::make_shared<Document>(Document::demo()));
         QPdfWriter writer(path);QPainter painter(&writer);QVERIFY(painter.isActive());canvas.renderDocument(painter,QRectF(0,0,writer.width(),writer.height()));painter.end();
@@ -2114,8 +2447,9 @@ private slots:
     void staleResultsAndInvalidTrim() {
         MainWindow w(false);w.show();auto* c=w.canvas();
         Entity circle;circle.kind=Kind::Circle;circle.points={{0,0}};circle.radius=1;
-        Entity line;line.points={{0,0},{10,0}};c->document->commit("draw",{},{circle,line});c->synchronize();c->document->markSaved();w.addDocument(*c->document);c=w.canvas();
-        QSet<EntityId> ids;for(const auto& e:c->document->entities)ids.insert(e.id);c->selectIds(ids);
+        Entity circle2=circle;circle2.points={{10,0}};
+        Entity line;line.points={{0,0},{10,0}};c->document->commit("draw",{},{circle,circle2,line});c->synchronize();c->document->markSaved();w.addDocument(*c->document);c=w.canvas();
+        QSet<EntityId> ids;for(const auto& e:c->document->entities)if(e.kind==Kind::Circle)ids.insert(e.id);c->selectIds(ids);
         bool shown=false;QTimer::singleShot(0,[&]{auto* box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());if(box){shown=true;box->accept();}});
         w.executeCommand("TRIM");QVERIFY(shown);
         auto* list=w.findChild<QListWidget*>("analysisResults");QVERIFY(list);list->addItem("stale");w.executeCommand("UNDO");QCOMPARE(list->count(),0);

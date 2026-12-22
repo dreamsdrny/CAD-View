@@ -2,6 +2,7 @@
 #include "Document.h"
 #include "TextLayout.h"
 #include "DimensionLayout.h"
+#include "Styles.h"
 #include <cmath>
 #include <algorithm>
 
@@ -11,8 +12,11 @@ QString Entity::typeName() const {
     switch(kind) {
     case Kind::Line:return "直线"; case Kind::Polyline:return "多段线"; case Kind::Rectangle:return "矩形";
     case Kind::Circle:return "圆"; case Kind::Arc:return "圆弧"; case Kind::Ellipse:return "椭圆";
-    case Kind::Text:return "文字"; case Kind::Dimension:return "对齐标注"; case Kind::Hatch:return "实心填充（只读）";
-    case Kind::SplinePreview:return "样条预览（只读，不用于测量）";
+    case Kind::Text:return "文字";
+    case Kind::Dimension:
+        switch(dimensionType){case 1:return "水平标注";case 2:return "垂直标注";case 3:return "半径标注";case 4:return "直径标注";case 5:return "角度标注";default:return "对齐标注";}
+    case Kind::Hatch:return "实心填充";
+    case Kind::SplinePreview:return "样条预览（不用于测量）";
     } return {};
 }
 bool Entity::isClosed() const { return closed||kind==Kind::Circle; }
@@ -156,6 +160,8 @@ QVector<QPair<QString,QString>> Entity::properties(const Document& document) con
     QString unit=document.unitName();
     auto dual=[&](double v){return document.dualLength(v);};
     QVector<QPair<QString,QString>> p{{"类型",typeName()},{"图层",layer},{"单位",unit}};
+    p+={{"线型",lineType.isEmpty()?"随图层":lineType},{"线型比例",value(lineTypeScale)},
+        {"线宽",lineWeight>=0?value(lineWeight,2)+" mm":"随图层"}};
     auto pos=[&](QPointF v){ return value(v.x())+", "+value(v.y()); };
     if(kind==Kind::Line) p+={{"起点",pos(points.value(0))},{"终点",pos(points.value(1))},{"长度",value(length())},{"长度 (mm/mil)",dual(length())},{"角度 (°)",value(geo::angle(points.value(0),points.value(1)))}};
     if(kind==Kind::Circle||kind==Kind::Arc) p+={{"圆心",pos(points.value(0))},{"半径",value(radius)},{"直径",value(radius*2)},{"周长 / 弧长",value(length())},{"周长 / 弧长 (mm/mil)",dual(length())}};
@@ -164,7 +170,13 @@ QVector<QPair<QString,QString>> Entity::properties(const Document& document) con
     if(isClosed()) p.append({"面积",value(area())});
     if(kind==Kind::Text) p+={{"文字",text},{"高度",value(height)},{"位置",pos(points.value(0))}};
     if(!dimensionTextKey.isEmpty())p+={{"标注文字覆盖",dimensionTextOverride},{"编辑范围","文字内容 / 字高 / 位置；尺寸线和箭头保持原样"}};
-    if(kind==Kind::Dimension) p+={{"距离",value(geo::length(points.value(0),points.value(1)))},{"距离 (mm/mil)",dual(geo::length(points.value(0),points.value(1)))},{"标注文字",text},{"标注字高",value(height)}};
+    if(kind==Kind::Dimension) {
+        double measuredValue=dimension::measurement(*this);
+        QString measured=dimensionType==5?cad::value(measuredValue,3)+"°":cad::value(measuredValue);
+        p+={{"标注类型",typeName()},{"测量值",measured}};
+        if(dimensionType!=5)p.append({"测量值 (mm/mil)",dual(measuredValue)});
+        p+={{"标注文字",text},{"标注字高",value(height)}};
+    }
     if(kind==Kind::Ellipse) p+={{"圆心",pos(points.value(0))},{"长半轴",value(geo::length({},points.value(1)))},{"短长轴比",value(ratio)}};
     return p;
 }

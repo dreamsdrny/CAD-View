@@ -11,7 +11,14 @@ struct Layer {
     QColor color=QColor("#8fc8e8");
     bool visible=true, locked=false;
     double lineweight=0.25;
+    QString lineType="CONTINUOUS";
+    double lineTypeScale=1;
     bool operator==(const Layer&) const = default;
+};
+struct InsertEdit {
+    QString source; // Original top-level INSERT record key.
+    QPointF offset;
+    bool operator==(const InsertEdit&) const = default;
 };
 struct Change {
     QString label;
@@ -19,6 +26,7 @@ struct Change {
     QMap<QString,Layer> layersBefore, layersAfter;
     int unitsBefore=4, unitsAfter=4;
     QSet<QString> deletedSourcesBefore,deletedSourcesAfter;
+    QHash<QString,InsertEdit> insertEditsBefore,insertEditsAfter;
 };
 class Document {
 public:
@@ -31,6 +39,9 @@ public:
     QByteArray sourceDxf;
     QHash<QString,Entity> baseline;
     QSet<QString> importedKeys;
+    QSet<QString> sourceInserts; // Plain planar INSERTs whose positions can be edited losslessly.
+    QSet<QString> sourceSolids;  // Top-level SOLID/TRACE preview keys.
+    QHash<QString,InsertEdit> insertEdits;
     QSet<QString> deletedSources; // Explicitly deleted top-level source records (not shared BLOCK definitions).
     // Layer -> source record keys, built once while parsing so deleting a layer
     // does not have to re-parse the whole original DXF.
@@ -59,10 +70,19 @@ public:
     bool changeLogFull() const { return changeLogFull_; }
     QVector<EntityId> takeChangeLog();
     bool editable(EntityId id) const;
+    // Independently editable geometry, including imported previews and blocks.
+    bool transformable(EntityId id) const;
+    bool isInsertMember(const Entity& entity) const;
+    // True for source-backed display previews (text, hatch, spline, partial
+    // blocks, external dimensions). Editing one materializes it as normal geometry.
+    bool sourcePreview(const Entity& entity) const;
+    QSet<EntityId> expandInsertSelection(const QSet<EntityId>& ids) const;
+    QVector<Entity> translationTargets(const QSet<EntityId>& ids,bool copy) const;
     bool textEditable(EntityId id) const;
     bool editText(EntityId id, QString text);
     bool editText(EntityId id, QString text, double height, QPointF position);
     bool moveEntities(const QSet<EntityId>& ids, QPointF delta);
+    QVector<EntityId> copyEntities(const QSet<EntityId>& ids,QPointF delta);
     QVector<Entity> deletionTargets(const QSet<EntityId>& ids) const;
     bool deleteEntities(const QSet<EntityId>& ids);
     QVector<Entity> selected(const QSet<EntityId>& ids, bool editableOnly=false) const;
@@ -87,5 +107,9 @@ private:
     bool changeLogFull_=true;
     void apply(const Change& c,bool forward);
     void push(Change c);
+    QVector<EntityId> translateEntities(const QSet<EntityId>& ids,QPointF delta,bool copy);
+    bool previewNeedsMaterialize(const Entity& before,const Entity& after) const;
+    QVector<Entity> materializeEntities(const Entity& entity);
+    QVector<Entity> sourceGroup(const QString& root) const;
 };
 }

@@ -13,6 +13,9 @@ struct Entity {
     Kind kind=Kind::Line;
     QString layer="0";
     QColor color; // invalid = BYLAYER
+    QString lineType; // empty = BYLAYER; otherwise a DXF linetype name
+    double lineTypeScale=1;
+    double lineWeight=-1; // mm; negative = BYLAYER
     QVector<QPointF> points;
     QVector<double> bulges;
     QVector<QPair<double,double>> widths;
@@ -22,6 +25,9 @@ struct Entity {
     QString text;
     int dimensionFormat=0; // 0 legacy mm/mil, 1 millimetres (panel drawing)
     int dimensionPrecision=3;
+    // 0 aligned, 1 horizontal, 2 vertical, 3 radius, 4 diameter, 5 angular.
+    // Point layout per type is documented in DimensionLayout.cpp.
+    int dimensionType=0;
     // A top-level external dimension permits label content/height/position edits,
     // never changes to its measured geometry, arrows or shared source block.
     QString dimensionTextKey, dimensionTextOverride, dimensionAutoText;

@@ -7,14 +7,19 @@
 #include <memory>
 
 namespace cad::ui {
-enum class Tool {Select,Line,Polyline,Rectangle,Circle,Arc,Ellipse,Text,Move,Copy,Mirror,Distance,Gap,Horizontal,Vertical,Continuous,Angle,Coordinate,Dimension,Zoom,PointGap,Radius,LineAngle};
+enum class Tool {Select,Line,Polyline,Rectangle,Circle,Arc,Ellipse,Text,Move,Copy,Mirror,Distance,Gap,Horizontal,Vertical,Continuous,Angle,Coordinate,Dimension,Zoom,PointGap,Radius,LineAngle,DimensionLinear,DimensionRadius,DimensionDiameter,DimensionAngular};
 class CadCanvas : public QWidget {
     Q_OBJECT
 public:
     explicit CadCanvas(std::shared_ptr<Document> document,QWidget* parent=nullptr);
     std::shared_ptr<Document> document;
     QSet<EntityId> selection;
-    bool snap=true,ortho=false,polar=false,grid=true;
+    bool snap=true,ortho=false,polar=false,grid=true,gridSnap=false;
+    struct GripHit {EntityId id=0;int index=-1;QPointF pos;};
+    QVector<GripHit> gripPoints() const;
+    Entity applyGrip(const Entity& e,int index,QPointF p) const;
+    // Force horizontal(1)/vertical(2) linear dimension; 0 = ask / auto by dominant axis.
+    void setLinearDimMode(int m){linearDimMode_=m;}
     Tool tool() const {return tool_;}
     const QVector<QPointF>& inputPoints() const {return points_;}
     QPointF cursorPoint() const {return cursor_;}
@@ -51,6 +56,19 @@ public:
     void selectIds(QSet<EntityId> ids);
     void centerOnSelection();
     void renderDocument(QPainter& painter,QRectF target,bool darkBackground=false,QStringList* warnings=nullptr);
+    struct RenderOptions {
+        bool dark=false;
+        bool monochrome=false;
+        bool color=true;
+        bool useLineWeight=false;
+        bool fit=true;
+        double pixelsPerMm=1;
+        double paperMmPerUnit=1;
+        QPointF center{};
+    };
+    // Paper export entry point: fit or exact scale (paper mm per drawing unit),
+    // monochrome and physical line widths. The target rectangle is in device pixels.
+    void renderDocument(QPainter& painter,QRectF target,const RenderOptions& options,QStringList* warnings=nullptr);
     static QString toolName(Tool tool);
     // document=nullptr keeps the legacy single-unit label; otherwise dimension
     // labels carry a dual mm / mil readout.
@@ -95,16 +113,20 @@ private:
     QVector<DragGhost> dragGhosts_;
     SpatialIndex index_;
     Tool tool_=Tool::Select;
+    bool selectingTransform_=false;
     QVector<QPointF> points_;
     QPointF center_{},cursor_{};
     QPointF origin_{};
     double scale_=8;
+    int linearDimMode_=0;
+    bool gripDragging_=false;EntityId gripEntity_=0;int gripIndex_=-1;Entity gripOriginal_,gripPreview_;
     mutable std::optional<QRectF> drawingBounds_;
     bool panning_=false,dragging_=false,hasCursor_=false,hasMouseScreen_=false;
     QPointF lastPan_,dragStart_,dragEnd_,lastMouseScreen_;
     std::optional<QPair<QPointF,QString>> snapPoint_;
     EntityId gapFirst_=0, gapHover_=0;
     EntityId angleFirst_=0,angleHover_=0,radiusHover_=0,pointGapHover_=0;
+    EntityId dimensionFirst_=0;
     std::optional<measure::Gap> pointGapPreview_;
     bool loupe_=false;
     // {center, scale} snapshots taken before significant view changes; ZOOM P pops.
@@ -125,6 +147,8 @@ private:
     void pickForRadius(QPointF modelPosition);
     void pickForLineAngle(QPointF modelPosition);
     void pickForPointGap(QPointF modelPosition);
+    void pickForDimensionRadius(QPointF modelPosition,bool diameter);
+    void pickForDimensionAngular(QPointF modelPosition);
     void rememberView();
     QString gapReport(const Entity& first, const Entity& second, const measure::Gap& result) const;
 };

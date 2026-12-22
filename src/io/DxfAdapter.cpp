@@ -218,6 +218,21 @@ bool planar(const Tags& t) {
     return std::abs(num(t,210))<=tolerance&&std::abs(num(t,220))<=tolerance&&std::abs(num(t,230,1)-1)<=tolerance&&
         std::abs(num(t,30))<=tolerance&&std::abs(num(t,31))<=tolerance&&std::abs(num(t,38))<=tolerance;
 }
+// Z-only planarity with a round-off tolerant threshold, used together with ocsMode
+// so mirrored (extrusion -Z) 2D outlines from PCB CAD still import.
+bool planarZ(const Tags& t) {
+    constexpr double tolerance=1e-6;
+    return std::abs(num(t,30))<=tolerance&&std::abs(num(t,31))<=tolerance&&std::abs(num(t,38))<=tolerance;
+}
+// 0 = standard +Z extrusion, 1 = mirrored -Z (OCS X = -WCS X), -1 = unsupported 3D.
+int ocsMode(const Tags& t) {
+    constexpr double tolerance=1e-6;
+    if(std::abs(num(t,210))>tolerance||std::abs(num(t,220))>tolerance)return -1;
+    const double nz=num(t,230,1);
+    if(std::abs(nz-1)<=tolerance)return 0;
+    if(std::abs(nz+1)<=tolerance)return 1;
+    return -1;
+}
 bool model(const Record& r) {return r.section=="ENTITIES"&&num(r.tags,67)==0&&(str(r.tags,410).isEmpty()||str(r.tags,410)=="Model");}
 QByteArray sourceAttributes(const Record& r) {
     QByteArray result("source:");
@@ -273,12 +288,19 @@ bool singleLineDimensionText(const QString& text) {
 }
 std::optional<Entity> convert(const Record& r,const DxfReadOptions& options,QHash<QString,QByteArray>* attributesCache=nullptr) {
     const auto& t=r.tags;Entity e;e.layer=str(t,8,"0");e.color=color(t);e.sourceKey=r.key;
+    e.lineType=str(t,6);
+    e.lineTypeScale=num(t,48,1);
+    if(!std::isfinite(e.lineTypeScale)||e.lineTypeScale<=0||e.lineTypeScale>1e6)e.lineTypeScale=1;
+    // DXF 370 is hundredths of a millimetre. Negative values are BYLAYER /
+    // BYBLOCK / DEFAULT; keep the single -1 sentinel used by the model.
+    {double lw=num(t,370,-1);e.lineWeight=lw>0?lw/100.:-1;if(e.lineWeight>5)e.lineWeight=5;}
     if(attributesCache) {
         auto it=attributesCache->find(r.key);
         if(it==attributesCache->end())it=attributesCache->insert(r.key,sourceAttributes(r));
         e.sourceAttributes=it.value();
     } else e.sourceAttributes=sourceAttributes(r);
-    if(!planar(t))return {};
+    const int ocs=ocsMode(t);
+    if(ocs<0||!planarZ(t))return {};
     if(r.type=="LINE") {e.points={point(t),point(t,11)};if(geo::length(e.points[0],e.points[1])<geo::epsilon)return {};}
     else if(r.type=="CIRCLE"||r.type=="ARC") {
         e.kind=r.type=="CIRCLE"?Kind::Circle:Kind::Arc;e.points={point(t)};e.radius=num(t,40);
@@ -423,11 +445,36 @@ std::optional<Entity> convert(const Record& r,const DxfReadOptions& options,QHas
         }
         if(e.height<=0)return {};
     } else if(r.type=="DIMENSION"&&str(t,1001)=="CADWB") {
-        e.kind=Kind::Dimension;e.points={point(t,13),point(t,14),point(t)};e.text=str(t,1,"<>");
-        e.height=num(t,1040,2.5);
-        if(str(t,1000)=="panel-mm"){e.dimensionFormat=1;e.dimensionPrecision=std::clamp(intNum(t,1070,3),0,6);}
-        if(!raw(t,1010).isEmpty())e.points.append(point(t,1010));
+        e.kind=Kind::Dimension;e.text=str(t,1,"<>");e.height=num(t,1040,2.5);
+        const auto subtype=str(t,1000);
+        e.dimensionType=intNum(t,1071,0);
+        if(subtype=="horizontal")e.dimensionType=1;
+        else if(subtype=="vertical")e.dimensionType=2;
+        else if(subtype=="radius")e.dimensionType=3;
+        else if(subtype=="diameter")e.dimensionType=4;
+        else if(subtype=="angular")e.dimensionType=5;
+        if(!raw(t,1070).isEmpty()){e.dimensionFormat=1;e.dimensionPrecision=std::clamp(intNum(t,1070,3),0,6);}
+        if(e.dimensionType==3||e.dimensionType==4)e.points={point(t,15),point(t,10)};
+        else if(e.dimensionType==5) {
+            e.points={point(t,15),point(t,13),point(t,14)};
+            if(!raw(t,16).isEmpty())e.points.append(point(t,16));
+        } else e.points={point(t,13),point(t,14),point(t,10)};
+        if(!raw(t,1010).isEmpty()) {
+            int labelIndex=e.dimensionType==3||e.dimensionType==4?2:e.dimensionType==5?4:3;
+            if(e.points.size()<labelIndex)e.points.resize(labelIndex,QPointF{});
+            if(e.points.size()==labelIndex)e.points.append(point(t,1010));
+            else e.points[labelIndex]=point(t,1010);
+        }
     } else return {};
+    // Mirrored OCS (extrusion -Z): project to WCS by negating X; arc angles and
+    // polyline bulges reverse handedness. Keeps PCB bottom-side outlines usable.
+    if(ocs==1){
+        if(e.kind==Kind::Line||e.kind==Kind::Circle||e.kind==Kind::Arc||e.kind==Kind::Polyline||e.kind==Kind::Rectangle){
+            for(auto& p:e.points)p.setX(-p.x());
+            if(e.kind==Kind::Arc){e.start=geo::normalizeAngle(180-e.start);e.sweep=-e.sweep;}
+            if(e.kind==Kind::Polyline||e.kind==Kind::Rectangle)for(auto& b:e.bulges)b=-b;
+        } else return {};
+    }
     if(!saneGeometry(e,options.maxCoordinate))return {};
     return e;
 }
@@ -521,28 +568,62 @@ Pair tag(int c,double n) {return {c,QByteArray::number(n,'g',16)};}
 void addPoint(Tags& t,int code,QPointF p) {t.append(tag(code,p.x()));t.append(tag(code+10,p.y()));}
 void set(Tags& t,int code,QByteArray v) {for(auto& p:t)if(p.code==code){p.raw=v;return;}t.append({code,v});}
 QString type(Kind k) {switch(k){case Kind::Line:return "LINE";case Kind::Circle:return "CIRCLE";case Kind::Arc:return "ARC";
-case Kind::Ellipse:return "ELLIPSE";case Kind::Text:return "TEXT";case Kind::Dimension:return "DIMENSION";default:return "LWPOLYLINE";}}
+case Kind::Ellipse:return "ELLIPSE";case Kind::Text:return "TEXT";case Kind::Dimension:return "DIMENSION";case Kind::Hatch:return "SOLID";default:return "LWPOLYLINE";}}
 Tags geometry(const Entity& e,QString block={}) {
     Tags t;
     if(e.kind==Kind::Line){t.append(tag(100,"AcDbLine"));addPoint(t,10,e.points[0]);addPoint(t,11,e.points[1]);}
     else if(e.kind==Kind::Circle||e.kind==Kind::Arc){t.append(tag(100,"AcDbCircle"));addPoint(t,10,e.points[0]);t.append(tag(40,e.radius));
         if(e.kind==Kind::Arc){t.append(tag(100,"AcDbArc"));t.append(tag(50,e.start));t.append(tag(51,e.start+e.sweep));}}
+    else if(e.kind==Kind::Hatch){
+        if(e.hatchLoops!=QVector<qsizetype>{0}||e.points.size()!=4||
+           std::any_of(e.bulges.cbegin(),e.bulges.cend(),[](double b){return b!=0;}))
+            fail("不能将复杂填充写成四点 SOLID。");
+        // Solid fill written as DXF SOLID; import maps {10,11,13,12} -> points.
+        t.append(tag(100,"AcDbTrace"));
+        addPoint(t,10,e.points.value(0));addPoint(t,11,e.points.value(1));
+        addPoint(t,12,e.points.value(3,e.points.value(2)));addPoint(t,13,e.points.value(2));
+    }
     else if(e.kind==Kind::Polyline||e.kind==Kind::Rectangle){t+={tag(100,"AcDbPolyline"),tag(90,double(e.points.size())),tag(70,e.closed?1.:0.),tag(43,e.constantWidth)};
         for(qsizetype i=0;i<e.points.size();++i){addPoint(t,10,e.points[i]);t+={tag(40,e.widths.value(i).first),tag(41,e.widths.value(i).second),tag(42,e.bulges.value(i))};}}
     else if(e.kind==Kind::Ellipse){t.append(tag(100,"AcDbEllipse"));addPoint(t,10,e.points[0]);addPoint(t,11,e.points[1]);t+={tag(40,e.ratio),tag(41,e.start),tag(42,e.closed?e.start+2*geo::pi:e.sweep)};}
     else if(e.kind==Kind::Text){t.append(tag(100,"AcDbText"));addPoint(t,10,e.points[0]);t+={tag(40,e.height),tag(1,e.text),tag(50,e.rotation),tag(100,"AcDbText")};}
-    else if(e.kind==Kind::Dimension){t+={tag(100,"AcDbDimension"),tag(2,block),tag(70,e.points.size()>3?161.:33.),tag(1,e.text),tag(3,"Standard")};
-        addPoint(t,10,e.points[2]);addPoint(t,11,e.points.size()>3?e.points[3]:(e.points[0]+e.points[1])/2);t.append(tag(100,"AcDbAlignedDimension"));addPoint(t,13,e.points[0]);addPoint(t,14,e.points[1]);
-        t+={tag(1001,"CADWB"),tag(1000,e.dimensionFormat==1?"panel-mm":"aligned")};
+    else if(e.kind==Kind::Dimension){
+        int dimensionType=std::clamp(e.dimensionType,0,5);
+        int typeBit=dimensionType==0?1:dimensionType==1||dimensionType==2?0:dimensionType==3?4:dimensionType==4?3:2;
+        int labelIndex=dimensionType==3||dimensionType==4?2:dimensionType==5?4:3;
+        bool labelOverride=e.points.size()>labelIndex;
+        int flags=32|typeBit|(labelOverride?128:0);
+        t+={tag(100,"AcDbDimension"),tag(2,block),tag(70,double(flags)),tag(1,e.text),tag(3,"Standard")};
+        if(dimensionType==3||dimensionType==4) {
+            addPoint(t,10,e.points.value(1));addPoint(t,11,e.points.value(2,e.points.value(1)));
+            t.append(tag(100,dimensionType==3?"AcDbRadialDimension":"AcDbDiametricDimension"));
+            addPoint(t,15,e.points.value(0));
+        } else if(dimensionType==5) {
+            addPoint(t,10,e.points.value(2));addPoint(t,11,e.points.value(4,e.points.value(3,e.points.value(2))));
+            t.append(tag(100,"AcDb2LineAngularDimension"));
+            addPoint(t,13,e.points.value(1));addPoint(t,14,e.points.value(2));addPoint(t,15,e.points.value(0));
+            if(e.points.size()>3)addPoint(t,16,e.points[3]);
+        } else {
+            addPoint(t,10,e.points.value(2));addPoint(t,11,e.points.value(3,(e.points.value(0)+e.points.value(1))/2));
+            t.append(tag(100,"AcDbAlignedDimension"));addPoint(t,13,e.points.value(0));addPoint(t,14,e.points.value(1));
+            if(dimensionType==1)t.append(tag(50,0.));
+            else if(dimensionType==2)t.append(tag(50,90.));
+        }
+        QString subtype=dimensionType==1?"horizontal":dimensionType==2?"vertical":dimensionType==3?"radius":dimensionType==4?"diameter":dimensionType==5?"angular":"aligned";
+        t+={tag(1001,"CADWB"),tag(1000,subtype)};
         t.append(tag(1040,e.height));
+        t.append(tag(1071,double(dimensionType)));
         if(e.dimensionFormat==1)t.append(tag(1070,double(e.dimensionPrecision)));
-        if(e.points.size()>3){addPoint(t,1010,e.points[3]);t.append(tag(1030,0.));}}
+        if(labelOverride){addPoint(t,1010,e.points[labelIndex]);t.append(tag(1030,0.));}
+    }
     return t;
 }
+int lineweightEnum(double hundredths);
 Tags fresh(const Entity& e,QString block={},bool legacy=false) {
     if(legacy) {
         if(e.kind==Kind::Ellipse||e.kind==Kind::Dimension)fail("旧版 DXF 不支持新增椭圆/标注，请在新文档中保存为新版 DXF。");
         Tags t{tag(0,(e.kind==Kind::Polyline||e.kind==Kind::Rectangle)?"POLYLINE":type(e.kind)),tag(8,e.layer)};
+        if(!e.lineType.isEmpty())t.append(tag(6,e.lineType));
         if(e.color.isValid()) {
             int best=7,distance=std::numeric_limits<int>::max();
             for(int i=1;i<=255;++i){auto c=aci(i);int dr=c.red()-e.color.red(),dg=c.green()-e.color.green(),db=c.blue()-e.color.blue();int delta=dr*dr+dg*dg+db*db;if(delta<distance){distance=delta;best=i;}}
@@ -556,6 +637,9 @@ Tags fresh(const Entity& e,QString block={},bool legacy=false) {
         return t;
     }
     Tags t{tag(0,type(e.kind)),tag(100,"AcDbEntity"),tag(8,e.layer)};
+    if(!e.lineType.isEmpty())t.append(tag(6,e.lineType));
+    if(e.lineTypeScale!=1)t.append(tag(48,e.lineTypeScale));
+    if(e.lineWeight>=0)t.append(tag(370,double(lineweightEnum(e.lineWeight*100))));
     if(e.color.isValid())t.append(tag(420,double(e.color.rgb()&0xffffff)));
     return t+geometry(e,block);
 }
@@ -596,6 +680,8 @@ Tags updated(const Record& r,const Entity& e) {
         Tags rebuilt;bool inserted=false;
         for(const auto& p:t){if(codes.contains(p.code)){if(!inserted){rebuilt+=replacement;inserted=true;}}else rebuilt.append(p);}
         t=rebuilt;
+    } else if(r.type=="SOLID"||r.type=="TRACE") {
+        point(10,e.points[0]);point(11,e.points[1]);point(13,e.points[2]);point(12,e.points[3]);
     } else {
         point(10,e.points[0]);
         if(e.kind==Kind::Line||e.kind==Kind::Ellipse)point(11,e.points[1]);
@@ -605,6 +691,12 @@ Tags updated(const Record& r,const Entity& e) {
         if(e.kind==Kind::Text){assign(1,tag(1,e.text).raw);assign(40,QByteArray::number(e.height,'g',16));assign(50,QByteArray::number(e.rotation,'g',16));}
     }
     assign(8,tag(8,e.layer).raw);
+    if(e.lineType.isEmpty())t.removeIf([](const Pair& p){return p.code==6;});
+    else assign(6,tag(6,e.lineType).raw);
+    if(e.lineTypeScale==1)t.removeIf([](const Pair& p){return p.code==48;});
+    else assign(48,tag(48,e.lineTypeScale).raw);
+    if(e.lineWeight<0)t.removeIf([](const Pair& p){return p.code==370;});
+    else assign(370,QByteArray::number(lineweightEnum(e.lineWeight*100)));
     t.removeIf([](const Pair& p){return p.code==420||p.code==62;});
     qsizetype commonEnd=1;for(qsizetype i=1;i<t.size();++i)if(t[i].code==100&&string(t[i].raw)!="AcDbEntity"){commonEnd=i;break;}
     t.insert(commonEnd,tag(62,256.));if(e.color.isValid())t.insert(commonEnd,tag(420,double(e.color.rgb()&0xffffff)));
@@ -624,7 +716,10 @@ int lineweightEnum(double hundredths) {
     for(int v:values){double delta=std::abs(hundredths-v);if(delta<distance){distance=delta;best=v;}}
     return best;
 }
-Tags newLayer(const Layer& l) {return {tag(0,"LAYER"),tag(100,"AcDbSymbolTableRecord"),tag(100,"AcDbLayerTableRecord"),tag(2,l.name),tag(70,l.locked?4.:0.),tag(62,l.visible?7.:-7.),tag(6,"CONTINUOUS"),tag(420,double(l.color.rgb()&0xffffff)),tag(370,double(lineweightEnum(l.lineweight*100)))};}
+Tags newLayer(const Layer& l) {
+    return {tag(0,"LAYER"),tag(100,"AcDbSymbolTableRecord"),tag(100,"AcDbLayerTableRecord"),tag(2,l.name),tag(70,l.locked?4.:0.),tag(62,l.visible?7.:-7.),tag(6,l.lineType.isEmpty()?"CONTINUOUS":l.lineType),
+        tag(420,double(l.color.rgb()&0xffffff)),tag(370,double(lineweightEnum(l.lineweight*100)))};
+}
 QByteArray encode(const Tags& t){QByteArray out;for(const auto& p:t){out+=QByteArray::number(p.code);out+='\n';out+=p.raw;out+='\n';}return out;}
 }
 QVector<Entity> DxfAdapter::panelSplineEdges(const Document& document,const QVector<Entity>& selected,double maxDeviationMm) {
@@ -715,7 +810,9 @@ Document DxfAdapter::parse(const QByteArray& bytes,const DxfReadOptions& options
         if(r.type=="SECTION"&&r.section=="ENTITIES")entitiesSection=true;
         if(r.type=="EOF")eof=true;
         if(r.section=="TABLES"&&r.type=="LAYER") {
-            Layer l;l.name=str(r.tags,2);l.color=color(r.tags,true);int flags=intNum(r.tags,70);l.visible=num(r.tags,62,7)>0&&!(flags&1);l.locked=flags&4;l.lineweight=std::max(0.05,lineweightEnum(num(r.tags,370,25))/100.);d.layers.insert(l.name,l);
+            Layer l;l.name=str(r.tags,2);l.color=color(r.tags,true);int flags=intNum(r.tags,70);l.visible=num(r.tags,62,7)>0&&!(flags&1);l.locked=flags&4;l.lineweight=std::max(0.05,lineweightEnum(num(r.tags,370,25))/100.);
+            l.lineType=str(r.tags,6,"CONTINUOUS");l.lineTypeScale=num(r.tags,48,1);if(!std::isfinite(l.lineTypeScale)||l.lineTypeScale<=0||l.lineTypeScale>1e6)l.lineTypeScale=1;
+            d.layers.insert(l.name,l);
         }
         if(r.section=="ENTITIES"&&r.type!="SECTION"&&r.type!="ENDSEC"&&!model(r))++paperEntities;
         if(model(r)&&r.type!="SECTION"&&r.type!="ENDSEC") {
@@ -751,12 +848,17 @@ Document DxfAdapter::parse(const QByteArray& bytes,const DxfReadOptions& options
                         }
                     }
                     for(qsizetype i=0;i<expanded.size();++i){auto& e=expanded[i];if(e.kind==Kind::SplinePreview)++splinePreviews;if(e.kind==Kind::Text&&e.readOnly)++textPreviews;e.readOnly|=!complete;e.sourceKey=r.key+"/"+QString::number(i);d.load(e);}
-                    if(!externalDimension)d.importedKeys.insert(r.key);
+                    if(!externalDimension){
+                        d.importedKeys.insert(r.key);
+                        if(num(r.tags,66)==0)d.sourceInserts.insert(r.key);
+                    }
                 } else skipped[r.type]++;
                 continue;
             }
             std::optional<Entity> e;try{e=convert(r,options,&attributesCache);}catch(const ReadBudgetExceeded&){throw;}catch(const std::runtime_error&){if(options.cancelled&&options.cancelled())throw;++badGeometry;continue;}
-            if(e){if(e->kind==Kind::SplinePreview)++splinePreviews;if(e->kind==Kind::Text&&e->readOnly)++textPreviews;if(r.type=="HATCH"&&e->kind==Kind::Polyline)++patternHatchPreviews;if(e->readOnly)e->sourceKey=r.key+"/preview";d.load(*e);
+            if(e){if(e->kind==Kind::SplinePreview)++splinePreviews;if(e->kind==Kind::Text&&e->readOnly)++textPreviews;if(r.type=="HATCH"&&e->kind==Kind::Polyline)++patternHatchPreviews;if(e->readOnly)e->sourceKey=r.key+"/preview";
+                if(r.type=="SOLID"||r.type=="TRACE")d.sourceSolids.insert(e->sourceKey);
+                d.load(*e);
                 if(!e->readOnly)d.importedKeys.insert(r.key);
             }else skipped[r.type]++;
         }
@@ -768,11 +870,11 @@ Document DxfAdapter::parse(const QByteArray& bytes,const DxfReadOptions& options
     d.sourceLayers=d.layers;
     for(auto it=skipped.begin();it!=skipped.end();++it)d.warnings.append(QString("%1 × %2 暂不显示/编辑，保存时保留源记录。").arg(it.key()).arg(it.value()));
     if(badGeometry)d.warnings.append(QString("已跳过 %1 个几何数据非法的对象；保存时保留源记录。").arg(badGeometry));
-    if(partialInserts)d.warnings.append(QString("%1 个块部分显示；为保护原始数据，这些块只读，保存时保留原始块引用。").arg(partialInserts));
-    if(splinePreviews)d.warnings.append(QString("SPLINE × %1 为近似只读预览，不参与捕捉、长度和工程间距计算；保存时保留原记录。").arg(splinePreviews));
-    if(patternHatchPreviews)d.warnings.append(QString("图案 HATCH × %1 仅显示闭合边界，不显示填充线；为只读预览，不参与拼版或工程检查，保存时保留原记录。").arg(patternHatchPreviews));
+    if(partialInserts)d.warnings.append(QString("%1 个块部分显示；编辑其中对象时会转为独立可编辑图元，保存时替换原块引用。").arg(partialInserts));
+    if(splinePreviews)d.warnings.append(QString("SPLINE × %1 为近似预览，不参与捕捉、长度和工程间距计算；编辑时会转为可编辑折线，保存时替换原记录。").arg(splinePreviews));
+    if(patternHatchPreviews)d.warnings.append(QString("图案 HATCH × %1 仅显示闭合边界，不显示填充线；不参与拼版或工程检查，编辑时会转为可编辑多段线，保存时替换原记录。").arg(patternHatchPreviews));
     if(complexOutlines)d.warnings.append(QString("%1 个复杂多段线或填充边界超出显示离散预算，可能仅显示外接范围或省略；PDF 和工程检查将拒绝超预算结果，请勿据此出图。").arg(complexOutlines));
-    if(textPreviews)d.warnings.append(QString("文字 × %1 为只读预览：支持 MTEXT 段落、栏宽自动换行及 TEXT 对齐；字体和复杂格式可能不同，保存时保留原记录。").arg(textPreviews));
+    if(textPreviews)d.warnings.append(QString("文字 × %1 为可编辑预览：支持 MTEXT 段落、栏宽自动换行及 TEXT 对齐；字体和复杂格式可能不同，未编辑时保存保留原记录。").arg(textPreviews));
     if(dimensionPreviews)d.warnings.append(QString("DIMENSION × %1 按原始图形块预览，尺寸线和箭头不可改几何，但选中任意部分可删除整条标注；其中 %2 个支持双击编辑单行文字 / 公差（<> 保留原实测值）。").arg(dimensionPreviews).arg(dimensionTextEditors));
     if(paperEntities)d.warnings.append(QString("布局/图纸空间 × %1 条记录未显示；当前画布仅显示模型空间，保存时保留源记录。").arg(paperEntities));
     if(d.units==0)d.warnings.append("文件未声明单位，按图形坐标单位显示。");
@@ -783,23 +885,54 @@ Document DxfAdapter::parse(const QByteArray& bytes,const DxfReadOptions& options
     d.markSaved();return d;
 }
 QByteArray DxfAdapter::serialize(const Document& d) {
+    QSet<QString> effectiveDeleted=d.deletedSources;
     QHash<QString,Entity> current;QVector<Entity> additions;QSet<QString> layerNames;
     for(const auto& e:d.entities){if(e.sourceKey.isEmpty())additions.append(e);else current.insert(e.sourceKey,e);}
     QHash<QString,Entity> dimensionEdits;
     QHash<QString,Entity> textEdits;
+    QHash<QString,Entity> solidEdits;
     for(auto it=d.baseline.cbegin();it!=d.baseline.cend();++it)if(it.value().readOnly) {
-        if(d.deletedSources.contains(it.key().section('/',0,0))) {
+        if(effectiveDeleted.contains(it.key().section('/',0,0))) {
             if(current.contains(it.key()))fail("已删除的源实例仍有残留预览对象。");
             continue;
         }
-        if(!current.contains(it.key()))fail("只读的 DXF 预览对象不能删除；原始记录已保留。");
+        if(!current.contains(it.key())) {
+            const auto root=it.key().section('/',0,0);bool remains=false;
+            for(const auto& e:d.entities)if(!e.sourceKey.isEmpty()&&e.sourceKey.section('/',0,0)==root){remains=true;break;}
+            if(!remains){effectiveDeleted.insert(root);continue;}
+            fail("只读的 DXF 预览对象不能删除；原始记录已保留。");
+        }
         auto e=current.value(it.key()),original=it.value();
         if(e==original)continue;
+        const auto root=it.key().section('/',0,0);
+        if(d.insertEdits.contains(root)&&d.sourceInserts.contains(root)){
+            // Translation is applied to the source INSERT. No displayed children
+            // are serialized as independent records.
+            auto expected=original;expected.translate(d.insertEdits.value(root).offset);
+            const auto actualPoints=e.points;
+            e.points=expected.points;
+            bool same=e==expected&&actualPoints.size()==expected.points.size();
+            for(qsizetype i=0;same&&i<actualPoints.size();++i)
+                same=geo::length(actualPoints[i],expected.points[i])<=1e-7;
+            if(!same)fail("块引用仅支持整体移动和复制，请先撤销对子对象的修改。");
+            continue;
+        }
+        if(d.sourceSolids.contains(it.key())){
+            auto geometry=e;geometry.points=original.points;
+            // Style changes and four-corner edits are representable in SOLID.
+            geometry.layer=original.layer;geometry.color=original.color;
+            geometry.lineType=original.lineType;geometry.lineWeight=original.lineWeight;geometry.lineTypeScale=original.lineTypeScale;
+            geometry.rotation=original.rotation;geometry.height=original.height;
+            if(geometry!=original||e.points.size()!=4||!saneGeometry(e,1e9))fail("SOLID 编辑后的几何无效。");
+            solidEdits.insert(root,e);
+            continue;
+        }
         auto geometry=e;geometry.text=original.text;geometry.dimensionTextOverride=original.dimensionTextOverride;geometry.height=original.height;geometry.points=original.points;
-        // Edited top-level read-only TEXT/MTEXT previews are rewritten in place on
-        // save (same record, new content) instead of being rejected or duplicated.
+        // Edited read-only TEXT/MTEXT previews are rewritten in place on save
+        // (top-level record or the owning block's text record) instead of being
+        // rejected or duplicated. Only text/height/position may differ.
         auto plainGeo=geometry;plainGeo.readOnly=original.readOnly;
-        if(it.key().endsWith("/preview")&&original.kind==Kind::Text&&e.kind==Kind::Text&&e.dimensionTextKey.isEmpty()&&!e.readOnly&&plainGeo==original
+        if((it.key().endsWith("/preview")||it.key().contains('/'))&&original.kind==Kind::Text&&e.kind==Kind::Text&&e.dimensionTextKey.isEmpty()&&!e.readOnly&&plainGeo==original
            &&e.points.size()==1&&e.height>0&&saneGeometry(e,1e9)&&!e.text.contains('\n')&&!e.text.contains('\r')){textEdits.insert(it.key(),e);continue;}
         if(original.dimensionTextKey.isEmpty()||geometry!=original||!singleLineDimensionText(e.dimensionTextOverride))
             fail("只读的 DXF 预览对象仅允许编辑受支持标注的文字、字高及位置；原始记录已保留。");
@@ -808,7 +941,7 @@ QByteArray DxfAdapter::serialize(const Document& d) {
         if(expected!=e.text)fail("标注文字与覆盖内容不一致。");
         dimensionEdits.insert(original.dimensionTextKey,e);
     }
-    for(const auto& e:additions)if(e.kind==Kind::Hatch||e.readOnly)fail("只读预览对象不能另存为新图元。");
+    for(const auto& e:additions)if(e.readOnly)fail("只读预览对象不能另存为新图元。");
     bool legacy=false;
     QByteArray skeleton="0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1024\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n0\n0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n";
     // Parse the source once and reuse the tag stream for both version detection
@@ -824,11 +957,13 @@ QByteArray DxfAdapter::serialize(const Document& d) {
     // DIMASSOC objects, otherwise independent CAD readers repair dangling owners.
     QSet<QString> removedHandles;
     for(const auto& r:recs)if(model(r)) {
-        bool deleted=d.deletedSources.contains(r.key);
+        bool deleted=effectiveDeleted.contains(r.key);
         if(d.importedKeys.contains(r.key)) {
             if(r.type=="INSERT") {
-                bool survives=false;for(const auto& e:current)if(e.sourceKey.section('/',0,0)==r.key){survives=true;break;}
-                deleted|=!survives;
+                if(!d.insertEdits.contains(r.key)){
+                    bool survives=false;for(const auto& e:current)if(e.sourceKey.section('/',0,0)==r.key){survives=true;break;}
+                    deleted|=!survives;
+                }
             } else deleted|=!current.contains(r.key);
         }
         if(deleted&&!str(r.tags,5).isEmpty())removedHandles.insert(str(r.tags,5));
@@ -881,15 +1016,46 @@ QByteArray DxfAdapter::serialize(const Document& d) {
         if(!labelWritten)fail("找不到可编辑标注文字。");
     }
     QHash<QString,Entity> textEditByRecord;
+    struct BlockTextEdit{QString originalText;double originalHeight=0;Entity edited;bool used=false;};
+    QHash<QString,QVector<BlockTextEdit>> blockTextEdits;
     for(auto it=textEdits.cbegin();it!=textEdits.cend();++it){
         const QString key=it.key();
-        if(key.endsWith("/preview"))textEditByRecord.insert(key.left(key.size()-8),it.value());
+        if(key.endsWith("/preview")){textEditByRecord.insert(key.left(key.size()-8),it.value());continue;}
+        const QString root=key.section('/',0,0);QString blockName;
+        for(const auto& r:recs)if(r.key==root&&(r.type=="INSERT"||r.type=="DIMENSION")){blockName=str(r.tags,2);break;}
+        if(blockName.isEmpty())fail("无法定位只读文字的所属块，原始记录已保留。");
+        const auto original=d.baseline.value(key);
+        blockTextEdits[blockName].append({original.text,original.height,it.value(),false});
     }
     auto add=[&](const Entity& e){if(e.kind==Kind::Dimension&&!legacy){QString name="*DCADWB"+QString::number(e.id)+"_"+QString::number(recs.size());
         while(blockNames.contains(name))name+="_";
         blockNames.insert(name);
         extraBlocks+=dimensionBlock(e,name,d.units);extraEntities+=fresh(e,name);}else extraEntities+=fresh(e,{},legacy);};
     for(const auto& e:additions)add(e);
+    auto translatedInsert=[](const Record& record,QPointF offset){
+        auto tags=record.tags;
+        const auto position=point(tags)+offset;
+        if(!geo::finite(position)||std::abs(position.x())>1e9||std::abs(position.y())>1e9)fail("块插入坐标超出范围。");
+        set(tags,10,tag(10,position.x()).raw);set(tags,20,tag(20,position.y()).raw);
+        return tags;
+    };
+    QHash<QString,const Record*> insertRecords;
+    for(const auto& r:recs)if(model(r)&&r.type=="INSERT"&&d.sourceInserts.contains(r.key))insertRecords.insert(r.key,&r);
+    auto editedRoots=d.insertEdits.keys();std::sort(editedRoots.begin(),editedRoots.end());
+    for(const auto& root:editedRoots)if(root.startsWith("copy:")){
+        const auto edit=d.insertEdits.value(root);
+        const auto* original=insertRecords.value(edit.source);
+        if(!original)fail("找不到复制块的源记录。");
+        auto tags=translatedInsert(*original,edit.offset);
+        // Keep the shared definition and INSERT settings, but never reuse an
+        // entity handle, reactors, or an owned extension dictionary.
+        bool applicationGroup=false;
+        tags.removeIf([&](const Pair& p){
+            if(p.code==102){applicationGroup=p.raw.trimmed()!="}";return true;}
+            return applicationGroup||p.code==5||p.code==360;
+        });
+        extraEntities+=tags;
+    }
     for(const auto& e:current)if(e.kind==Kind::Dimension&&e!=d.baseline.value(e.sourceKey))add(e);
     // Virtual block children share their root INSERT identity. Keep the original
     // reference verbatim until a child is edited/deleted, then emit that instance's
@@ -897,8 +1063,9 @@ QByteArray DxfAdapter::serialize(const Document& d) {
     QHash<QString,QVector<QString>> insertChildren;
     for(auto it=d.baseline.begin();it!=d.baseline.end();++it)if(it.key().contains('/'))insertChildren[it.key().section('/',0,0)].append(it.key());
     Tags out;QString table;bool sawBlocks=false,layerTable=false,blockRecordTable=false,unitsWritten=false;
+    QString currentBlock;
     for(auto r:recs) {
-        if(model(r)&&d.deletedSources.contains(r.key))continue;
+        if(model(r)&&effectiveDeleted.contains(r.key))continue;
         if(r.section=="OBJECTS"&&removedHandles.contains(str(r.tags,5)))continue;
         if(r.type=="TABLE")table=str(r.tags,2);
         if(r.type=="TABLE"&&table=="BLOCK_RECORD")blockRecordTable=true;
@@ -922,6 +1089,7 @@ QByteArray DxfAdapter::serialize(const Document& d) {
             }
             if(l.color!=original.color)set(r.tags,420,QByteArray::number(l.color.rgb()&0xffffff));
             if(l.lineweight!=original.lineweight)set(r.tags,370,QByteArray::number(lineweightEnum(l.lineweight*100)));
+            if(l.lineType!=original.lineType)set(r.tags,6,tag(6,l.lineType.isEmpty()?"CONTINUOUS":l.lineType).raw);
         }
         if(r.type=="TABLE"&&table=="LAYER")layerTable=true;
         if(r.type=="ENDTAB"&&table=="LAYER")for(const auto& l:d.layers)if(!layerNames.contains(l.name))out+=newLayer(l);
@@ -940,8 +1108,13 @@ QByteArray DxfAdapter::serialize(const Document& d) {
                 set(r.tags,70,tag(70,double(intNum(r.tags,70)|128)).raw);
             }
         }
+        if(model(r)&&solidEdits.contains(r.key))r.tags=updated(r,solidEdits.value(r.key));
         if(model(r)&&d.importedKeys.contains(r.key)) {
             if(r.type=="INSERT") {
+                if(d.insertEdits.contains(r.key)){
+                    r.tags=translatedInsert(r,d.insertEdits.value(r.key).offset);
+                    out+=r.tags;continue;
+                }
                 auto keys=insertChildren.value(r.key);bool changed=false;
                 for(const auto& key:keys)if(!current.contains(key)||current.value(key)!=d.baseline.value(key)){changed=true;break;}
                 if(changed){std::sort(keys.begin(),keys.end());for(const auto& key:keys)if(current.contains(key))add(current.value(key));continue;}
@@ -954,6 +1127,25 @@ QByteArray DxfAdapter::serialize(const Document& d) {
         if(r.section=="BLOCKS"&&r.type=="ENDSEC")out+=extraBlocks;
         if(r.section=="ENTITIES"&&r.type=="SECTION"&&!sawBlocks&&!extraBlocks.isEmpty()) {out+={tag(0,"SECTION"),tag(2,"BLOCKS")};out+=extraBlocks;out.append(tag(0,"ENDSEC"));sawBlocks=true;}
         if(r.section=="ENTITIES"&&r.type=="ENDSEC")out+=extraEntities;
+        if(r.section=="BLOCKS"){
+            if(r.type=="BLOCK")currentBlock=str(r.tags,2);
+            else if(r.type=="ENDBLK")currentBlock.clear();
+            else if((r.type=="TEXT"||r.type=="MTEXT")&&blockTextEdits.contains(currentBlock)){
+                QString plain;
+                if(r.type=="TEXT")plain=string(raw(r.tags,1));
+                else {QByteArray content;for(const auto& p:r.tags)if(p.code==3||p.code==1)content+=p.raw;plain=plainMtext(string(content));}
+                for(auto& be:blockTextEdits[currentBlock])if(!be.used&&be.originalText==plain){
+                    if(r.type=="MTEXT"){
+                        r.tags.removeIf([](const Pair&p){return p.code==1||p.code==3;});
+                        auto c=tag(1,QString("\\A1;")+be.edited.text);
+                        qsizetype at=r.tags.size();for(qsizetype i=0;i<r.tags.size();++i)if(r.tags[i].code==1001){at=i;break;}
+                        r.tags.insert(at,c);
+                    } else set(r.tags,1,tag(1,be.edited.text).raw);
+                    if(std::abs(be.edited.height-be.originalHeight)>1e-9)set(r.tags,40,tag(40,be.edited.height).raw);
+                    be.used=true;break;
+                }
+            }
+        }
         if(model(r)&&textEditByRecord.contains(r.key)){
             const auto e=textEditByRecord.value(r.key);const auto original=d.baseline.value(e.sourceKey);
             if(r.type=="MTEXT"){

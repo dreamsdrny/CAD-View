@@ -28,11 +28,19 @@ struct AutoSetOptions {
     double ribWidth=0;
     double left=5,right=5,bottom=5,top=5; // SET edge allowances
     bool allowMirror=true,allowRotate=true;
+    // Keep the envelope regular grid (rows x cols, uniform orientation) instead
+    // of refining into irregular interlocked nesting. Matches supplier panels
+    // that are plain rows/columns with rails and bridges.
+    bool regularOnly=false;
+    Options process;                    // Validated geometry and manufacturing settings, when enabled.
+    bool useProcess=false;
+    QSizeF referenceSet;                 // Optional exact SET size to compare independently.
     int maxCandidates=3;                // envelope SET candidates refined
     int maxChecks=200000,maxMilliseconds=60000;
 };
 struct AutoSetResult {
     Options options;                    // applicable SET options (regular or independent)
+    QSizeF panel;                       // the material (Panel/WPNL) size this result was computed for
     QSizeF setSize;
     int pcsPerSet=0,setsPerPanel=0,totalPcs=0;
     // The only utilization metric: SET count * SET area / Panel area, percent.
@@ -42,7 +50,28 @@ struct AutoSetResult {
     QString message;
     bool cancelled=false,truncated=false;
 };
+struct PanelSetFit {
+    qint64 count=0;
+    double utilization=0;
+    qint64 rows=0,columns=0;
+    int rotation=0; // SET rotation on Panel, in degrees.
+};
+// Pick the better of two whole-SET grid orientations in the given work area.
+PanelSetFit fitSetGrid(QSizeF work,QSizeF set,double gapX,double gapY);
+PanelSetFit panelSetFit(QSizeF panel,double gift,double margin,double gap,QSizeF set);
 AutoSetResult autoSetFromPanel(const Entity& source,const AutoSetOptions& options,
                                const std::function<bool()>& cancelled={},
                                const std::function<void(int,int)>& progress={});
+// Run autoSetFromPanel for every candidate material (Panel/WPNL) size with a
+// sliced search budget, then rank by TOTAL PCS output (setsPerPanel * pcsPerSet).
+// The first result is the best material; the rest form the comparison list.
+struct MultiPanelSetResult {
+    QVector<AutoSetResult> results;     // ranked by totalPcs desc, then utilization desc
+    bool cancelled=false,truncated=false;
+    QString message;
+};
+MultiPanelSetResult autoSetAcrossPanels(const Entity& source,const AutoSetOptions& base,
+                                        const QVector<QSizeF>& panels,
+                                        const std::function<bool()>& cancelled={},
+                                        const std::function<void(int,int)>& progress={});
 }

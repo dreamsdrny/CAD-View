@@ -8,6 +8,7 @@
 #include "core/Editing.h"
 #include "core/TextLayout.h"
 #include "core/DimensionLayout.h"
+#include "core/Styles.h"
 #include "io/DwgAdapter.h"
 #include "io/DrawingFormat.h"
 #include "io/FileSafety.h"
@@ -46,6 +47,8 @@
 #include <QTimer>
 #include <QProgressDialog>
 #include <QPdfWriter>
+#include <QPageSize>
+#include <QPageLayout>
 #include <QPainter>
 #include <QSaveFile>
 #include <QDialog>
@@ -159,7 +162,7 @@ void MainWindow::buildUi() {
     redo_=action("恢复",[this]{canvas()->setTool(Tool::Select);if(canvas()->document->redo()){results_->clear();canvas()->synchronize();refresh();}},"Ctrl+Y");edit->addActions({undo_,redo_});
     edit->addAction(action("全选可见对象",[this]{QSet<EntityId> ids;for(const auto& e:canvas()->document->entities)if(canvas()->document->layers.value(e.layer).visible)ids.insert(e.id);canvas()->selectIds(ids);},"Ctrl+A"));
     auto* erase=action("删除选中",[this]{canvas()->deleteSelection();},"Delete");erase->setObjectName("deleteSelectionAction");edit->addAction(erase);
-    for(auto op:QStringList{"旋转","阵列","偏移","修剪","延伸","分解","合并"})edit->addAction(action(op,[this,op]{editSelected(op);}));
+    for(auto op:QStringList{"旋转","缩放","阵列","偏移","圆角","倒角","修剪","延伸","分解","合并"})edit->addAction(action(op,[this,op]{editSelected(op);}));
     edit->addAction(action("编辑 / 批量属性",[this]{editProperties();}));
     editTextAction_=action("编辑文字 / 标注",[this]{editText();},"Ctrl+E");editTextAction_->setObjectName("editTextAction");
     editTextAction_->setToolTip("选择文字或尺寸标注后点击编辑；也可在画布上直接双击文字（Ctrl+E）");edit->addAction(editTextAction_);
@@ -191,6 +194,7 @@ void MainWindow::buildUi() {
     auto mode=[&](QString name,QString shortcut,bool CadCanvas::*member){auto* a=new QAction(name,this);a->setCheckable(true);a->setShortcut(QKeySequence(shortcut));connect(a,&QAction::triggered,this,[this,member](bool v){canvas()->*member=v;
         if(member==&CadCanvas::ortho&&v){canvas()->polar=false;polar_->setChecked(false);}if(member==&CadCanvas::polar&&v){canvas()->ortho=false;ortho_->setChecked(false);}canvas()->update();});view->addAction(a);return a;};
     snap_=mode("对象捕捉","F3",&CadCanvas::snap);ortho_=mode("正交","F8",&CadCanvas::ortho);polar_=mode("45° 极轴","F10",&CadCanvas::polar);grid_=mode("网格","F7",&CadCanvas::grid);
+    mode("栅格捕捉","F9",&CadCanvas::gridSnap);
     auto* engineering=menuBar()->addMenu("工程分析");for(auto op:QStringList{"板框","孔径","间距","焊盘","工艺边","重复"})engineering->addAction(action(op,[this,op]{runAnalysis(op);}));
     auto* panelAction=action("拼版",[this]{panelize();});panelAction->setObjectName("panelizationAction");engineering->addAction(panelAction);
     engineering->addAction(action("清理重复对象",[this]{editSelected("清理");}));
@@ -199,11 +203,15 @@ void MainWindow::buildUi() {
     auto* brandIcon=new QLabel;brandIcon->setObjectName("brandIcon");brandIcon->setPixmap(branding::AppBrand::icon().pixmap(28,28));brandIcon->setToolTip("Qiao");toolbar->addWidget(brandIcon);
     auto* brand=new QLabel(branding::AppBrand::name()+" · "+branding::AppBrand::iconLabel());brand->setObjectName("brand");toolbar->addWidget(brand);toolbar->addActions({newAction,open,save,undo_,redo_,fit,snap_,ortho_,polar_,grid_});
     addToolBarBreak();auto* drawing=addToolBar("绘图与测量");drawing->setObjectName("drawingToolbar");drawing->setMovable(false);auto* group=new QActionGroup(this);
-    for(auto t:{Tool::Select,Tool::Line,Tool::Polyline,Tool::Rectangle,Tool::Circle,Tool::Arc,Tool::Ellipse,Tool::Text,Tool::Move,Tool::Copy,Tool::Mirror,Tool::Distance,Tool::Gap,Tool::Angle,Tool::Dimension}) {
+    for(auto t:{Tool::Select,Tool::Line,Tool::Polyline,Tool::Rectangle,Tool::Circle,Tool::Arc,Tool::Ellipse,Tool::Text,Tool::Move,Tool::Copy,Tool::Mirror,Tool::Distance,Tool::Gap,Tool::Angle,Tool::Dimension,Tool::DimensionLinear,Tool::DimensionRadius,Tool::DimensionDiameter,Tool::DimensionAngular}) {
         auto* a=action(CadCanvas::toolName(t),[this,t]{canvas()->setTool(t);canvas()->setFocus();});a->setCheckable(true);group->addAction(a);tools_.insert(t,a);drawing->addAction(a);
         if(t>=Tool::Line&&t<=Tool::Text)draw->addAction(a);
-        if(t>=Tool::Distance)measure->addAction(a);
+        const bool annotation=t==Tool::DimensionLinear||t==Tool::DimensionRadius||t==Tool::DimensionDiameter||t==Tool::DimensionAngular;
+        if(annotation)draw->addAction(a);
+        else if(t>=Tool::Distance)measure->addAction(a);
     }
+    auto* dimH=action("水平标注 (DIMH)",[this]{canvas()->setTool(Tool::DimensionLinear);canvas()->setLinearDimMode(1);canvas()->setFocus();});drawing->addAction(dimH);draw->addAction(dimH);
+    auto* dimV=action("垂直标注 (DIMV)",[this]{canvas()->setTool(Tool::DimensionLinear);canvas()->setLinearDimMode(2);canvas()->setFocus();});drawing->addAction(dimV);draw->addAction(dimV);
     drawing->addSeparator();drawing->addAction(editTextAction_);
     drawing->addAction(erase);
     drawing->addAction(panelAction);
@@ -218,7 +226,7 @@ void MainWindow::buildUi() {
         if(selected.size()==1&&canvas()->document->textEditable(selected.first().id)&&(key=="文字"||key=="标注文字"||key=="标注文字覆盖"))editText();else editProperties();
     });auto* propertiesDock=dock("对象属性",propsWidget,Qt::RightDockWidgetArea);propertiesDock->setMinimumWidth(240);
     auto* layerWidget=new QWidget;auto* layerLayout=new QVBoxLayout(layerWidget);layerLayout->addWidget(new QLabel("当前绘图图层"));currentLayer_=new QComboBox;layerLayout->addWidget(currentLayer_);
-    layers_=new QTableWidget(0,5);layers_->setHorizontalHeaderLabels({"图层","可见","锁定","颜色","线宽"});layers_->verticalHeader()->hide();layers_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);for(int i=1;i<5;++i)layers_->setColumnWidth(i,45);layers_->setEditTriggers(QAbstractItemView::NoEditTriggers);layerLayout->addWidget(layers_);
+    layers_=new QTableWidget(0,6);layers_->setHorizontalHeaderLabels({"图层","可见","锁定","颜色","线宽","线型"});layers_->verticalHeader()->hide();layers_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);for(int i=1;i<5;++i)layers_->setColumnWidth(i,45);layers_->setColumnWidth(5,80);layers_->setEditTriggers(QAbstractItemView::NoEditTriggers);layerLayout->addWidget(layers_);
     auto* buttons=new QHBoxLayout;for(auto name:QStringList{"新增","删除"}){auto* b=new QPushButton(name);buttons->addWidget(b);connect(b,&QPushButton::clicked,this,[this,name]{name=="新增"?addLayer():deleteLayer();});}layerLayout->addLayout(buttons);auto* layersDock=dock("图层管理",layerWidget,Qt::RightDockWidgetArea);tabifyDockWidget(layersDock,propertiesDock);layersDock->raise();
     connect(currentLayer_,&QComboBox::currentTextChanged,this,[this](QString name){if(!refreshing_&&canvas()&&canvas()->document->layers.contains(name))canvas()->document->currentLayer=name;});
     connect(layers_,&QTableWidget::itemChanged,this,[this](QTableWidgetItem* item){if(!refreshing_)changeLayer(item->row(),item->column());});
@@ -267,7 +275,7 @@ void MainWindow::addDocument(Document document,QString recoveredFrom) {
             if(auto* propertiesDock=findChild<QDockWidget*>("对象属性"))propertiesDock->raise();
     });connect(c,&CadCanvas::message,this,&MainWindow::log);
     connect(c,&CadCanvas::textEditRequested,this,&MainWindow::editText);
-    connect(c,&CadCanvas::coordinates,this,[this,c](QPointF p){if(c==canvas()){QPointF r=p-c->coordinateOrigin();coordinate_->setText("X "+c->document->dualLength(r.x())+" · Y "+c->document->dualLength(r.y()));}});
+    connect(c,&CadCanvas::coordinates,this,[this,c](QPointF p){if(c==canvas()){coordinate_->setText("X "+c->document->dualLength(p.x())+" · Y "+c->document->dualLength(p.y())+(c->coordinateOrigin().isNull()?QString():QString(" · 相对原点 (%1, %2)").arg(value(p.x()-c->coordinateOrigin().x())).arg(value(p.y()-c->coordinateOrigin().y()))));}});
     connect(c,&CadCanvas::toolChanged,this,[this]{if(!canvas())return;for(auto it=tools_.begin();it!=tools_.end();++it)it.value()->setChecked(it.key()==canvas()->tool());measurePanel_->setLive("—");
         auto tool=canvas()->tool();if(tool==Tool::Distance||tool==Tool::Gap||tool==Tool::Horizontal||tool==Tool::Vertical||tool==Tool::Continuous||tool==Tool::Angle||tool==Tool::Coordinate)
             if(auto* dock=findChild<QDockWidget*>("标注测量")){dock->show();dock->raise();}
@@ -285,7 +293,7 @@ void MainWindow::refreshProperties() {
     editTextAction_->setEnabled(canEdit);textEditButton_->setEnabled(canEdit);
     if(canEdit)textEditHint_->setText("当前文字："+text::display(entities.first().text)+"\n双击可修改内容 / 字高 / 位置；选中文字后拖动可移动，Ctrl+Z 撤销。%%P / ± 表示正负公差。");
     else if(entities.size()==1&&(entities.first().kind==Kind::Text||entities.first().kind==Kind::Dimension))
-        textEditHint_->setText("此文字所在图层已锁定，或复杂只读文字尚不支持编辑。");
+        textEditHint_->setText("此文字所在图层已锁定，或当前对象不支持文字编辑。");
     else textEditHint_->setText("双击画布上的文字 / 标注即可编辑，也可先选中再点击下方按钮。");
 }
 void MainWindow::refresh() {
@@ -302,7 +310,7 @@ void MainWindow::refresh() {
     QString scope=scope_->currentText();scope_->clear();scope_->addItem("全部可见图层");currentLayer_->clear();layers_->setRowCount(d.layers.size());int row=0;
     for(const auto& l:d.layers){scope_->addItem(l.name);currentLayer_->addItem(l.name);layers_->setItem(row,0,new QTableWidgetItem(l.name));
         for(int col:{1,2}){auto* item=new QTableWidgetItem;item->setFlags(Qt::ItemIsEnabled|Qt::ItemIsSelectable|Qt::ItemIsUserCheckable);item->setCheckState((col==1?l.visible:l.locked)?Qt::Checked:Qt::Unchecked);layers_->setItem(row,col,item);}
-        auto* color=new QTableWidgetItem("●");color->setForeground(l.color);layers_->setItem(row,3,color);layers_->setItem(row,4,new QTableWidgetItem(value(l.lineweight,2)));++row;}
+        auto* color=new QTableWidgetItem("●");color->setForeground(l.color);layers_->setItem(row,3,color);layers_->setItem(row,4,new QTableWidgetItem(value(l.lineweight,2)));layers_->setItem(row,5,new QTableWidgetItem(l.lineType.isEmpty()?"CONTINUOUS":l.lineType));++row;}
     currentLayer_->setCurrentText(d.currentLayer);scope_->setCurrentText(d.layers.contains(scope)?scope:"全部可见图层");refreshing_=false;refreshProperties();
     measurePanel_->setUnitNote(d.units==0?"图纸未声明单位：mm / mil 换算按 1 图形单位 = 1 mm。":QString());
 }
@@ -439,7 +447,7 @@ void MainWindow::saveFile(bool saveAs,std::function<void(bool)> completion) {
             // deep comparison catches direct public-field writes (developer API contract:
             // content may change outside commit(); see backgroundSaveDetectsDirectModelChange).
             bool unchanged=current.revision()==savedRevision;
-            if(unchanged)unchanged=current.entities==snapshot.entities&&current.layers==snapshot.layers&&current.units==snapshot.units&&current.deletedSources==snapshot.deletedSources&&current.sourceDxf==snapshot.sourceDxf&&current.sourceLayers==snapshot.sourceLayers&&current.baseline==snapshot.baseline&&current.importedKeys==snapshot.importedKeys;
+            if(unchanged)unchanged=current.entities==snapshot.entities&&current.layers==snapshot.layers&&current.units==snapshot.units&&current.deletedSources==snapshot.deletedSources&&current.sourceDxf==snapshot.sourceDxf&&current.sourceLayers==snapshot.sourceLayers&&current.baseline==snapshot.baseline&&current.importedKeys==snapshot.importedKeys&&current.insertEdits==snapshot.insertEdits;
             if(unchanged){guarded->document->markSaved();recovery_->cleanSavedDocuments();}
             refresh();log("已保存："+path);}if(completion)completion(ok);watcher->deleteLater();});
     watcher->setFuture(QtConcurrent::run([snapshot,path,converter,expectedSourceHash]{SaveResult r;try{auto check=[&]{if(!expectedSourceHash.isEmpty()&&fileHash(path)!=expectedSourceHash)throw std::runtime_error("磁盘文件在保存期间发生变化，请另存为新文件。");};check();io::DwgAdapter::save(snapshot,path,converter,check);r.fileHash=fileHash(path);if(r.fileHash.isEmpty()){r.writtenButUnverified=true;r.error="文件已写入，但无法读取保存后的校验值；文档保持未保存，请核对后另存。";}}catch(const std::exception& e){r.error=exceptionText(e);}return r;}));
@@ -470,6 +478,7 @@ void MainWindow::changeLayer(int row,int col) {
     else if(col==2)l.locked=layers_->item(row,col)->checkState()==Qt::Checked;
     else if(col==3){auto color=QColorDialog::getColor(l.color,this,"图层颜色");if(!color.isValid())return;l.color=color;}
     else if(col==4){bool ok=false;auto width=QInputDialog::getDouble(this,"线宽","线宽 (mm)",l.lineweight,0.05,2.11,2,&ok);if(!ok)return;l.lineweight=width;}
+    else if(col==5){bool ok=false;auto names=style::lineTypeNames();names.removeAll("BYLAYER");auto current=names.indexOf(l.lineType.isEmpty()?"CONTINUOUS":l.lineType);if(current<0)current=1;auto chosen=QInputDialog::getItem(this,"图层线型","线型",names,current,false,&ok);if(!ok)return;l.lineType=chosen;}
     canvas()->document->changeLayers("图层修改",next);canvas()->synchronize();results_->clear();refresh();
 }
 void MainWindow::addLayer(){bool ok=false;auto name=QInputDialog::getText(this,"新增图层","名称",QLineEdit::Normal,{},&ok).trimmed();if(!ok)return;
@@ -479,22 +488,58 @@ void MainWindow::deleteLayer(){int row=layers_->currentRow();if(row<0)return;aut
     for(const auto& e:canvas()->document->entities)if(e.layer==name){error("图层仍含对象，请先移走或删除对象。");return;}
     if(io::DxfAdapter::sourceLayerInUse(*canvas()->document,name)){error("源文件块、布局或未支持对象仍引用此图层。");return;}
     auto next=canvas()->document->layers;next.remove(name);canvas()->document->changeLayers("删除图层",next);refresh();}
-void MainWindow::exportPdf(){auto path=QFileDialog::getSaveFileName(this,"导出 PDF",canvas()->document->title+".pdf","PDF (*.pdf)");if(path.isEmpty())return;if(!path.endsWith(".pdf",Qt::CaseInsensitive))path+=".pdf";
+void MainWindow::exportPdf(){
+    auto* c=canvas();
+    QDialog dialog(this);dialog.setWindowTitle("导出工程 PDF");QFormLayout form(&dialog);
+    auto* page=new QComboBox;page->addItem("A4",int(QPageSize::A4));page->addItem("A3",int(QPageSize::A3));page->addItem("A2",int(QPageSize::A2));page->addItem("Letter",int(QPageSize::Letter));page->addItem("Legal",int(QPageSize::Legal));form.addRow("纸张",page);
+    auto* orientation=new QComboBox;orientation->addItem("纵向",int(QPageLayout::Portrait));orientation->addItem("横向",int(QPageLayout::Landscape));form.addRow("方向",orientation);
+    auto* scale=new QComboBox;scale->addItems({"适合页面","1:1","1:2","1:5","2:1","5:1","自定义"});form.addRow("比例（纸面 : 图纸）",scale);
+    auto* custom=number(1,0.000001,1e6);custom->setSuffix(" mm / 图纸单位");custom->setEnabled(false);form.addRow("自定义比例",custom);
+    auto* margin=number(10,0,100);margin->setSuffix(" mm");form.addRow("页边距",margin);
+    auto* color=new QCheckBox("彩色打印（取消则黑白）");color->setChecked(true);form.addRow(color);
+    auto* lineWeight=new QCheckBox("按图层 / 对象线宽打印");lineWeight->setChecked(true);form.addRow(lineWeight);
+    auto* hint=new QLabel("1:1 表示图纸单位按声明单位换算到纸面毫米；未声明单位时按 1 图形单位 = 1 mm。\n适合页面会自动缩放到页边距内；线宽为真实毫米宽度。");hint->setWordWrap(true);form.addRow(hint);
+    connect(scale,&QComboBox::currentIndexChanged,&dialog,[=](int index){custom->setEnabled(index==6);});
+    if(!dialogButtons(dialog,form))return;
+
+    auto path=QFileDialog::getSaveFileName(this,"导出 PDF",c->document->title+".pdf","PDF (*.pdf)");if(path.isEmpty())return;if(!path.endsWith(".pdf",Qt::CaseInsensitive))path+=".pdf";
     try{for(int i=0;i<tabs_->count();++i){auto* open=qobject_cast<CadCanvas*>(tabs_->widget(i));if(!open)continue;io::protectSources(*open->document,path);if(io::sameFile(open->document->path,path))throw std::runtime_error("禁止将 PDF 覆盖已打开的源图纸。");}}catch(const std::exception& e){error(exceptionText(e));return;}
     QSaveFile file(path);file.setDirectWriteFallback(false);if(!file.open(QIODevice::WriteOnly)){error("无法创建 PDF："+file.errorString());return;}
     QStringList renderWarnings;
     try {
-        QPdfWriter writer(&file);writer.setPageSize(QPageSize(QPageSize::A4));writer.setResolution(300);QPainter painter(&writer);
+        QPdfWriter writer(&file);
+        writer.setPageSize(QPageSize(QPageSize::PageSizeId(page->currentData().toInt())));
+        writer.setPageOrientation(QPageLayout::Orientation(orientation->currentData().toInt()));
+        writer.setResolution(300);
+        QPainter painter(&writer);
         if(!painter.isActive()){file.cancelWriting();error("无法创建 PDF。");return;}
-        canvas()->renderDocument(painter,QRectF(0,0,writer.width(),writer.height()),false,&renderWarnings);painter.end();
+        const double pixelsPerMm=writer.resolution()/25.4;
+        QRectF target(0,0,writer.width(),writer.height());
+        const double marginPixels=margin->value()*pixelsPerMm;
+        target.adjust(marginPixels,marginPixels,-marginPixels,-marginPixels);
+        if(target.width()<=1||target.height()<=1){file.cancelWriting();error("页边距过大，页面没有可打印区域。");return;}
+        CadCanvas::RenderOptions options;
+        options.monochrome=!color->isChecked();
+        options.color=true;
+        options.useLineWeight=lineWeight->isChecked();
+        options.pixelsPerMm=pixelsPerMm;
+        options.center=c->document->bounds().center();
+        options.fit=scale->currentIndex()==0;
+        double mmPerUnit=c->document->mmPerUnit();
+        if(!std::isfinite(mmPerUnit)||mmPerUnit<=0)mmPerUnit=1;
+        static const double ratios[]={1,1,0.5,0.2,2,5};
+        options.paperMmPerUnit=options.fit?1:(scale->currentIndex()==6?custom->value():ratios[scale->currentIndex()]*mmPerUnit);
+        c->renderDocument(painter,target,options,&renderWarnings);painter.end();
+        for(const auto& warning:renderWarnings)log(warning);
+        if(options.fit)log("已导出 PDF：适合页面，线宽"+QString(lineWeight->isChecked()?"按实际毫米":"恒定") + "，路径："+path);
+        else log(QString("已导出 PDF：比例 %1，线宽%2，路径：%3").arg(scale->currentText(),lineWeight->isChecked()?"按实际毫米":"恒定",path));
     }catch(const std::exception& e){file.cancelWriting();error(exceptionText(e));return;}
-    if(!file.commit()){error("PDF 原子保存失败："+file.errorString());return;}
-    for(const auto& warning:renderWarnings)log(warning);
-    log("已导出 PDF（适合页面，非指定工程比例）："+path);}
+    if(!file.commit())error("PDF 原子保存失败："+file.errorString());
+}
 void MainWindow::panelize() {
     auto* c=canvas();
     if(jobsByCanvas_.value(c)>0){log("当前文档有后台任务，请稍后拼版。");return;}
-    if(c->document->units==0&&QMessageBox::question(this,"确认未声明的图纸单位","该图纸未声明单位。拼版将按 1 图形单位 = 1 mm 计算；请先核对原图。确认按毫米继续？\n选择“否”可先在文件菜单设置单位。",QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
+    if(c->document->units==0&&QMessageBox::question(this,"确认未声明的图纸单位","该图纸未声明单位。打开拼版后，请在“原图外轮廓选择 → 原图坐标单位”核对或选择实际单位。初始预览暂按毫米显示。\n继续打开拼版？",QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
     PanelizationDialog dialog(*c->document,c->selection,settings_.value("converter").toString(),this);
     dialog.setWindowState(dialog.windowState()|Qt::WindowMaximized);
     dialog.onDrawing=[this](Document d){addDocument(std::move(d));canvas()->fitDrawing();canvas()->setFocus();log("材料排布图已在新标签打开；不自动保存，请 Ctrl+S。");};
@@ -505,20 +550,44 @@ void MainWindow::editProperties() {
     if(selected.size()==1&&!selected[0].dimensionTextKey.isEmpty()){editText();return;}
     auto before=canvas()->document->selected(canvas()->selection,true);if(before.isEmpty()){log("请先选择可编辑对象。");return;}
     QDialog dialog(this);dialog.setWindowTitle("对象 / 批量属性");QFormLayout form(&dialog);auto* layer=new QComboBox;layer->addItem("保持原图层");for(const auto& l:canvas()->document->layers)if(l.visible&&!l.locked)layer->addItem(l.name);form.addRow("图层",layer);
-    auto* color=new QComboBox;color->addItems({"保持原颜色","随图层","自定义"});form.addRow("颜色",color);QVector<QPair<QDoubleSpinBox*,QDoubleSpinBox*>> points;QDoubleSpinBox *radius=nullptr,*height=nullptr;QLineEdit* text=nullptr;
+    auto* color=new QComboBox;color->addItems({"保持原颜色","随图层","自定义"});form.addRow("颜色",color);
+    auto* lineType=new QComboBox;lineType->addItem("保持原线型");lineType->addItem("随图层");for(const auto& name:style::lineTypeNames())if(name!="BYLAYER")lineType->addItem(name);form.addRow("线型",lineType);
+    auto* lineWeight=new QComboBox;lineWeight->addItem("保持原线宽");lineWeight->addItem("随图层");
+    for(double mm:{0.05,0.09,0.13,0.15,0.18,0.20,0.25,0.30,0.35,0.40,0.50,0.60,0.70,0.80,1.00,1.20,1.40,1.58,2.00})lineWeight->addItem(value(mm,2)+" mm",mm);
+    form.addRow("线宽",lineWeight);
+    QVector<QPair<QDoubleSpinBox*,QDoubleSpinBox*>> points;QDoubleSpinBox *radius=nullptr,*height=nullptr,*lineTypeScale=nullptr,*textRotation=nullptr,*textWidth=nullptr;QLineEdit* text=nullptr;QComboBox *textH=nullptr,*textV=nullptr;
     auto original=before[0];if(before.size()==1){if(original.kind!=Kind::Ellipse)for(qsizetype i=0;i<original.points.size();++i){auto* x=number(original.points[i].x());auto* y=number(original.points[i].y());points.append(qMakePair(x,y));form.addRow(QString("点 %1 X").arg(i+1),x);form.addRow(QString("点 %1 Y").arg(i+1),y);}
         if(original.kind==Kind::Circle||original.kind==Kind::Arc){radius=number(original.radius,0.000001);form.addRow("半径",radius);}
         if(original.kind==Kind::Text||original.kind==Kind::Dimension){text=new QLineEdit(original.text);form.addRow("文字 / 标注 <> = 实测值",text);}
-        if(original.kind==Kind::Text||original.kind==Kind::Dimension){height=number(original.height>geo::epsilon?original.height:2,0.000001);form.addRow(original.kind==Kind::Text?"文字高度":"标注字高",height);}}
+        if(original.kind==Kind::Text||original.kind==Kind::Dimension){height=number(original.height>geo::epsilon?original.height:2,0.000001);form.addRow(original.kind==Kind::Text?"文字高度":"标注字高",height);}
+        if(original.kind==Kind::Text){
+            textRotation=number(original.rotation);form.addRow("文字旋转角 (°)",textRotation);
+            textWidth=number(original.textWidthFactor,0.000001,100);form.addRow("文字宽度因子",textWidth);
+            textH=new QComboBox;textH->addItems({"左对齐","居中","右对齐"});textH->setCurrentIndex(std::clamp(original.textHorizontal,0,2));form.addRow("水平对齐",textH);
+            textV=new QComboBox;textV->addItems({"基线","底部","居中","顶部"});textV->setCurrentIndex(std::clamp(original.textVertical,0,3));form.addRow("垂直对齐",textV);
+        }
+        lineTypeScale=number(original.lineTypeScale,0.000001,1e6);form.addRow("线型比例",lineTypeScale);
+        if(original.lineType.isEmpty())lineType->setCurrentIndex(1);
+        else {int index=lineType->findText(original.lineType,Qt::MatchFixedString);if(index>0)lineType->setCurrentIndex(index);}
+        if(original.lineWeight<0)lineWeight->setCurrentIndex(1);
+        else {int index=lineWeight->findData(original.lineWeight);if(index>0)lineWeight->setCurrentIndex(index);}
+    }
     if(!dialogButtons(dialog,form))return;
     QColor chosen;if(color->currentIndex()==2){chosen=QColorDialog::getColor(Qt::white,this,"对象颜色");if(!chosen.isValid())return;}
     auto after=before;if(after.size()==1){for(qsizetype i=0;i<points.size();++i)after[0].points[i]={points[i].first->value(),points[i].second->value()};
         if(radius)after[0].radius=radius->value();
         if(text)after[0].text=text->text();
         if(height)after[0].height=height->value();
+        if(lineTypeScale)after[0].lineTypeScale=lineTypeScale->value();
+        if(textRotation)after[0].rotation=textRotation->value();
+        if(textWidth)after[0].textWidthFactor=textWidth->value();
+        if(textH)after[0].textHorizontal=textH->currentIndex();
+        if(textV)after[0].textVertical=textV->currentIndex();
         if(after[0].kind==Kind::Line&&geo::length(after[0].points[0],after[0].points[1])<geo::epsilon){error("不能生成零长度直线。");return;}
         if(after[0].kind==Kind::Rectangle&&after[0].points!=original.points)after[0].kind=Kind::Polyline;}
-    for(auto& e:after){if(layer->currentIndex()>0)e.layer=layer->currentText();if(color->currentIndex()==1)e.color={};else if(chosen.isValid())e.color=chosen;}
+    for(auto& e:after){if(layer->currentIndex()>0)e.layer=layer->currentText();if(color->currentIndex()==1)e.color={};else if(chosen.isValid())e.color=chosen;
+        if(lineType->currentIndex()==1)e.lineType.clear();else if(lineType->currentIndex()>1)e.lineType=lineType->currentText();
+        if(lineWeight->currentIndex()==1)e.lineWeight=-1;else if(lineWeight->currentIndex()>1)e.lineWeight=lineWeight->currentData().toDouble();}
     canvas()->document->commit("修改属性",before,after);canvas()->synchronize();results_->clear();refresh();
 }
 void MainWindow::editText() {
@@ -567,7 +636,7 @@ static QString startupTutorialHtml() {
     "<li><b>F3</b> 对象捕捉、<b>F8</b> 正交、<b>F10</b> 极轴、<b>F7</b> 网格。</li></ul>"
     "<h3>测量与标注（mm / mil 双单位）</h3><ul>"
     "<li><b>对象间距</b>（命令 <b>GAP</b> / <b>MEASURE</b>）：依次单击两个对象。直线按中心到中心、圆 / 弧按边到边，线宽自动计入；结果同时显示 mm 与 mil，并在图纸上生成一条标注。</li>"
-    "<li>标注字高随间距自适应（小间距用小字）；选中标注后在属性里可改“标注字高”。</li>"
+    "<li>标注：<b>DIM</b> 对齐、<b>DIMLINEAR</b> 水平/垂直、<b>DIMRADIUS</b> 半径、<b>DIMDIAMETER</b> 直径、<b>DIMANGULAR</b> 角度；双击标注文字可修改内容和公差。</li>"
     "<li><b>DI</b> 距离、<b>ID</b> 坐标；左侧“标注测量”面板实时显示并记录，单击记录可定位对象。</li>"
     "<li>状态栏坐标为 mm / mil 双单位；视图 → <b>设置坐标原点</b> 以当前光标为原点，<b>重置坐标原点</b> 回到 (0,0)。</li></ul>"
     "<h3>图层与工程分析</h3><ul>"
@@ -578,7 +647,7 @@ static QString startupTutorialHtml() {
     "<li>原生读写 ASCII DXF；DWG 可直接读取（保存 DWG 需 ODA）；可导出 PDF。</li>"
     "<li>每 60 秒后台生成恢复快照，不覆盖原图；异常退出后从“文件 → 恢复未保存图纸”恢复副本，并另存为。快照不替代手动保存。</li>"
     "<li><b>Ctrl+Z</b> 撤销、<b>Ctrl+Y</b> 恢复、<b>Delete</b> 删除未锁定对象。</li>"
-    "<li>编辑命令：OFFSET 偏移、ROTATE 旋转、ARRAY 阵列、TRIM 修剪、EXTEND 延伸、EXPLODE 分解、JOIN 合并。</li></ul>"
+    "<li>编辑命令：OFFSET 偏移、ROTATE 旋转、SCALE 缩放、FILLET 圆角、CHAMFER 倒角、ARRAY 阵列、TRIM 修剪、EXTEND 延伸、EXPLODE 分解、JOIN 合并。</li></ul>"
     "<p style='color:#555;'>完整说明见“帮助 → 关于”与 docs/USER_GUIDE.md。点击“开始使用”进入绘图界面。</p>");
 }
 void MainWindow::showStartupTutorial(bool startup) {
@@ -665,15 +734,31 @@ void MainWindow::editSelected(QString op) {
     auto before=canvas()->document->selected(canvas()->selection,true);if(before.isEmpty()&&op!="清理"){log("请先选择可编辑对象。");return;}
     try {QVector<Entity> after;bool replace=true,ok=false;
         if(op=="旋转"){QDialog dialog(this);dialog.setWindowTitle(op);QFormLayout form(&dialog);QVector<QPointF> extrema;for(const auto& e:before){auto b=e.bounds();extrema+={b.topLeft(),b.bottomRight()};}auto center=geo::bounds(extrema).center();auto* x=number(center.x());auto* y=number(center.y());auto* degrees=number(90);form.addRow("中心 X",x);form.addRow("中心 Y",y);form.addRow("角度 (°，逆时针)",degrees);if(!dialogButtons(dialog,form))return;after=before;for(auto& e:after)e.rotate({x->value(),y->value()},degrees->value());}
-        else if(op=="偏移"){double amount=QInputDialog::getDouble(this,op,"正值：圆/凸闭合轮廓外扩，直线向左",1,-1e6,1e6,4,&ok);if(!ok)return;for(const auto& e:before)after.append(edit::offset(e,amount));replace=false;}
+        else if(op=="偏移"){double amount=QInputDialog::getDouble(this,op,"正值：圆/闭合轮廓外扩，直线向左",1,-1e6,1e6,4,&ok);if(!ok)return;for(const auto& e:before)after.append(edit::offset(e,amount));replace=false;}
+        else if(op=="缩放"){QDialog dialog(this);dialog.setWindowTitle(op);QFormLayout form(&dialog);QVector<QPointF> extrema;for(const auto& e:before){auto b=e.bounds();extrema+={b.topLeft(),b.bottomRight()};}auto center=geo::bounds(extrema).center();auto* x=number(center.x());auto* y=number(center.y());auto* factor=number(2,0.000001,1e12);form.addRow("中心 X",x);form.addRow("中心 Y",y);form.addRow("比例（>1 放大）",factor);if(!dialogButtons(dialog,form))return;after=before;for(auto& e:after)e=edit::scale(e,{x->value(),y->value()},factor->value());}
+        else if(op=="圆角"){if(before.size()!=2)throw std::runtime_error("圆角需要选择两条直线。");double radius=QInputDialog::getDouble(this,op,"圆角半径",1,0.000001,1e6,6,&ok);if(!ok)return;auto result=edit::fillet(before[0],before[1],radius);after={result.first,result.second,result.arc};}
+        else if(op=="倒角"){if(before.size()!=2)throw std::runtime_error("倒角需要选择两条直线。");QDialog dialog(this);dialog.setWindowTitle(op);QFormLayout form(&dialog);auto* first=number(1,0.000001,1e6);auto* second=number(1,0.000001,1e6);form.addRow("第一条直线倒角距离",first);form.addRow("第二条直线倒角距离",second);if(!dialogButtons(dialog,form))return;auto result=edit::chamfer(before[0],before[1],first->value(),second->value());after={result.first,result.second,result.connector};}
         else if(op=="分解"){for(const auto& e:before)after+=edit::explode(e);}
         else if(op=="合并")after={edit::join(before)};
-        else if(op=="修剪"||op=="延伸"){if(before.size()!=2)throw std::runtime_error("请选择两条直线。");for(const auto& e:before)if(e.kind!=Kind::Line||e.points.size()!=2)throw std::runtime_error("修剪/延伸需要两条有效直线。");QStringList labels;for(const auto& e:before)labels.append(QString("%1: %2,%3 → %4,%5").arg(e.id).arg(value(e.points[0].x()),value(e.points[0].y()),value(e.points[1].x()),value(e.points[1].y())));
-            auto target=QInputDialog::getItem(this,op,"要修改的直线（另一条作为边界）",labels,0,false,&ok);if(!ok)return;int i=labels.indexOf(target);auto endpoint=QInputDialog::getItem(this,op,"修改端点",{"起点","终点"},1,false,&ok);if(!ok)return;after={edit::trimExtend(before[i],before[1-i],endpoint=="起点"?0:1,op=="延伸")};before={before[i]};}
+        else if(op=="修剪"||op=="延伸"){
+            if(before.size()!=2)throw std::runtime_error("请选择一条目标直线和一个边界（直线/圆/圆弧/多段线）。");
+            auto isLine=[](const Entity& e){return e.kind==Kind::Line&&e.points.size()==2;};
+            if(!isLine(before[0])&&!isLine(before[1]))throw std::runtime_error("修剪/延伸需要至少一条有效直线目标。");
+            int i=0;
+            if(isLine(before[0])&&isLine(before[1])){
+                QStringList labels;for(const auto& e:before)labels.append(QString("%1: %2,%3 → %4,%5").arg(e.id).arg(value(e.points[0].x()),value(e.points[0].y()),value(e.points[1].x()),value(e.points[1].y())));
+                auto target=QInputDialog::getItem(this,op,"要修改的直线（另一条作为边界）",labels,0,false,&ok);if(!ok)return;i=labels.indexOf(target);
+            } else i=isLine(before[0])?0:1;
+            const auto& boundary=before[1-i];
+            if(boundary.kind!=Kind::Line&&boundary.kind!=Kind::Circle&&boundary.kind!=Kind::Arc&&boundary.kind!=Kind::Polyline&&boundary.kind!=Kind::Rectangle)
+                throw std::runtime_error("边界支持直线、圆、圆弧或多段线。");
+            auto endpoint=QInputDialog::getItem(this,op,"修改端点",{"起点","终点"},1,false,&ok);if(!ok)return;
+            after={edit::trimExtend(before[i],boundary,endpoint=="起点"?0:1,op=="延伸")};before={before[i]};
+        }
         else if(op=="阵列"){int rows=QInputDialog::getInt(this,op,"行数（含原对象）",2,1,100,1,&ok);if(!ok)return;int columns=QInputDialog::getInt(this,op,"列数（含原对象）",2,1,100,1,&ok);if(!ok)return;
             double dx=QInputDialog::getDouble(this,op,"列距 ΔX",10,-1e6,1e6,4,&ok);if(!ok)return;double dy=QInputDialog::getDouble(this,op,"行距 ΔY",10,-1e6,1e6,4,&ok);if(!ok)return;
             if(rows*columns*before.size()>10000)throw std::runtime_error("单次阵列最多 10000 个对象。");
-            for(int i=0;i<rows;++i)for(int j=0;j<columns;++j)if(i||j)for(const auto& e:before){auto copy=edit::clone(e);copy.translate({j*dx,i*dy});after.append(copy);}
+            for(int i=0;i<rows;++i)for(int j=0;j<columns;++j)if(i||j)for(const auto& e:before){auto copy=edit::clone(e);copy.readOnly=false;copy.translate({j*dx,i*dy});after.append(copy);}
             replace=false;}
         else if(op=="清理"){auto findings=engineering::duplicates(scopeEntities());QSet<EntityId> remove;for(const auto& f:findings){QList<EntityId> ids=f.ids.values();std::sort(ids.begin(),ids.end());for(qsizetype i=1;i<ids.size();++i)if(canvas()->document->editable(ids[i]))remove.insert(ids[i]);}before=canvas()->document->selected(remove,true);if(before.isEmpty()){log("没有可清理的重复对象。");return;}
             QStringList candidates;for(const auto& e:before)candidates.append(QString("ID %1 · %2 · 图层 %3").arg(e.id).arg(e.typeName(),e.layer));
@@ -749,14 +834,16 @@ void MainWindow::executeCommand(QString text) {
     if(cmd=="PANEL"||cmd=="PANELARRAY"){panelize();return;}
     if(cmd=="FPCPLAN"||cmd=="MATERIAL"){panelize();return;}
     if(cmd=="DDEDIT"||cmd=="TEXTEDIT"||cmd=="DIMEDIT"){editText();return;}
-    QMap<QString,Tool> aliases{{"L",Tool::Line},{"LINE",Tool::Line},{"PL",Tool::Polyline},{"PLINE",Tool::Polyline},{"REC",Tool::Rectangle},{"RECT",Tool::Rectangle},{"RECTANG",Tool::Rectangle},{"C",Tool::Circle},{"CIRCLE",Tool::Circle},{"ARC",Tool::Arc},{"ELLIPSE",Tool::Ellipse},{"TEXT",Tool::Text},{"M",Tool::Move},{"MOVE",Tool::Move},{"CO",Tool::Copy},{"COPY",Tool::Copy},{"MI",Tool::Mirror},{"MIRROR",Tool::Mirror},{"DI",Tool::Distance},{"DIST",Tool::Distance},{"GAP",Tool::Gap},{"MEASURE",Tool::Gap},{"PTGAP",Tool::PointGap},{"POINTGAP",Tool::PointGap},{"RAD",Tool::Radius},{"RADIUS",Tool::Radius},{"ANG2",Tool::LineAngle},{"LINEANGLE",Tool::LineAngle},{"ANGLE",Tool::Angle},{"ID",Tool::Coordinate},{"DIM",Tool::Dimension},{"DIMALIGNED",Tool::Dimension},{"SELECT",Tool::Select}};
+    QMap<QString,Tool> aliases{{"L",Tool::Line},{"LINE",Tool::Line},{"PL",Tool::Polyline},{"PLINE",Tool::Polyline},{"REC",Tool::Rectangle},{"RECT",Tool::Rectangle},{"RECTANG",Tool::Rectangle},{"C",Tool::Circle},{"CIRCLE",Tool::Circle},{"ARC",Tool::Arc},{"ELLIPSE",Tool::Ellipse},{"TEXT",Tool::Text},{"M",Tool::Move},{"MOVE",Tool::Move},{"CO",Tool::Copy},{"COPY",Tool::Copy},{"MI",Tool::Mirror},{"MIRROR",Tool::Mirror},{"DI",Tool::Distance},{"DIST",Tool::Distance},{"GAP",Tool::Gap},{"MEASURE",Tool::Gap},{"PTGAP",Tool::PointGap},{"POINTGAP",Tool::PointGap},{"RAD",Tool::Radius},{"RADIUS",Tool::Radius},{"ANG2",Tool::LineAngle},{"LINEANGLE",Tool::LineAngle},{"ANGLE",Tool::Angle},{"ID",Tool::Coordinate},{"DIM",Tool::Dimension},{"DIMALIGNED",Tool::Dimension},{"DIMLINEAR",Tool::DimensionLinear},{"DIMRADIUS",Tool::DimensionRadius},{"DIMDIA",Tool::DimensionDiameter},{"DIMDIAMETER",Tool::DimensionDiameter},{"DIMANGULAR",Tool::DimensionAngular},{"SELECT",Tool::Select}};
     if(cmd=="ZP"||cmd=="VIEWPREV"){canvas()->zoomPrevious();return;}
     if(cmd=="ZS"||cmd=="ZOOMS"){canvas()->zoomToSelection();return;}
     if(cmd=="LOUPE"){canvas()->setLoupe(!canvas()->loupeActive());log(canvas()->loupeActive()?"放大镜已开启（3×）；移动鼠标查看局部，再次输入 LOUPE 关闭。":"放大镜已关闭。");return;}
+    if(cmd=="DIMV"||cmd=="DIMVERTICAL"){canvas()->setTool(Tool::DimensionLinear);canvas()->setLinearDimMode(2);canvas()->setFocus();return;}
+    if(cmd=="DIMH"||cmd=="DIMHORIZONTAL"){canvas()->setTool(Tool::DimensionLinear);canvas()->setLinearDimMode(1);canvas()->setFocus();return;}
     if(cmd=="C"&&canvas()->tool()==Tool::Polyline){canvas()->finish(true);return;}if(aliases.contains(cmd)){canvas()->setTool(aliases[cmd]);return;}
     if(cmd=="UNDO"||cmd=="U"){undo_->trigger();return;}if(cmd=="REDO"){redo_->trigger();return;}if(cmd=="ERASE"||cmd=="E"){canvas()->deleteSelection();return;}
     if(cmd=="ZOOM"||cmd=="Z"||cmd=="EXTENTS"){canvas()->fitDrawing();return;}
-    QMap<QString,QString> edits{{"OFFSET","偏移"},{"O","偏移"},{"ROTATE","旋转"},{"RO","旋转"},{"ARRAY","阵列"},{"TRIM","修剪"},{"TR","修剪"},{"EXTEND","延伸"},{"EX","延伸"},{"EXPLODE","分解"},{"X","分解"},{"JOIN","合并"},{"J","合并"}};
+    QMap<QString,QString> edits{{"OFFSET","偏移"},{"O","偏移"},{"ROTATE","旋转"},{"RO","旋转"},{"SCALE","缩放"},{"SC","缩放"},{"FILLET","圆角"},{"F","圆角"},{"CHAMFER","倒角"},{"CHA","倒角"},{"ARRAY","阵列"},{"TRIM","修剪"},{"TR","修剪"},{"EXTEND","延伸"},{"EX","延伸"},{"EXPLODE","分解"},{"X","分解"},{"JOIN","合并"},{"J","合并"}};
     if(edits.contains(cmd)){editSelected(edits[cmd]);return;}if(cmd=="AREA"){for(const auto& e:canvas()->document->selected(canvas()->selection)){if(e.kind==Kind::SplinePreview||e.kind==Kind::Hatch){log("只读预览填充或样条不支持面积/长度测量。");continue;}log("面积 "+value(e.area())+" · 周长/长度 "+value(e.length()));}return;}
     if(canvas()->tool()==Tool::Select||canvas()->tool()==Tool::Zoom){log("请先输入绘图或测量命令。");return;}
     auto base=canvas()->inputPoints().isEmpty()?QPointF{}:canvas()->inputPoints().last();

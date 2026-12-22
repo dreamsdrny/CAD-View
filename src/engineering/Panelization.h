@@ -149,7 +149,11 @@ OptimizeResult autoPairPanel(const Entity& source,const Options& options,
 // Optional bounded shape deviation is an explicit user choice, not a guarantee
 // that the reference and source represent the same manufacturing revision.
 Options referenceLayout(const Entity& source,const Options& current,const Document& reference,double maxShapeDeviation=0);
+// Per-group dimension line offset overrides (mm). 0 = automatic placement.
+// Used by the interactive preview to let the user drag the PCS / ARRAY / SET
+// dimension lines without changing the measured geometry.
+struct DimensionOffsets { double pcs=0,array=0,set=0; };
 // Fresh, millimetre document: source DXF annotations/unsupported records are never copied.
 // Optional outer offset is a visual reference only, never a manufacturing path.
-Document drawing(const Result& result,const Options& options,bool fused=false,bool dimensions=true,bool reference=false,double visualOffset=0,bool artwork=false);
+Document drawing(const Result& result,const Options& options,bool fused=false,bool dimensions=true,bool reference=false,double visualOffset=0,bool artwork=false,const DimensionOffsets& dimOffsets={});
 }

@@ -357,7 +357,26 @@ QVector<Entity> detect(const QVector<Entity>& input,double tolerance,double stit
         }
     };
     for(int start=0;start<nodes.size()&&visits<=250000;++start)if(!adjacent[start].isEmpty()){inPath.insert(start);walk(start,start);inPath.clear();}
-    for(const auto& loop:cycles)try{validate(loop,tolerance);candidates.append(loop);}catch(const std::exception& err){rejected(err);}
+    for(const auto& loop:cycles)try{validate(loop,tolerance);candidates.append(loop);}catch(const std::exception& err){
+        // Modified drawings often carry the old and new outline on top of each
+        // other, so the raw cycle self-intersects on coincident/overlapping
+        // edges. A winding-fill simplification merges those overlaps into one
+        // clean boundary; keep it only when it preserves the cycle's area.
+        bool recovered=false;
+        try{
+            auto path=region(loop,tolerance);path.setFillRule(Qt::WindingFill);
+            auto merged=boundaries(path.simplified(),tolerance);
+            auto lb=contour::bounds(loop);
+            for(auto& b:merged){
+                auto bb=contour::bounds(b);
+                if(std::abs(lb.left()-bb.left())<=tolerance*4&&std::abs(lb.right()-bb.right())<=tolerance*4
+                   &&std::abs(lb.top()-bb.top())<=tolerance*4&&std::abs(lb.bottom()-bb.bottom())<=tolerance*4){
+                    b.sourceAttributes="panel-auto-approx";candidates.append(b);recovered=true;
+                }
+            }
+        }catch(const std::exception&){}
+        if(!recovered)rejected(err);
+    }
     QSet<int> walked;QPainterPath discovered;
     for(int seed=0;seed<half.size();++seed)if(active[seed]&&!walked.contains(seed)) {
         Entity loop;loop.kind=Kind::Polyline;loop.closed=true;int h=seed;QSet<int> local;bool closed=false;
@@ -371,7 +390,22 @@ QVector<Entity> detect(const QVector<Entity>& input,double tolerance,double stit
         // Normalize such paths as regions instead of rejecting the whole outline.
         auto path=region(loop,tolerance).simplified();
         if(!path.isEmpty())discovered=discovered.isEmpty()?path:discovered.united(path);
-        try {validate(loop,tolerance);if(loop.area()>tolerance*tolerance*100)candidates.append(loop);}catch(const std::exception& err){rejected(err);}
+        try {validate(loop,tolerance);if(loop.area()>tolerance*tolerance*100)candidates.append(loop);}catch(const std::exception& err){
+            bool recovered=false;
+            try{
+                auto path=region(loop,tolerance);path.setFillRule(Qt::WindingFill);
+                auto merged=boundaries(path.simplified(),tolerance);
+                auto lb=contour::bounds(loop);
+                for(auto& b:merged){
+                    auto bb=contour::bounds(b);
+                    if(std::abs(lb.left()-bb.left())<=tolerance*4&&std::abs(lb.right()-bb.right())<=tolerance*4
+                       &&std::abs(lb.top()-bb.top())<=tolerance*4&&std::abs(lb.bottom()-bb.bottom())<=tolerance*4){
+                        b.sourceAttributes="panel-auto-approx";candidates.append(b);recovered=true;
+                    }
+                }
+            }catch(const std::exception&){}
+            if(!recovered)rejected(err);
+        }
     }
     if(!discovered.isEmpty()) {
         try{auto merged=boundaries(discovered,tolerance);for(auto& e:merged){e.sourceAttributes="panel-auto-approx";candidates.append(e);}}catch(const std::exception& err){rejected(err);}

@@ -5,11 +5,13 @@
 #include "engineering/Panelization.h"
 #include "engineering/PanelAutoSet.h"
 #include "engineering/PanelSizeEstimate.h"
+#include "engineering/PanelArrayAnalysis.h"
 #include "engineering/FpcMaterialPlanner.h"
 #include "io/DxfAdapter.h"
 #include <QtTest>
 #include <QFile>
 #include <QTemporaryDir>
+#include <algorithm>
 #include <limits>
 
 using namespace cad;
@@ -199,6 +201,62 @@ private slots:
             double expectW=r.options.rotation==90?cols*10+(cols-1)*gap+10:cols*20+(cols-1)*gap+10;
             QVERIFY(std::abs(r.setSize.width()-expectW)<1e-6);
         }
+    }
+    void actual844ContourClosureSweep() {
+        const auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_844");
+        if(path.isEmpty())QSKIP("Set CAD_TEST_PANEL_SOURCE_844");
+        const auto d=io::DxfAdapter::read(path);
+        QVector<Entity> input;for(const auto& e:d.entities)input.append(e);
+        const double scale=d.mmPerUnit();
+        // Mirror the dialog: convert top-level splines to bounded-error polylines first.
+        try{auto edges=io::DxfAdapter::panelSplineEdges(d,input,0.0005);
+            input.erase(std::remove_if(input.begin(),input.end(),[](const Entity& e){return e.kind==Kind::SplinePreview;}),input.end());
+            input+=edges;
+        }catch(const std::exception& e){qInfo()<<"spline conv ERR"<<e.what();}
+        for(double stitchMm:{0.,0.5,5.,10.,20.,50.}){
+            contour::Repair repair;
+            try{
+                auto c=contour::detect(input,0.001/scale,stitchMm/scale,&repair);
+                double area=0;QRectF box;
+                for(const auto& e:c){if(e.area()>area){area=e.area();box=contour::bounds(e);}}
+                qInfo()<<"stitch mm"<<stitchMm<<"candidates"<<c.size()<<"largest mm"<<box.width()*scale<<"x"<<box.height()*scale<<"stitches"<<repair.stitches.size()<<"rejected"<<repair.rejected;
+                for(const auto& r:repair.rejectionReasons)qInfo().noquote()<<"   reject:"<<r;
+            }catch(const std::exception& e){qInfo()<<"stitch mm"<<stitchMm<<"ERR"<<e.what();}
+        }
+        contour::Repair rep;
+        try{auto c=contour::assemble(input,0.001/scale,0,&rep);}catch(const std::exception& e){qInfo()<<"assemble exact ERR:"<<e.what();}
+    }
+    void autoSetRegularOnlyKeepsUniformGrid() {
+        Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};
+        AutoSetOptions o;o.panel=QSizeF(200,150);o.maxCandidates=2;o.maxChecks=20000;o.maxMilliseconds=8000;o.allowMirror=false;
+        o.regularOnly=true;
+        auto r=autoSetFromPanel(e,o);
+        QCOMPARE(r.totalPcs,88);
+        QVERIFY(!r.options.independent);
+        QVERIFY(r.options.rows>0&&r.options.columns>0);
+        QVERIFY(r.message.contains("规则阵列"));
+    }
+    void multiMaterialAutoRanksByTotalPcsAndKeepsPanelSize() {
+        Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};
+        AutoSetOptions o;o.maxCandidates=2;o.maxChecks=12000;o.maxMilliseconds=6000;o.allowMirror=false;
+        o.minimumGap=1;o.panelMargin=5;o.panelGap=2;o.left=o.right=o.bottom=o.top=3;
+        QVector<QSizeF> panels{QSizeF(200,150),QSizeF(467.36,619.76),QSizeF(30,30)};
+        auto r=autoSetAcrossPanels(e,o,panels);
+        QVERIFY(!r.cancelled);QCOMPARE(r.results.size(),3);
+        for(int i=1;i<r.results.size();++i)QVERIFY(r.results[i-1].totalPcs>=r.results[i].totalPcs);
+        // The largest effective sheet wins on total PCS; the tiny one fits nothing.
+        QCOMPARE(r.results.first().panel,QSizeF(467.36,619.76));
+        QVERIFY(r.results.first().totalPcs>0);
+        QCOMPARE(r.results.last().totalPcs,0);
+        QVERIFY(r.message.contains("总 PCS 优先"));
+        // Each result keeps its own material size and a verified SET layout.
+        for(const auto& a:r.results){
+            if(a.totalPcs<=0)continue;
+            QVERIFY(a.setSize.width()>0&&a.setSize.height()>0);
+            QCOMPARE(a.pcsPerSet*a.setsPerPanel,a.totalPcs);
+            auto checked=generate(e,a.options,true);QCOMPARE(checked.pcs.size(),a.pcsPerSet);
+        }
+        QVector<QSizeF> none;auto empty=autoSetAcrossPanels(e,o,none);QVERIFY(empty.results.isEmpty());
     }
     void actual847EighteenStaggeredPieces() {
         auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_847");if(path.isEmpty())QSKIP("real 847 input required");
@@ -1117,6 +1175,58 @@ private slots:
         QVERIFY2(std::abs(after[0]-6)<1e-9&&std::abs(after[1]-8)<1e-9,qPrintable(QString("mirrored %1 %2").arg(after[0]).arg(after[1])));
         // Every placement repeats it, so the 2 x 2 case has four copies.
         QCOMPARE(r.artwork.size(),4*o.sourceArtwork.size());
+    }
+
+    void detectExistingPanelisedArrayAndFitFixedArray() {
+        Document d;d.units=4;
+        auto addRect=[&](double x,double y,double w,double h){Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{x,y},{x+w,y},{x+w,y+h},{x,y+h}};d.load(e);};
+        // 6 x 6 repeated PCS with a rectangular outer frame.
+        for(int r=0;r<6;++r)for(int c=0;c<6;++c)addRect(c*12.,r*7.,10.,5.);
+        auto addLine=[&](double x1,double y1,double x2,double y2){Entity e;e.kind=Kind::Line;e.points={{x1,y1},{x2,y2}};d.load(e);};
+        // Outer Array frame: x -5..75 (80 mm), y -5..45 (50 mm).
+        addLine(-5,-5,75,-5);addLine(-5,45,75,45);addLine(-5,-5,-5,45);addLine(75,-5,75,45);
+        // Short dimension tick outside must not enlarge the measured Array.
+        addLine(-5.5,45,-5.5,45.5);
+        Entity label;label.kind=Kind::Text;label.layer="DIM";label.readOnly=true;label.text="80.00";d.load(label);
+        Entity label2=label;label2.text="50.00";d.load(label2);d.markSaved();
+        auto info=detectExistingArray(d,1.0);
+        QVERIFY2(info.found,qPrintable(info.message));
+        QCOMPARE(info.pcsCount,36);QCOMPARE(info.rows,6);QCOMPARE(info.columns,6);
+        QVERIFY2(std::abs(info.measuredSize.width()-80.)<1e-6&&std::abs(info.measuredSize.height()-50.)<1e-6,
+                 qPrintable(QString("%1 x %2").arg(info.measuredSize.width()).arg(info.measuredSize.height())));
+        QVERIFY(std::abs(info.arraySize.width()-80.)<1e-6&&std::abs(info.arraySize.height()-50.)<1e-6);
+        QVERIFY(info.message.contains("36 PCS"));
+        AutoArrayOptions o;o.giftPerAxis=0;o.panelGapX=2;o.panelGapY=2;o.panelLeft=o.panelRight=o.panelBottom=o.panelTop=10;
+        QVector<PanelSize> panels{{"测试200x150",200,150},{"测试小",60,40}};
+        auto fits=fixedArrayPanelFits(info.arraySize,info.pcsCount,panels,o);
+        QCOMPARE(fits.size(),2);
+        QCOMPARE(fits[0].panel.name,QString("测试200x150"));
+        QCOMPARE(fits[0].arrays,4);QCOMPARE(fits[0].totalPcs,144);
+        QVERIFY(std::abs(fits[0].arrayUtilization-100.*4*80*50/(200*150))<1e-6);
+        QCOMPARE(fits[1].arrays,0);QCOMPARE(fits[1].totalPcs,0);
+        // Gift allowance shrinks the effective Panel used by both packing and utilization.
+        AutoArrayOptions gifted=o;gifted.giftPerAxis=10.668;
+        auto gf=fixedArrayPanelFits(info.arraySize,info.pcsCount,{{"gift",200,150}},gifted);
+        QVERIFY(std::abs(gf[0].effective.width()-189.332)<1e-6);
+        QVERIFY(gf[0].arrays>=1);
+        QVERIFY_EXCEPTION_THROWN(fixedArrayPanelFits({0,50},36,panels,o),std::runtime_error);
+        QVERIFY_EXCEPTION_THROWN(fixedArrayPanelFits({80,50},0,panels,o),std::runtime_error);
+        // A single PCS drawing is not misreported as an existing Array.
+        Document single;Entity edge;edge.kind=Kind::Line;
+        edge.points={{0,0},{10,0}};single.load(edge);edge.points={{10,0},{10,5}};single.load(edge);
+        edge.points={{10,5},{0,5}};single.load(edge);edge.points={{0,5},{0,0}};single.load(edge);
+        auto none=detectExistingArray(single,1.0);QVERIFY(!none.found);QVERIFY(none.message.contains("单 PCS"));
+    }
+    void actualExistingArray4039WhenPresent() {
+        const QString path=qEnvironmentVariable("CAD_TEST_PANEL_4039");
+        if(path.isEmpty())QSKIP("Set CAD_TEST_PANEL_4039 to check the tdt-4039-20 suggested Array DXF.");
+        QFile f(path);QVERIFY(f.open(QIODevice::ReadOnly));
+        auto d=io::DxfAdapter::parse(f.readAll());
+        auto info=detectExistingArray(d,d.mmPerUnit());
+        QVERIFY2(info.found,qPrintable(info.message));
+        QCOMPARE(info.pcsCount,36);QCOMPARE(info.rows,6);QCOMPARE(info.columns,6);
+        QVERIFY(std::abs(info.arraySize.width()-276.12)<0.02);
+        QVERIFY(std::abs(info.arraySize.height()-219.0)<0.02);
     }
 };
 QTEST_GUILESS_MAIN(PanelizationTests)

@@ -3,6 +3,8 @@
 #include "core/Measure.h"
 #include "core/ContourOperations.h"
 #include "core/SpatialIndex.h"
+#include "core/Styles.h"
+#include "core/DimensionLayout.h"
 #include "io/DxfAdapter.h"
 #include "io/DwgAdapter.h"
 #include "io/DrawingFormat.h"
@@ -203,6 +205,155 @@ private slots:
         Entity arc;arc.kind=Kind::Arc;arc.points={{0,0}};arc.radius=5;arc.start=15;arc.sweep=90;
         arc.rotate({0,0},-7210);QVERIFY(std::abs(arc.start-5)<1e-8);
     }
+    void scalingFilletChamferAndConcaveOffset() {
+        Entity rectangle;rectangle.kind=Kind::Rectangle;rectangle.closed=true;rectangle.points={{0,0},{10,0},{10,6},{0,6}};
+        auto scaled=edit::scale(rectangle,{0,0},2);
+        QVERIFY(std::abs(scaled.area()-240.)<1e-9);
+        QCOMPARE(scaled.points[2],QPointF(20,12));
+        Entity text;text.kind=Kind::Text;text.points={{1,2}};text.text="A";text.height=2.5;
+        QCOMPARE(edit::scale(text,{0,0},0.5).height,1.25);
+        QVERIFY_EXCEPTION_THROWN(edit::scale(rectangle,{0,0},0),std::runtime_error);
+
+        Entity horizontal;horizontal.points={{0,0},{10,0}};
+        Entity vertical;vertical.points={{0,0},{0,10}};
+        auto fillet=edit::fillet(horizontal,vertical,2);
+        QCOMPARE(fillet.arc.kind,Kind::Arc);
+        QVERIFY(std::abs(fillet.arc.radius-2)<1e-9);
+        QCOMPARE(fillet.arc.points[0],QPointF(2,2));
+        QCOMPARE(fillet.first.points[0],QPointF(2,0));
+        QCOMPARE(fillet.first.points[1],QPointF(10,0));
+        QCOMPARE(fillet.second.points[0],QPointF(0,2));
+        QVERIFY(std::abs(std::abs(fillet.arc.sweep)-90)<1e-9);
+        QVERIFY_EXCEPTION_THROWN(edit::fillet(horizontal,vertical,20),std::runtime_error);
+
+        auto chamfer=edit::chamfer(horizontal,vertical,2,2);
+        QCOMPARE(chamfer.first.points[0],QPointF(2,0));
+        QCOMPARE(chamfer.second.points[0],QPointF(0,2));
+        QVERIFY(std::abs(chamfer.connector.length()-std::sqrt(8.))<1e-9);
+
+        Entity concave;concave.kind=Kind::Polyline;concave.closed=true;
+        concave.points={{0,0},{10,0},{10,4},{4,4},{4,10},{0,10}};
+        auto outward=edit::offset(concave,1);
+        QCOMPARE(outward.points.size(),concave.points.size());
+        QVERIFY(outward.area()>concave.area());
+        auto inward=edit::offset(concave,-1);
+        QVERIFY(inward.area()<concave.area()&&inward.area()>0);
+    }
+    void trimExtendAgainstCircleAndArc() {
+        Entity target;target.points={{0,0},{10,0}};
+        Entity circle;circle.kind=Kind::Circle;circle.points={{5,0}};circle.radius=2;
+        auto trimmed=edit::trimExtend(target,circle,1,false);
+        QCOMPARE(trimmed.points[1],QPointF(7,0));
+        Entity shortLine;shortLine.points={{0,0},{1,0}};
+        auto extended=edit::trimExtend(shortLine,circle,1,true);
+        QCOMPARE(extended.points[1],QPointF(3,0));
+        Entity arc;arc.kind=Kind::Arc;arc.points={{5,0}};arc.radius=2;arc.start=90;arc.sweep=180;
+        auto arcTrim=edit::trimExtend(target,arc,1,false);
+        QCOMPARE(arcTrim.points[1],QPointF(3,0)); // (7,0) is outside the upper-left semicircle
+        Entity poly;poly.kind=Kind::Polyline;poly.points={{5,-5},{5,5}};
+        QCOMPARE(edit::trimExtend(target,poly,1,false).points[1],QPointF(5,0));
+        Entity rect;rect.kind=Kind::Rectangle;rect.closed=true;rect.points={{3,-5},{7,-5},{7,5},{3,5}};
+        QCOMPARE(edit::trimExtend(target,rect,1,false).points[1],QPointF(7,0));
+    }
+    void dimensionTypesRenderAndRoundTrip() {
+        Document d;d.units=4;
+        auto load=[&](int type,QVector<QPointF> points){Entity e;e.kind=Kind::Dimension;e.dimensionType=type;e.points=points;e.text="<>";e.height=2;e.id=d.allocateId();d.load(e);return e.id;};
+        auto aligned=load(0,{{0,0},{10,0},{5,4}});
+        auto horizontal=load(1,{{0,0},{10,5},{0,8}});
+        auto vertical=load(2,{{0,0},{10,5},{12,0}});
+        auto radius=load(3,{{0,0},{5,0}});
+        auto diameter=load(4,{{0,0},{5,0}});
+        auto angular=load(5,{{0,0},{10,0},{0,10}});
+        QCOMPARE(dimension::measurement(d.entities.value(aligned)),10.);
+        QCOMPARE(dimension::measurement(d.entities.value(horizontal)),10.);
+        QCOMPARE(dimension::measurement(d.entities.value(vertical)),5.);
+        QCOMPARE(dimension::measurement(d.entities.value(radius)),5.);
+        QCOMPARE(dimension::measurement(d.entities.value(diameter)),5.);
+        QCOMPARE(dimension::measurement(d.entities.value(angular)),90.);
+        QVERIFY(dimension::label(d.entities.value(radius),4).startsWith("R"));
+        QVERIFY(dimension::label(d.entities.value(diameter),4).startsWith("Ø"));
+        QVERIFY(dimension::label(d.entities.value(angular),4).endsWith("°"));
+        for(auto id:{aligned,horizontal,vertical,radius,diameter,angular}) {
+            auto parts=dimension::graphics(d.entities.value(id),4);
+            QVERIFY(!parts.isEmpty());
+            QCOMPARE(parts.last().kind,Kind::Text);
+        }
+        QVERIFY(d.editText(radius,"R<>",2.5,{8,8}));
+        QCOMPARE(d.entities.value(radius).points.value(2),QPointF(8,8));
+        QVERIFY(d.editText(angular,"<>°",2.5,{3,3}));
+        QCOMPARE(d.entities.value(angular).points.value(4),QPointF(3,3));
+        auto bytes=io::DxfAdapter::serialize(d);
+        for(const auto& subtype:{"horizontal","vertical","radius","diameter","angular"})QVERIFY2(bytes.contains(QByteArray("1000\n")+subtype),subtype);
+        auto loaded=io::DxfAdapter::parse(bytes);
+        QCOMPARE(loaded.entities.size(),d.entities.size());
+        QSet<int> types;for(const auto& e:loaded.entities)if(e.kind==Kind::Dimension)types.insert(e.dimensionType);
+        QCOMPARE(types,QSet<int>({0,1,2,3,4,5}));
+        bool radiusFound=false,angularFound=false;
+        for(const auto& e:loaded.entities)if(e.kind==Kind::Dimension) {
+            if(e.dimensionType==3){radiusFound=true;QCOMPARE(e.points.value(0),QPointF(0,0));QCOMPARE(e.points.value(1),QPointF(5,0));QCOMPARE(e.points.value(2),QPointF(8,8));}
+            if(e.dimensionType==5){angularFound=true;QCOMPARE(e.points.value(0),QPointF(0,0));QCOMPARE(e.points.value(4),QPointF(3,3));}
+        }
+        QVERIFY(radiusFound&&angularFound);
+        auto output=qEnvironmentVariable("CAD_TEST_DIMENSION_TYPES_OUTPUT");
+        if(!output.isEmpty())io::DxfAdapter::write(d,output);
+    }
+    void linetypeAndLineweightRoundTrip() {
+        QByteArray source="0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1024\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n0\nLAYER\n2\nA\n70\n0\n62\n7\n6\nCENTER\n370\n30\n0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n5\nAB\n8\nA\n6\nDASHED\n48\n2\n370\n50\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n";
+        auto d=io::DxfAdapter::parse(source);
+        QCOMPARE(d.entities.size(),1);
+        auto entity=d.entities.begin().value();
+        QCOMPARE(entity.lineType,QString("DASHED"));
+        QCOMPARE(entity.lineTypeScale,2.);
+        QCOMPARE(entity.lineWeight,0.5);
+        QCOMPARE(d.layers.value("A").lineType,QString("CENTER"));
+        QCOMPARE(d.layers.value("A").lineweight,0.3);
+        auto saved=io::DxfAdapter::serialize(d);
+        QVERIFY(saved.contains("6\nDASHED"));QVERIFY(saved.contains("48\n2"));QVERIFY(saved.contains("370\n50"));
+        auto changed=entity;changed.lineType="DOT";changed.lineTypeScale=1.5;changed.lineWeight=0.25;
+        d.commit("style",{entity},{changed});
+        saved=io::DxfAdapter::serialize(d);
+        QVERIFY(saved.contains("6\nDOT"));QVERIFY(saved.contains("48\n1.5"));QVERIFY(saved.contains("370\n25"));
+        Entity added;added.points={{0,0},{1,1}};added.lineType="CENTER";added.lineWeight=0.3;
+        d.commit("add",{}, {added});
+        saved=io::DxfAdapter::serialize(d);
+        QVERIFY(saved.contains("6\nCENTER"));QVERIFY(saved.contains("370\n30"));
+        auto reopened=io::DxfAdapter::parse(saved);
+        int styled=0;for(const auto& e:reopened.entities)if(e.lineType=="CENTER"&&std::abs(e.lineWeight-0.3)<1e-9)++styled;
+        QCOMPARE(styled,1);
+        QCOMPARE(style::penStyle("DASHED"),Qt::DashLine);
+        QCOMPARE(style::penStyle("ACAD_ISO02W100"),Qt::DashLine);
+        QCOMPARE(style::penStyle("BYLAYER"),Qt::SolidLine);
+    }
+    void dimensionLabelMoveKeepsVisualDelta() {
+        Document d;d.units=4;
+        Entity aligned;aligned.kind=Kind::Dimension;aligned.points={{0,0},{30,0},{15,8},{20,20}};aligned.text="<>";aligned.height=2;
+        aligned.id=d.allocateId();d.load(aligned);
+        auto before=dimension::graphics(d.entities.value(aligned.id),4).last();
+        QCOMPARE(before.points.value(0),QPointF(20,20));
+        QPointF delta{5,-3};
+        QVERIFY(d.editText(aligned.id,"<>",2,before.points.value(0)+delta));
+        auto after=dimension::graphics(d.entities.value(aligned.id),4).last();
+        QCOMPARE(after.points.value(0),QPointF(25,17));
+        QVERIFY(geo::length({},after.bounds().center()-before.bounds().center()-delta)<1e-9);
+        QVERIFY(d.moveEntities({aligned.id},{2,3}));
+        auto moved=dimension::graphics(d.entities.value(aligned.id),4).last();
+        QVERIFY(geo::length({},moved.bounds().center()-(after.bounds().center()+QPointF(2,3)))<1e-9);
+
+        Entity radius;radius.kind=Kind::Dimension;radius.dimensionType=3;radius.points={{0,0},{10,0},{5,5}};radius.text="<>";radius.height=2;
+        radius.id=d.allocateId();d.load(radius);
+        QCOMPARE(dimension::graphics(d.entities.value(radius.id),4).last().points.value(0),QPointF(5,5));
+        Entity angular;angular.kind=Kind::Dimension;angular.dimensionType=5;angular.points={{0,0},{10,0},{0,10},{0,7},{5,8}};angular.text="<>";angular.height=2;
+        angular.id=d.allocateId();d.load(angular);
+        QCOMPARE(dimension::graphics(d.entities.value(angular.id),4).last().points.value(0),QPointF(5,8));
+        // Automatic label placement must move by the same visual delta when the
+        // user drags it; this is the case that previously jumped by half a glyph.
+        Entity automatic;automatic.kind=Kind::Dimension;automatic.points={{0,0},{10,0},{5,4}};automatic.text="<>";automatic.height=2;
+        automatic.id=d.allocateId();d.load(automatic);
+        auto automaticBefore=dimension::graphics(d.entities.value(automatic.id),4).last();
+        QVERIFY(d.editText(automatic.id,"<>",2,automaticBefore.points.value(0)+delta));
+        auto automaticAfter=dimension::graphics(d.entities.value(automatic.id),4).last();
+        QVERIFY(geo::length({},automaticAfter.bounds().center()-automaticBefore.bounds().center()-delta)<1e-9);
+    }
     void indexAndAnalysis() {
         auto d=Document::demo();SpatialIndex index;index.rebuild(d);QVERIFY(!index.query(QRectF(4,4,2,2)).isEmpty());
         QVector<Entity> drill,pads;for(const auto& e:d.entities){if(e.layer=="DRILL")drill.append(e);if(e.layer=="PAD")pads.append(e);}
@@ -303,6 +454,105 @@ private slots:
         QCOMPARE(engineering::clearance(w1,w2),0.5);
         QVERIFY(!engineering::clearances({w1,w2},1.0).isEmpty());
     }
+    void mirroredExtrusionArcAndCircleImport() {
+        // PCB CAD often writes bottom-side outlines with extrusion (0,0,-1).
+        // These must import as usable 2D geometry, not be silently dropped.
+        const QByteArray source="0\nSECTION\n2\nENTITIES\n0\nARC\n8\n0\n10\n5\n20\n0\n40\n2\n50\n0\n51\n90\n210\n0\n220\n0\n230\n-1\n0\nCIRCLE\n8\n0\n10\n3\n20\n4\n40\n1\n230\n-1\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n230\n-1\n0\nENDSEC\n0\nEOF\n";
+        auto d=io::DxfAdapter::parse(source);
+        int arcs=0,circles=0,lines=0;
+        for(const auto& e:d.entities){
+            QVERIFY(!e.readOnly);
+            if(e.kind==Kind::Arc){++arcs;QCOMPARE(e.points[0],QPointF(-5,0));QCOMPARE(e.radius,2.);QCOMPARE(e.start,180.);QCOMPARE(e.sweep,-90.);QVERIFY(measure::measurable(e));}
+            if(e.kind==Kind::Circle){++circles;QCOMPARE(e.points[0],QPointF(-3,4));}
+            if(e.kind==Kind::Line){++lines;QCOMPARE(e.points[1],QPointF(-10,0));}
+        }
+        QCOMPARE(arcs,1);QCOMPARE(circles,1);QCOMPARE(lines,1);
+    }
+    void blockPreviewTextEditPersistsInBlockRecord() {
+        // A partially-expanded INSERT makes its children read-only previews. Editing
+        // a preview text must rewrite the owning block's TEXT record on save.
+        const QByteArray source="0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n8\n0\n2\nBLK\n70\n0\n10\n0\n20\n0\n30\n0\n0\nTEXT\n8\n0\n10\n0\n20\n0\n40\n2.5\n1\n13.5\n0\n3DFACE\n8\n0\n10\n0\n20\n0\n11\n1\n21\n0\n12\n1\n22\n1\n13\n0\n23\n1\n0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n8\n0\n2\nBLK\n10\n0\n20\n0\n0\nENDSEC\n0\nEOF\n";
+        auto d=io::DxfAdapter::parse(source);
+        Entity label;for(const auto& e:d.entities)if(e.kind==Kind::Text){label=e;break;}
+        QVERIFY(label.id);QVERIFY(label.readOnly);QVERIFY(label.sourceKey.contains('/'));
+        QVERIFY(d.textEditable(label.id));
+        QVERIFY(d.editText(label.id,"14.1"));
+        auto saved=io::DxfAdapter::parse(io::DxfAdapter::serialize(d));
+        bool found=false;for(const auto& e:saved.entities)if(e.kind==Kind::Text&&e.text=="14.1")found=true;
+        QVERIFY(found);
+    }
+    void readOnlyPreviewGeometryTransformsAndSaves() {
+        // A SOLID moves and rotates in place, retaining its source identity.
+        const QByteArray source="0\nSECTION\n2\nENTITIES\n0\nSOLID\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n12\n10\n22\n5\n13\n0\n23\n5\n0\nENDSEC\n0\nEOF\n";
+        auto d=io::DxfAdapter::parse(source);
+        Entity h;for(const auto& e:d.entities)if(e.kind==Kind::Hatch)h=e;
+        QVERIFY(h.id);QVERIFY(h.readOnly);QVERIFY(h.sourceKey.endsWith("/preview"));
+        QVERIFY(d.transformable(h.id));QVERIFY(d.editable(h.id));
+        QVERIFY(d.moveEntities({h.id},{5,7}));
+        auto moved=d.entities.value(h.id),rotated=moved;
+        rotated.rotate({5,7},90);d.commit("rotate",{moved},{rotated});
+        QCOMPARE(d.entities.value(h.id).sourceKey,h.sourceKey);
+        QVERIFY(d.deletedSources.isEmpty());
+        auto saved=io::DxfAdapter::parse(io::DxfAdapter::serialize(d));
+        int solids=0;for(const auto& e:saved.entities)if(e.kind==Kind::Hatch){++solids;QVERIFY(e.points.contains(QPointF(5,7)));QVERIFY(geo::length(e.points[1],{5,17})<1e-9);}
+        QCOMPARE(solids,1);
+        QCOMPARE(d.copyEntities({h.id},{30,0}).size(),1);
+        QCOMPARE(io::DxfAdapter::parse(io::DxfAdapter::serialize(d)).entities.size(),2);
+    }
+    void editedPreviewTextDeletionAndSaveRoundtrip() {
+        // Regression: editing a preview clears readOnly; deleting it must still
+        // remove the top-level source record instead of failing on save.
+        QByteArray source="0\nSECTION\n2\nENTITIES\n0\nMTEXT\n8\n0\n10\n0\n20\n0\n40\n2.5\n1\nOLD\n0\nENDSEC\n0\nEOF\n";
+        auto d=io::DxfAdapter::parse(source);QCOMPARE(d.entities.size(),1);
+        auto e=d.entities.begin().value();QVERIFY(e.readOnly);QVERIFY(d.editable(e.id));
+        QVERIFY(d.editText(e.id,"NEW"));QVERIFY(!d.entities.value(e.id).readOnly);
+        QVERIFY(d.deleteEntities({e.id}));QVERIFY(d.entities.isEmpty());
+        auto saved=io::DxfAdapter::serialize(d);
+        QVERIFY(!saved.contains("OLD"));QVERIFY(io::DxfAdapter::parse(saved).entities.isEmpty());
+        QVERIFY(d.undo());QVERIFY(d.undo());
+        QCOMPARE(io::DxfAdapter::parse(io::DxfAdapter::serialize(d)).entities.size(),1);
+    }
+    void previewGeometryEditsMaterializeAndSave() {
+        QByteArray hatch="0\nSECTION\n2\nENTITIES\n0\nHATCH\n8\n0\n70\n0\n75\n1\n91\n1\n92\n7\n72\n0\n73\n1\n93\n4\n10\n0\n20\n0\n10\n10\n20\n0\n10\n10\n20\n10\n10\n0\n20\n10\n97\n0\n0\nENDSEC\n0\nEOF\n";
+        auto d=io::DxfAdapter::parse(hatch);QCOMPARE(d.entities.size(),1);
+        auto e=d.entities.begin().value();QVERIFY(e.readOnly);
+        QVERIFY(d.moveEntities({e.id},{5,0}));
+        auto moved=d.entities.value(e.id);QVERIFY(!moved.readOnly);QVERIFY(moved.sourceKey.isEmpty());
+        auto saved=io::DxfAdapter::serialize(d);QVERIFY(!saved.contains("0\nHATCH\n"));
+        auto reread=io::DxfAdapter::parse(saved);QCOMPARE(reread.entities.size(),1);
+        QVERIFY(reread.entities.begin()->points.contains(QPointF(5,0)));
+        QByteArray spline="0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n8\n71\n2\n72\n6\n73\n3\n40\n0\n40\n0\n40\n0\n40\n1\n40\n1\n40\n1\n41\n1\n41\n0.5\n41\n1\n10\n0\n20\n0\n30\n0\n10\n1\n20\n2\n30\n0\n10\n2\n20\n0\n30\n0\n0\nENDSEC\n0\nEOF\n";
+        auto s=io::DxfAdapter::parse(spline);auto se=s.entities.begin().value();QVERIFY(se.readOnly);
+        auto before=se,after=se;after.rotate({0,0},90);s.commit("rotate spline",{before},{after});
+        auto ssaved=io::DxfAdapter::serialize(s);QVERIFY(!ssaved.contains("0\nSPLINE\n"));
+        auto sreread=io::DxfAdapter::parse(ssaved);QCOMPARE(sreread.entities.size(),1);
+        auto se2=sreread.entities.begin().value();QCOMPARE(se2.kind,Kind::Polyline);QVERIFY(!se2.readOnly);
+        auto h=io::DxfAdapter::parse(hatch);auto he=h.entities.begin().value();
+        auto copies=h.copyEntities({he.id},{20,0});QCOMPARE(copies.size(),1);
+        auto hh=io::DxfAdapter::parse(io::DxfAdapter::serialize(h));QCOMPARE(hh.entities.size(),2);
+        QByteArray mtext="0\nSECTION\n2\nENTITIES\n0\nMTEXT\n8\n0\n10\n0\n20\n0\n40\n2.5\n1\nFirst\\PSecond\n0\nENDSEC\n0\nEOF\n";
+        auto m=io::DxfAdapter::parse(mtext);auto me=m.entities.begin().value();QVERIFY(me.readOnly);
+        auto mb=me,ma=me;ma.rotate({0,0},10);m.commit("rotate mtext",{mb},{ma});
+        auto msaved=io::DxfAdapter::serialize(m);QVERIFY(!msaved.contains("0\nMTEXT\n"));
+        QCOMPARE(io::DxfAdapter::parse(msaved).entities.size(),2);
+    }
+    void partialBlockGeometryEditMaterializesInstance() {
+        QByteArray source="0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n"
+            "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n"
+            "0\nLINE\n8\n0\n10\n0\n20\n5\n11\n10\n21\n5\n"
+            "0\n3DFACE\n8\n0\n10\n0\n20\n0\n11\n1\n21\n0\n12\n1\n22\n1\n13\n0\n23\n1\n"
+            "0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n8\n0\n2\nB\n10\n20\n20\n30\n0\nENDSEC\n0\nEOF\n";
+        auto d=io::DxfAdapter::parse(source);QCOMPARE(d.entities.size(),2);
+        for(const auto& e:d.entities){QVERIFY(e.readOnly);QVERIFY(d.editable(e.id));}
+        QVector<Entity> before=d.entities.values().toVector(),after=before;
+        for(auto& e:after)e.translate({3,4});
+        d.commit("move partial block",before,after);
+        for(const auto& e:d.entities){QVERIFY(!e.readOnly);QVERIFY(e.sourceKey.isEmpty());}
+        auto saved=io::DxfAdapter::serialize(d);QVERIFY(!saved.contains("0\nINSERT\n"));
+        auto reread=io::DxfAdapter::parse(saved);QCOMPARE(reread.entities.size(),2);
+        for(const auto& e:reread.entities)QVERIFY(!e.readOnly);
+        QVERIFY(d.undo());QCOMPARE(io::DxfAdapter::parse(io::DxfAdapter::serialize(d)).entities.size(),2);
+    }
     void malformedGeometryFailsExplicitly() {
         Entity arc;arc.kind=Kind::Arc;arc.radius=5;arc.start=0;arc.sweep=90; // no center point
         QVERIFY_EXCEPTION_THROWN(contour::assemble({arc},0.001),std::runtime_error);
@@ -333,23 +583,35 @@ private slots:
         auto source=markFixture();auto d=io::DxfAdapter::parse(source);QCOMPARE(d.entities.size(),4);
         int hatches=0,circles=0;
         for(const auto& e:d.entities) {
-            QVERIFY(e.readOnly);QVERIFY(!d.editable(e.id));
+            QVERIFY(e.readOnly);QVERIFY(d.editable(e.id));
             if(e.kind==Kind::Hatch){++hatches;QCOMPARE(e.hatchLoops.size(),4);QCOMPARE(e.points.size(),12);QVERIFY(std::abs(e.bulges[2]+0.4142135623730951)<1e-12);}
             if(e.kind==Kind::Circle){++circles;QVERIFY(geo::length(e.points[0],{18,33})<1e-9||geo::length(e.points[0],{18,26})<1e-9);}
         }
-        QCOMPARE(hatches,2);QCOMPARE(circles,2);QVERIFY(d.warnings.join(' ').contains("只读"));
+        QCOMPARE(hatches,2);QCOMPARE(circles,2);QVERIFY(d.warnings.join(' ').contains("可编辑"));
         auto saved=io::DxfAdapter::serialize(d);QCOMPARE(io::DxfAdapter::parse(saved).entities.size(),4);
         QCOMPARE(saved.count("0\nINSERT\n"),source.count("0\nINSERT\n"));QCOMPARE(saved.count("0\nHATCH\n"),1);
-        auto e=d.entities.begin().value(),changed=e;changed.translate({1,0});d.commit("invalid",{e},{changed});
-        QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::serialize(d),std::runtime_error);
+        const auto id=d.entities.cbegin().key();
+        const auto group=d.expandInsertSelection({id});QCOMPARE(group.size(),4);
+        const auto before=d.entities;
+        QVERIFY(d.moveEntities({id},{1,2}));
+        for(const auto& e:d.entities)QCOMPARE(e.points.first(),before.value(e.id).points.first()+QPointF(1,2));
+        const auto copies=d.copyEntities({id},{10,0});QCOMPARE(copies.size(),4);
+        auto bytes=io::DxfAdapter::serialize(d);
+        QCOMPARE(bytes.count("0\nINSERT\n"),saved.count("0\nINSERT\n")+1);
+        QCOMPARE(bytes.count("0\nHATCH\n"),1);
+        QCOMPARE(io::DxfAdapter::parse(bytes).entities.size(),8);
+        QVERIFY(d.deleteEntities({copies.first()}));
+        QCOMPARE(io::DxfAdapter::parse(io::DxfAdapter::serialize(d)).entities.size(),4);
+        QVERIFY(d.undo());QVERIFY(d.undo());QVERIFY(d.undo());QCOMPARE(d.entities,before);
+        QVERIFY(d.redo());QVERIFY(d.redo());QCOMPARE(io::DxfAdapter::parse(io::DxfAdapter::serialize(d)).entities.size(),8);
         auto limited=io::DxfReadOptions{};limited.maxVerticesPerEntity=3;QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::parse(source,limited),std::runtime_error);
     }
     void incompleteBlockPreview() {
         QByteArray source="0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n0\nLINE\n10\n0\n20\n0\n11\n1\n21\n0\n0\nSPLINE\n0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB\n10\n2\n20\n3\n0\nENDSEC\n0\nEOF\n";
         auto d=io::DxfAdapter::parse(source);QCOMPARE(d.entities.size(),1);auto e=d.entities.begin().value();
-        QCOMPARE(e.points[0],QPointF(2,3));QVERIFY(e.readOnly);QVERIFY(!d.editable(e.id));
+        QCOMPARE(e.points[0],QPointF(2,3));QVERIFY(e.readOnly);QVERIFY(d.editable(e.id));
         auto saved=io::DxfAdapter::serialize(d);QVERIFY(saved.contains("0\nSPLINE\n"));QVERIFY(saved.contains("0\nINSERT\n"));
-        d.commit("delete",{e},{});QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::serialize(d),std::runtime_error);
+        d.commit("delete",{e},{});QVERIFY(io::DxfAdapter::parse(io::DxfAdapter::serialize(d)).entities.isEmpty());
     }
     void solidAndSplinePreviews() {
         QByteArray source="0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n"
@@ -358,7 +620,7 @@ private slots:
             "41\n1\n41\n0.5\n41\n1\n10\n0\n20\n0\n30\n0\n10\n1\n20\n2\n30\n0\n10\n2\n20\n0\n30\n0\n"
             "0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB\n10\n10\n20\n20\n41\n-1\n42\n1\n0\nENDSEC\n0\nEOF\n";
         auto d=io::DxfAdapter::parse(source);QCOMPARE(d.entities.size(),2);
-        for(const auto& e:d.entities){QVERIFY(e.readOnly);QVERIFY(!d.editable(e.id));
+        for(const auto& e:d.entities){QVERIFY(e.readOnly);QVERIFY(d.editable(e.id));
             if(e.kind==Kind::Hatch){QCOMPARE(e.points,QVector<QPointF>({{10,20},{8,20},{8,21},{10,21}}));}
             else {QCOMPARE(e.kind,Kind::SplinePreview);QCOMPARE(e.points.size(),13);QVERIFY(geo::length(e.points[6],{9,20+2./3})<1e-9);QCOMPARE(e.length(),0.);QVERIFY(e.snapPoints().isEmpty());}}
         auto saved=io::DxfAdapter::serialize(d);QVERIFY(saved.contains("0\nSPLINE\n"));QVERIFY(saved.contains("0\nSOLID\n"));QCOMPARE(io::DxfAdapter::parse(saved).entities.size(),2);
@@ -416,7 +678,7 @@ private slots:
         auto source=textDimensionFixture();auto d=io::DxfAdapter::parse(source);
         QCOMPARE(d.entities.size(),4);int texts=0,lines=0;
         for(const auto& e:d.entities) {
-            QVERIFY(e.readOnly);QVERIFY(!d.editable(e.id));
+            QVERIFY(e.readOnly);QVERIFY(d.editable(e.id));
             if(e.kind==Kind::Text){++texts;
                 if(e.points[0]==QPointF(50,60)){QCOMPARE(e.text,QString::fromUtf8("First\nSecond 1/2 中"));QCOMPARE(e.textVertical,3);}
                 if(e.points[0]==QPointF(40,50)){QCOMPARE(e.textHorizontal,2);QCOMPARE(e.textVertical,3);QCOMPARE(e.textWidthFactor,0.8);}
@@ -426,16 +688,17 @@ private slots:
         auto saved=io::DxfAdapter::serialize(d);
         QVERIFY(saved.contains("0\nDIMENSION\n"));QVERIFY(saved.contains("3\n{\\C1;First\\P\n"));
         QCOMPARE(io::DxfAdapter::parse(saved).entities.size(),4);
-        // QHash iteration order is seed-randomised, so taking begin() picked a
-        // different entity on each run and made this assertion flaky. Pick the
-        // lowest-id read-only text without the supported DIMENSION text editor.
-        // A dimension label is intentionally movable; using it here does not
-        // exercise the prohibited preview edit at all.
+        // Pick the single-line read-only TEXT preview explicitly; QHash iteration
+        // order is seed-randomised.
         Entity e;for(auto it=d.entities.cbegin();it!=d.entities.cend();++it)
-            if(it.value().readOnly&&it.value().kind==Kind::Text&&it.value().dimensionTextKey.isEmpty()&&(e.points.isEmpty()||it.key()<e.id))e=it.value();
+            if(it.value().readOnly&&it.value().kind==Kind::Text&&it.value().dimensionTextKey.isEmpty()&&it.value().points.value(0)==QPointF(40,50))e=it.value();
         QVERIFY(!e.points.isEmpty());
-        auto changed=e;changed.translate({1,0});d.commit("invalid",{e},{changed});
-        QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::serialize(d),std::runtime_error);
+        auto changed=e;changed.translate({1,0});d.commit("move preview",{e},{changed});
+        auto edited=io::DxfAdapter::serialize(d);
+        auto reread=io::DxfAdapter::parse(edited);QCOMPARE(reread.entities.size(),4);
+        bool moved=false;for(const auto& t:reread.entities)
+            if(t.kind==Kind::Text&&t.points.value(0)==e.points.value(0)+QPointF(1,0))moved=true;
+        QVERIFY(moved);
         io::DxfReadOptions options;options.maxExpandedEntities=1;
         QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::parse(source,options),std::runtime_error);
     }
@@ -443,7 +706,7 @@ private slots:
         auto source=editableDimensionFixture();auto d=io::DxfAdapter::parse(source);
         QCOMPARE(d.entities.size(),4);Entity label;
         for(const auto& e:d.entities)if(!e.dimensionTextKey.isEmpty()){label=e;break;}
-        QVERIFY(label.id);QVERIFY(label.readOnly);QVERIFY(!d.editable(label.id));QVERIFY(d.textEditable(label.id));
+        QVERIFY(label.id);QVERIFY(label.readOnly);QVERIFY(d.editable(label.id));QVERIFY(d.textEditable(label.id));
         QCOMPARE(label.dimensionAutoText,QString("120.000"));
         QVERIFY(!d.editText(label.id,"bad\ntext"));QVERIFY(!d.editText(label.id,"\\H2;unsafe"));QVERIFY(!d.modified());
         auto layers=d.layers;layers[label.layer].locked=true;d.changeLayers("lock",layers);
@@ -463,8 +726,12 @@ private slots:
         reread=io::DxfAdapter::parse(io::DxfAdapter::serialize(d));bool found=false;
         for(const auto& e:reread.entities)if(e.text==QString::fromUtf8("119.80±0.15")){found=true;QVERIFY(reread.editText(e.id,"<>%%P0.05"));}
         QVERIFY(found);
-        auto before=d.entities.value(label.id),after=before;after.rotation+=15;d.commit("illegal",{before},{after});
-        QVERIFY_EXCEPTION_THROWN(io::DxfAdapter::serialize(d),std::runtime_error);
+        auto before=d.entities.value(label.id),after=before;after.rotation+=15;d.commit("rotate preview",{before},{after});
+        auto edited=io::DxfAdapter::serialize(d);auto rereadEdited=io::DxfAdapter::parse(edited);
+        QCOMPARE(rereadEdited.entities.size(),4);QCOMPARE(edited.count("0\nDIMENSION\n"),1);
+        bool rotated=false;for(const auto& e:rereadEdited.entities)
+            if(e.kind==Kind::Text&&std::abs(e.rotation-15)<1e-6)rotated=true;
+        QVERIFY(rotated);
     }
     void repeatedSaveKeepsHandseedStable() {
         auto bytes=io::DxfAdapter::serialize(Document::demo());
