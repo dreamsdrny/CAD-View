@@ -129,6 +129,11 @@ private:
     void cancelMultiMaterialAndWait();
     void applyMultiMaterial(int row);
     void showMultiPreview(int row);
+    // Auto panelization driven by a sibling supplier panel (*-panel.dxf) when
+    // present; otherwise falls back to the multi-material search.
+    QString locateReferencePanel() const;
+    void startReferenceAuto();
+    void autoSavePanel();
     // Interactive preview adjustments: rail inner edge -> rail width; dimension
     // line -> per-group offset override. Geometry is re-validated on every change.
     engineering::panel::DimensionOffsets dimOffsets_;

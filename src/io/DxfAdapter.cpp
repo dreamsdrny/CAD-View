@@ -778,6 +778,38 @@ QVector<Entity> DxfAdapter::panelSplineEdges(const Document& document,const QVec
     if(!wanted.isEmpty())fail("无法找到全部样条原始记录，不能安全近似。");
     return output;
 }
+DxfAdapter::InsertTree DxfAdapter::insertTree(const Document& document) {
+    InsertTree tree;
+    if(document.sourceDxf.isEmpty())return tree;
+    auto recs=records(parseTags(document.sourceDxf));
+    // Collect block definitions and top-level INSERTs exactly as parse() does.
+    QString blockName;QSet<QString> boxed;
+    for(const auto& r:recs){
+        if(r.section=="BLOCKS"){
+            if(r.type=="BLOCK"){blockName=str(r.tags,2);BlockRef b;b.name=blockName;b.base=point(r.tags);tree.blocks.insert(blockName,b);}
+            else if(r.type=="ENDBLK")blockName.clear();
+            else if(!blockName.isEmpty()){
+                auto& b=tree.blocks[blockName];const auto& t=r.tags;
+                auto addPoint=[&](QPointF p){if(!geo::finite(p))return;if(!boxed.contains(blockName)){b.bounds=QRectF(p,p);boxed.insert(blockName);}else b.bounds=QRectF(QPointF(std::min(b.bounds.left(),p.x()),std::min(b.bounds.top(),p.y())),QPointF(std::max(b.bounds.right(),p.x()),std::max(b.bounds.bottom(),p.y())));};
+                auto addBox=[&](QPointF c,double rad){if(!geo::finite(c)||!std::isfinite(rad)||rad<=0)return;QRectF box(c.x()-rad,c.y()-rad,2*rad,2*rad);if(!boxed.contains(blockName)){b.bounds=box;boxed.insert(blockName);}else b.bounds=b.bounds.united(box);};
+                if(r.type=="LINE"){addPoint(point(t));addPoint(point(t,11));++b.geometryCount;}
+                else if(r.type=="CIRCLE"){addBox(point(t),num(t,40));++b.geometryCount;}
+                else if(r.type=="ARC"){
+                    geo::Arc arc{point(t),num(t,40),geo::normalizeAngle(num(t,50)),geo::normalizeAngle(num(t,51)-geo::normalizeAngle(num(t,50)))};
+                    addPoint(geo::arcPointAt(arc,arc.start));addPoint(geo::arcPointAt(arc,arc.start+arc.sweep));
+                    for(double a:{0.,90.,180.,270.})if(geo::angleOnArc(a,arc.start,arc.sweep))addPoint(geo::arcPointAt(arc,a));
+                    ++b.geometryCount;
+                }
+                else if(r.type=="SPLINE"||r.type=="LWPOLYLINE"){QVector<QPointF> pts;for(const auto& p:t){if(p.code==10)pts.append({num(Tags{p},10),0});else if(p.code==20&&!pts.isEmpty())pts.last().setY(num(Tags{p},20));}for(auto p:pts)addPoint(p);++b.geometryCount;}
+                else if(r.type=="INSERT"){InsertRef ref;ref.block=str(t,2);ref.position=point(t);ref.rotation=num(t,50);ref.scale={num(t,41,1),num(t,42,1)};b.inserts.append(ref);}
+            }
+        } else if(r.section=="ENTITIES"&&r.type=="INSERT"&&model(r)){
+            InsertRef ref;ref.block=str(r.tags,2);ref.position=point(r.tags);ref.rotation=num(r.tags,50);ref.scale={num(r.tags,41,1),num(r.tags,42,1)};tree.top.append(ref);
+        }
+    }
+    tree.valid=!tree.blocks.isEmpty()&&!tree.top.isEmpty();
+    return tree;
+}
 Document DxfAdapter::read(const QString& path,const DxfReadOptions& options) {
     QFile file(path);if(!file.open(QIODevice::ReadOnly))fail(file.errorString());
     if(file.size()>options.maxBytes)fail("DXF 文件超过大小限制。");

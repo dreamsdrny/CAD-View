@@ -6,6 +6,7 @@ class DwgAdapter {
 public:
     static QString findConverter(const QString& configured={});
     static QString findReader();
+    static QString findWriter();
     static QString version(const QString& path);
     // Inspection only identifies the header and available engines; it cannot
     // prove that a DWG is complete or that every object will be rendered.

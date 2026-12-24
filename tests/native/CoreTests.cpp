@@ -887,6 +887,21 @@ private slots:
         geo::TessellationStatus status;geo::arcPoints({{0,0},100,0,360},0.005,&status);QVERIFY(!status.budgetExceeded);QVERIFY(status.maxError<=0.005);
         geo::arcPoints({{0,0},1000000,0,360},0.005,&status);QVERIFY(status.budgetExceeded);QVERIFY(status.maxError>0.07);
     }
+    void dwgOpenUnlocksLayersForEditing() {
+        ConverterEnvironment env;
+        QTemporaryDir temp;
+        const auto reader=QCoreApplication::applicationDirPath()+"/fake_dwg_reader.exe";
+        qputenv("CAD_LIBREDWG_READER",reader.toUtf8());
+        const auto path=temp.filePath("locked.dwg");
+        const QByteArray dxf="0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n0\nLAYER\n2\nL1\n70\n4\n62\n7\n0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nL1\n10\n0\n20\n0\n11\n10\n21\n5\n0\nENDSEC\n0\nEOF\n";
+        QFile f(path);QVERIFY(f.open(QIODevice::WriteOnly));f.write("AC1015X"+dxf);f.close();
+        auto d=io::DwgAdapter::open(path,{});
+        QCOMPARE(d.entities.size(),1);
+        const auto id=d.entities.keys().first();
+        QVERIFY(!d.layers.value("L1").locked);
+        QVERIFY(d.editable(id));
+        QVERIFY(d.warnings.join(' ').contains("解锁"));
+    }
     void dwgFailureMessages() {
         ConverterEnvironment environment;
         QTemporaryDir temp;QFile input(temp.filePath("invalid.dwg"));QVERIFY(input.open(QIODevice::WriteOnly));input.write("not a DWG");input.close();

@@ -149,6 +149,12 @@ OptimizeResult autoPairPanel(const Entity& source,const Options& options,
 // Optional bounded shape deviation is an explicit user choice, not a guarantee
 // that the reference and source represent the same manufacturing revision.
 Options referenceLayout(const Entity& source,const Options& current,const Document& reference,double maxShapeDeviation=0);
+// Reverse-engineer a regular rows x cols grid from a supplier panel whose INSERT
+// blocks may each contain SEVERAL PCS (a row / sub-array). Matches every cell
+// congruent to the source under right-angle rotation, clusters centres into
+// rows/columns, derives pitches and edge margins from the enclosing SET frame,
+// and returns a validated regular-array Options reproducing the reference size.
+Options panelGridFromReference(const Entity& source,const Document& reference,QString* message=nullptr);
 // Per-group dimension line offset overrides (mm). 0 = automatic placement.
 // Used by the interactive preview to let the user drag the PCS / ARRAY / SET
 // dimension lines without changing the measured geometry.

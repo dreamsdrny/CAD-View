@@ -666,6 +666,36 @@ private slots:
         auto output=qEnvironmentVariable("CAD_TEST_PANEL_895_OUTPUT");
         if(!output.isEmpty()){io::DxfAdapter::write(drawing(r,best.options,false,true,false),output+"-design.dxf");io::DxfAdapter::write(drawing(r,best.options,true,true,true),output+"-fused.dxf");}
     }
+    void actual844ReferenceGridReproduction() {
+        auto path=qEnvironmentVariable("CAD_TEST_PANEL_SOURCE_844");
+        if(path.isEmpty())QSKIP("Set CAD_TEST_PANEL_SOURCE_844 to s-850-000844-origin.dxf.");
+        auto source=io::DxfAdapter::read(path);
+        QVector<Entity> all;for(const auto& e:source.entities)all.append(e);
+        auto edges=io::DxfAdapter::panelSplineEdges(source,all,0.0005);
+        all.erase(std::remove_if(all.begin(),all.end(),[](const Entity& e){return e.kind==Kind::SplinePreview;}),all.end());
+        all+=edges;
+        Entity pcs;
+        for(double stitchMm:{0.0,0.5,1.0,2.0,5.0,10.0,50.0}){
+            QVector<Entity> ls;
+            try{ls=contour::detect(all,0.001/25.4,stitchMm/25.4,nullptr);}catch(const std::exception&){continue;}
+            for(const auto& l:ls){auto b=contour::bounds(l);if(std::abs(b.width()*25.4-56.65)<0.1&&std::abs(b.height()*25.4-25)<0.1&&l.area()>pcs.area())pcs=l;}
+            if(!pcs.points.isEmpty())break;
+        }
+        QVERIFY(!pcs.points.isEmpty());
+        for(auto& p:pcs.points)p*=25.4; // to mm
+        QFileInfo info(path);
+        const auto refPath=info.absolutePath()+"/"+info.completeBaseName().left(info.completeBaseName().size()-7)+"-panel.dxf";
+        if(!QFileInfo::exists(refPath))QSKIP("reference panel DXF missing");
+        auto ref=io::DxfAdapter::read(refPath);
+        QString msg;
+        Options o;
+        try{o=panelGridFromReference(pcs,ref,&msg);}catch(const std::exception& e){QFAIL(qPrintable(QString("panelGridFromReference: ")+e.what()));}
+        qInfo().noquote()<<"844 grid:"<<msg;
+        QCOMPARE(o.rows,3);QCOMPARE(o.columns,7);QCOMPARE(o.rotation,90);
+        QVERIFY(std::abs(o.pitchX-28)<0.05);QVERIFY(std::abs(o.pitchY-67)<0.05);
+        QVERIFY(std::abs(o.panelWidth-214.4)<0.5);
+        auto r=generate(pcs,o,true);QCOMPARE(r.pcs.size(),21);
+    }
     void referenceBlockLayoutReproducesActualPanel() {
         auto referencePath=qEnvironmentVariable("CAD_TEST_PANEL_895_ENTITY"),sourcePath=qEnvironmentVariable("CAD_TEST_PANEL_895");
         if(referencePath.isEmpty()||sourcePath.isEmpty())QSKIP("Set CAD_TEST_PANEL_895_ENTITY and CAD_TEST_PANEL_895 for the reference DXF.");

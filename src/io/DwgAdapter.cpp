@@ -58,6 +58,17 @@ QString DwgAdapter::findReader() {
     }
     return {};
 }
+QString DwgAdapter::findWriter() {
+    // LibreDWG's dxf2dwg drops entities for our DXF (missing BLOCK_CONTROL), so
+    // it is NOT used for saving; DWG write still requires ODA. Kept for probing.
+    auto executable=[](const QString& path){QFileInfo info(path);return info.isFile()&&info.isExecutable()&&info.size()>0?info.absoluteFilePath():QString{};};
+    if(qEnvironmentVariableIsSet("CAD_LIBREDWG_WRITER"))return executable(qEnvironmentVariable("CAD_LIBREDWG_WRITER"));
+    for(const auto& path:QStringList{QCoreApplication::applicationDirPath()+"/tools/libredwg/dxf2dwg.exe",
+            QCoreApplication::applicationDirPath()+"/dxf2dwg.exe",findInPath("dxf2dwg.exe")}) {
+        auto found=executable(path);if(!found.isEmpty())return found;
+    }
+    return {};
+}
 QString DwgAdapter::version(const QString& path) {
     QFile file(path);if(!file.open(QIODevice::ReadOnly))fail("无法读取 DWG："+file.errorString());
     auto header=file.read(6);
@@ -176,6 +187,11 @@ Document DwgAdapter::open(const QString& path,const QString& converter,const Dxf
     d.path=path;d.title=QFileInfo(path).completeBaseName();
     // Protect the original DWG (not the converted temp DXF) so saving forces save-as.
     d.protectedSourcePaths.append(QFileInfo(path).absoluteFilePath());
+    // Source DWGs frequently lock layers; unlock them so the imported drawing is
+    // actually editable (the original file is never modified).
+    bool unlocked=false;
+    for(auto& l:d.layers)if(l.locked){l.locked=false;unlocked=true;}
+    if(unlocked)d.warnings.append("源 DWG 存在锁定图层，已解锁以便编辑；原文件不受影响。");
     d.warnings.prepend("已从原始 DWG 读取："+format+"；引擎："+engine+"。专有代理对象、3D 和布局可能不完整；转换后的 DXF 不保证无损保留原 DWG。建议另存为 DXF，保留原图备份。");
     if(!odaError.isEmpty())d.warnings.append("ODA 读取失败，已使用 LibreDWG 从原始 DWG 重试："+odaError);
     if(!diagnostics.isEmpty())d.warnings.append("DWG 引擎诊断："+diagnostics);

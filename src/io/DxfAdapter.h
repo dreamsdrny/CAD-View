@@ -28,5 +28,12 @@ public:
     // Explicit bounded-error panelization conversion of unchanged top-level
     // SPLINE records. Does not make their ordinary drawing previews editable.
     static QVector<Entity> panelSplineEdges(const Document& document,const QVector<Entity>& selected,double maxDeviationMm);
+    // Read-only INSERT hierarchy for panel reference analysis. Bounding boxes are
+    // drawing-unit approximations of each block's direct geometry (arcs use their
+    // full circle); nested INSERT transforms are left to the caller.
+    struct InsertRef {QString block;QPointF position{0,0};double rotation=0;QPointF scale{1,1};};
+    struct BlockRef {QString name;QPointF base{0,0};QRectF bounds;int geometryCount=0;QVector<InsertRef> inserts;};
+    struct InsertTree {bool valid=false;QHash<QString,BlockRef> blocks;QVector<InsertRef> top;};
+    static InsertTree insertTree(const Document& document);
 };
 }
