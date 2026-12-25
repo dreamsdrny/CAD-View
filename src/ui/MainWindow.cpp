@@ -262,7 +262,7 @@ void MainWindow::buildUi() {
     command_=new QLineEdit;command_->setObjectName("commandInput");command_->setPlaceholderText("命令 > LINE / CIRCLE / DIST · X,Y · @ΔX,ΔY · 距离<角度");consoleLayout->addWidget(command_);auto* consoleDock=dock("命令与测量记录",consoleWidget,Qt::BottomDockWidgetArea);
     resizeDocks({consoleDock},{104},Qt::Vertical);resizeDocks({layersDock},{230},Qt::Horizontal);
     connect(command_,&QLineEdit::returnPressed,this,[this]{auto text=command_->text();command_->clear();executeCommand(text);});
-    coordinate_=new QLabel;count_=new QLabel;statusBar()->addPermanentWidget(count_);statusBar()->addPermanentWidget(coordinate_);
+    coordinate_=new QLabel;count_=new QLabel;snapStatus_=new QLabel;snapStatus_->setObjectName("snapStatus");snapStatus_->setText("吸附：—");statusBar()->addPermanentWidget(snapStatus_);statusBar()->addPermanentWidget(count_);statusBar()->addPermanentWidget(coordinate_);
     connect(tabs_,&QTabWidget::currentChanged,this,[this]{if(canvas()){results_->clear();refresh();}});connect(tabs_,&QTabWidget::tabCloseRequested,this,&MainWindow::closeTab);
 }
 void MainWindow::addDocument(Document document,QString recoveredFrom) {
@@ -282,6 +282,7 @@ void MainWindow::addDocument(Document document,QString recoveredFrom) {
         updatePrecisionBar();});
     connect(c,&CadCanvas::liveMeasure,this,[this,c](QString text){if(c==canvas())measurePanel_->setLive(text);});
     connect(c,&CadCanvas::measured,this,[this,c](QString text,const QVector<EntityId>& ids){if(c==canvas())measurePanel_->addRecord(text,ids);});
+    connect(c,&CadCanvas::snapChanged,this,[this,c](QString type){if(c==canvas()&&snapStatus_)snapStatus_->setText(type.isEmpty()?"吸附：—":"吸附："+type);});
     tabs_->setCurrentIndex(tabs_->addTab(c,c->document->title));refresh();QTimer::singleShot(0,c,[c]{c->fitDrawing();c->setFocus();});
 }
 void MainWindow::refreshProperties() {

@@ -20,7 +20,9 @@ ModeComparison compareModes(const Entity& source,const Options& base,const fpc::
     if(!base.fixedPanel)throw std::runtime_error("排版方案比较需要固定 SET，请先输入 SET 宽高。");
     if(!base.bridges.isEmpty())throw std::runtime_error("方案搜索不能复用手动连接筋，请先清空并在应用方案后复核。");
     if(strategy!=LayoutStrategy::Regular&&strategy!=LayoutStrategy::Alternating&&strategy!=LayoutStrategy::PairFill&&strategy!=LayoutStrategy::MultiDirection&&strategy!=LayoutStrategy::CompareAll&&strategy!=LayoutStrategy::Automatic)throw std::runtime_error("排版方式无效。");
-    QVector<LayoutStrategy> modes=strategy==LayoutStrategy::CompareAll?QVector<LayoutStrategy>{LayoutStrategy::Regular,LayoutStrategy::Alternating,LayoutStrategy::PairFill,LayoutStrategy::MultiDirection}:QVector<LayoutStrategy>{strategy};
+    QVector<LayoutStrategy> modes=strategy==LayoutStrategy::CompareAll?QVector<LayoutStrategy>{LayoutStrategy::Regular,LayoutStrategy::Alternating,LayoutStrategy::PairFill,LayoutStrategy::MultiDirection}
+        :strategy==LayoutStrategy::Automatic?QVector<LayoutStrategy>{LayoutStrategy::Regular,LayoutStrategy::Alternating,LayoutStrategy::PairFill,LayoutStrategy::MultiDirection,LayoutStrategy::Automatic}
+        :QVector<LayoutStrategy>{strategy};
     if(strategy!=LayoutStrategy::Automatic&&(base.explicitPitch||base.independent))modes.prepend(LayoutStrategy::Current);
     ModeComparison out;
     for(auto mode:modes){

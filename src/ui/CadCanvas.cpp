@@ -6,6 +6,7 @@
 #include "core/Styles.h"
 #include <QPainter>
 #include <QPainterPathStroker>
+#include <QPolygonF>
 #include <QMouseEvent>
 #include <QWheelEvent>
 #include <QKeyEvent>
@@ -295,12 +296,34 @@ Entity CadCanvas::applyGrip(const Entity& e,int index,QPointF p) const {
     }
     return r;
 }
+int CadCanvas::snapRank(const QString& type) {
+    if(type=="圆心")return 0;
+    if(type=="端点")return 1;
+    if(type=="交点")return 2;
+    if(type=="中点")return 3;
+    if(type=="象限点")return 4;
+    if(type=="自由点")return 6;
+    return 5; // 边上 / 最近点 / 垂足
+}
+void CadCanvas::drawSnapMarker(QPainter& p,QPointF pos,const QString& type) {
+    p.setBrush(Qt::NoBrush);
+    if(type=="圆心"){p.setPen(QPen(QColor("#00e5ff"),1.6));p.drawEllipse(pos,6,6);p.drawLine(pos-QPointF(9,0),pos+QPointF(9,0));p.drawLine(pos-QPointF(0,9),pos+QPointF(0,9));}
+    else if(type=="端点"){p.setPen(QPen(QColor("#3ddc84"),1.6));p.drawRect(QRectF(pos-QPointF(5,5),QSizeF(10,10)));}
+    else if(type=="交点"){p.setPen(QPen(QColor("#ff9b3d"),1.8));p.drawLine(pos-QPointF(6,6),pos+QPointF(6,6));p.drawLine(pos-QPointF(6,-6),pos+QPointF(6,-6));}
+    else if(type=="中点"||type=="象限点"){p.setPen(QPen(type=="中点"?QColor("#ffd93d"):QColor("#b06dff"),1.6));QPolygonF dia;dia<<pos+QPointF(0,-7)<<pos+QPointF(7,0)<<pos+QPointF(0,7)<<pos+QPointF(-7,0);p.drawPolygon(dia);}
+    else if(type=="边上"){p.setPen(Qt::NoPen);p.setBrush(QColor("#ff6db3"));p.drawEllipse(pos,4,4);}
+    else{p.setPen(Qt::NoPen);p.setBrush(QColor("#9aa7b8"));p.drawEllipse(pos,2.5,2.5);}
+}
+void CadCanvas::publishSnap(const QString& type) {
+    if(type==lastSnapType_)return;
+    lastSnapType_=type;emit snapChanged(type);
+}
 QPointF CadCanvas::constrained(QPointF p) {
     snapPoint_.reset();
     // Selection, zoom and panning do not accept snapped drawing points. Measurement
     // and dimension tools DO snap, so endpoints / centres / intersections on any
     // visible layer (including silkscreen previews) can be grabbed precisely.
-    if(tool_==Tool::Select||tool_==Tool::Zoom||selectingTransform_||panning_)return p;
+    if(tool_==Tool::Select||tool_==Tool::Zoom||selectingTransform_||panning_){publishSnap({});return p;}
     double tolerance=10/scale_;
     if(snap) {
         auto candidates=index_.query(QRectF(p-QPointF(tolerance,tolerance),QSizeF(tolerance*2,tolerance*2)));
@@ -309,27 +332,37 @@ QPointF CadCanvas::constrained(QPointF p) {
         for(auto id:candidates){const auto e=document->entities.value(id);if(e.kind==Kind::SplinePreview)continue;snaps+=e.snapPoints();
             if(e.kind==Kind::Arc&&e.radius>geo::epsilon&&!e.points.isEmpty()){
                 for(int k=0;k<4;++k){double angle=geo::normalizeAngle(e.start+k*90);if(geo::angleOnArc(angle,e.start,e.sweep))snaps.append({arcPoint(e,angle),"象限点"});}
-                double a=geo::angle(e.points[0],p);if(geo::angleOnArc(a,e.start,e.sweep)){auto q=arcPoint(e,a);if(geo::length(q,p)<tolerance*2)nearest.append({q,"最近点"});}
+                double a=geo::angle(e.points[0],p);if(geo::angleOnArc(a,e.start,e.sweep)){auto q=arcPoint(e,a);if(geo::length(q,p)<tolerance*2)nearest.append({q,"边上"});}
             } else if(e.kind==Kind::Circle&&e.radius>geo::epsilon&&!e.points.isEmpty()){
-                double a=geo::angle(e.points[0],p);auto q=e.points[0]+QPointF(std::cos(a*geo::pi/180),std::sin(a*geo::pi/180))*e.radius;if(geo::length(q,p)<tolerance*2)nearest.append({q,"最近点"});
+                double a=geo::angle(e.points[0],p);auto q=e.points[0]+QPointF(std::cos(a*geo::pi/180),std::sin(a*geo::pi/180))*e.radius;if(geo::length(q,p)<tolerance*2)nearest.append({q,"边上"});
             } else if(e.kind==Kind::Ellipse&&e.points.size()>=2){
                 auto u=e.points[1];auto v=QPointF(-u.y(),u.x())*e.ratio;
                 for(auto axis:{u,v}){snaps.append({e.points[0]+axis,"象限点"});snaps.append({e.points[0]-axis,"象限点"});}
             }
             if(e.kind==Kind::Line||e.kind==Kind::Polyline||e.kind==Kind::Rectangle){qsizetype count=e.closed?e.points.size():e.points.size()-1;
                 for(qsizetype i=0;i<count;++i)if(std::abs(e.bulges.value(i))<geo::epsilon){auto a=e.points[i],b=e.points[(i+1)%e.points.size()];
-                    if(geo::length(p,geo::project(p,a,b))<tolerance*2){segments.append({a,b});nearest.append({geo::project(p,a,b,true),"最近点"});}
-                    if(!points_.isEmpty()){auto foot=geo::project(points_.last(),a,b,false);if(geo::length(foot,geo::project(foot,a,b))<geo::epsilon)snaps.append({foot,"垂足"});}
+                    if(geo::length(p,geo::project(p,a,b))<tolerance*2){segments.append({a,b});nearest.append({geo::project(p,a,b,true),"边上"});}
+                    if(!points_.isEmpty()){auto foot=geo::project(points_.last(),a,b,false);if(geo::length(foot,geo::project(foot,a,b))<geo::epsilon)snaps.append({foot,"边上"});}
                 }
             }
         }
         if(segments.size()<100)for(qsizetype i=0;i<segments.size();++i)for(qsizetype j=i+1;j<segments.size();++j){auto hit=geo::intersection(segments[i].first,segments[i].second,segments[j].first,segments[j].second);if(hit)snaps.append({*hit,"交点"});}
-        double best=tolerance;for(const auto& candidate:snaps){double d=geo::length(candidate.first,p);if(d<best){best=d;snapPoint_=candidate;}}
-        if(!snapPoint_){best=tolerance;for(const auto& candidate:nearest){double d=geo::length(candidate.first,p);if(d<best){best=d;snapPoint_=candidate;}}}
-        if(snapPoint_)return snapPoint_->first;
+        // Priority order (圆心→端点→交点→中点→象限点→边上), nearest within a tier.
+        snaps+=nearest;
+        int bestRank=std::numeric_limits<int>::max();double bestD=tolerance;std::optional<QPair<QPointF,QString>> chosen;
+        for(const auto& c:snaps){double d=geo::length(c.first,p);if(d>=tolerance)continue;int r=snapRank(c.second);
+            if(r<bestRank||(r==bestRank&&d<bestD)){bestRank=r;bestD=d;chosen=c;}}
+        if(chosen){snapPoint_=*chosen;publishSnap(chosen->second);return chosen->first;}
+        // Free point: round to a 0.01 mm grid when nothing is nearby; ortho/polar
+        // constraints below still apply for drawing tools.
+        double mmPerUnit=document->mmPerUnit();double step=(std::isfinite(mmPerUnit)&&mmPerUnit>0)?0.01/mmPerUnit:0.01;
+        p=QPointF(std::round(p.x()/step)*step,std::round(p.y()/step)*step);
+        snapPoint_={p,"自由点"};publishSnap("自由点");
+    } else {
+        publishSnap({});
+        if(gridSnap){double step=std::pow(10,std::floor(std::log10(35/scale_)));if(step*scale_<18)step*=5;
+            if(step>0){p=QPointF(std::round(p.x()/step)*step,std::round(p.y()/step)*step);return p;}}
     }
-    if(gridSnap){double step=std::pow(10,std::floor(std::log10(35/scale_)));if(step*scale_<18)step*=5;
-        if(step>0){p=QPointF(std::round(p.x()/step)*step,std::round(p.y()/step)*step);return p;}}
     if(!points_.isEmpty()){auto base=points_.last();if(tool_==Tool::Circle||tool_==Tool::Arc||tool_==Tool::Ellipse||tool_==Tool::Angle)base=points_.first();auto d=p-base;
         if(ortho)p=std::abs(d.x())>=std::abs(d.y())?QPointF(p.x(),base.y()):QPointF(base.x(),p.y());
         else if(polar){double t=std::round(geo::angle(base,p)/45)*45*geo::pi/180;p=base+QPointF(std::cos(t),std::sin(t))*geo::length(base,p);}}
@@ -554,10 +587,19 @@ void CadCanvas::acceptPoint(QPointF p) {
     else if(tool_==Tool::Circle&&n==2){e.kind=Kind::Circle;e.points={points_[0]};e.radius=geo::length(points_[0],p);if(e.radius>geo::epsilon)result=e;points_.clear();}
     else if(tool_==Tool::Arc&&n==3){e.kind=Kind::Arc;e.points={points_[0]};e.radius=geo::length(points_[0],points_[1]);e.start=geo::angle(points_[0],points_[1]);e.sweep=std::fmod(geo::angle(points_[0],p)-e.start+360,360);if(e.radius>geo::epsilon&&e.sweep>geo::epsilon)result=e;points_.clear();}
     else if(tool_==Tool::Ellipse&&n==3){auto c=points_[0],m=points_[1];double r=geo::length(c,m);if(r>geo::epsilon){e.kind=Kind::Ellipse;e.points={c,m-c};e.closed=true;e.ratio=geo::length(p,geo::project(p,c,m,false))/r;if(e.ratio>0&&e.ratio<=1)result=e;else emit message("短轴必须大于 0 且不超过长轴。");}points_.clear();}
-    else if((tool_==Tool::Distance||tool_==Tool::Horizontal||tool_==Tool::Vertical)&&n==2){auto d=p-points_[0];double len=tool_==Tool::Distance?geo::length(points_[0],p):tool_==Tool::Horizontal?std::abs(d.x()):std::abs(d.y());
-        auto text=toolName(tool_)+" = "+document->dualLength(len);
-        emit message(text+" · P1 "+absPt(points_[0])+" · P2 "+absPt(p)+" · ΔX "+value(std::abs(d.x()))+" · ΔY "+value(std::abs(d.y()))+" "+document->unitName());
-        emit measured(text+" · P1 "+absPt(points_[0])+" · P2 "+absPt(p),{});points_.clear();}
+    else if((tool_==Tool::Distance||tool_==Tool::Horizontal||tool_==Tool::Vertical)&&n==2){auto d=p-points_[0];double dx=std::abs(d.x()),dy=std::abs(d.y());
+        if(tool_==Tool::Distance){
+            double rel=std::sqrt(dx*dx+dy*dy);
+            auto text="距离 = "+document->dualLength(rel)+" · ΔX = "+document->dualLength(dx)+" · ΔY = "+document->dualLength(dy);
+            emit message(text+" · P1 "+absPt(points_[0])+" · P2 "+absPt(p)+" · 相对距离 √(ΔX²+ΔY²) = "+document->dualLength(rel));
+            emit measured(text+" · 相对距离 √(ΔX²+ΔY²) = "+document->dualLength(rel)+" · P1 "+absPt(points_[0])+" · P2 "+absPt(p),{});
+        }else{
+            double len=tool_==Tool::Horizontal?dx:dy;
+            auto text=toolName(tool_)+" = "+document->dualLength(len);
+            emit message(text+" · P1 "+absPt(points_[0])+" · P2 "+absPt(p)+" · ΔX "+value(dx)+" · ΔY "+value(dy)+" "+document->unitName());
+            emit measured(text+" · P1 "+absPt(points_[0])+" · P2 "+absPt(p),{});
+        }
+        points_.clear();}
     else if(tool_==Tool::Continuous&&n>1)emit message("本段 "+document->dualLength(geo::length(points_[n-2],p))+" · 累计 "+document->dualLength(geo::polyLength(points_))+" · 当前点 "+absPt(p)+" "+document->unitName());
     else if(tool_==Tool::Angle&&n==3){double delta=std::abs(geo::angle(points_[0],points_[1])-geo::angle(points_[0],p));emit message("夹角 = "+value(std::min(delta,360-delta))+"°");points_.clear();}
     else if(tool_==Tool::PointGap&&n==1){pointGapPreview_.reset();emit message("已指定测量点，请单击目标对象测量点到对象的距离。");}
@@ -706,7 +748,8 @@ void CadCanvas::paintEvent(QPaintEvent*) {
     }
     p.resetTransform();
     if(dragging_){QColor color(dragEnd_.x()<dragStart_.x()?branding::AppBrand::accent():QColor("#7ea7ff"));p.setPen(QPen(color,1,dragEnd_.x()<dragStart_.x()?Qt::DashLine:Qt::SolidLine));color.setAlpha(35);p.setBrush(color);p.drawRect(QRectF(dragStart_,dragEnd_).normalized());}
-    if(snapPoint_){auto pos=screenAt(snapPoint_->first);p.setPen(QPen(QColor("#ffce73"),1.5));p.setBrush(Qt::NoBrush);p.drawRect(QRectF(pos-QPointF(5,5),QSizeF(10,10)));p.drawText(pos+QPointF(12,-10),snapPoint_->second);}
+    if(snapPoint_){auto pos=screenAt(snapPoint_->first);drawSnapMarker(p,pos,snapPoint_->second);
+        QFont font=p.font();font.setBold(true);p.setFont(font);p.setPen(QColor("#e8f952"));p.drawText(pos+QPointF(12,-10),snapPoint_->second);}
     if(tool_==Tool::Gap&&gapPreview_) {
         auto mid=screenAt((gapPreview_->a+gapPreview_->b)/2);
         QFont font=p.font();font.setBold(true);p.setFont(font);p.setPen(QColor("#ffd76c"));
@@ -831,7 +874,8 @@ void CadCanvas::mouseMoveEvent(QMouseEvent* e) {
             if(e.kind==Kind::Circle||e.kind==Kind::Arc)emit liveMeasure("半径 R = "+document->dualLength(e.radius)+(e.kind==Kind::Arc?" · 弧长 = "+document->dualLength(e.length()):" · 直径 Ø = "+document->dualLength(e.radius*2)));
         } else emit liveMeasure("单击圆或圆弧读取半径 / 弧长");
     } else if(!points_.isEmpty()&&!panning_) {
-        if(tool_==Tool::Distance) emit liveMeasure("距离 = "+document->dualLength(geo::length(points_.last(),cursor_)));
+        if(tool_==Tool::Distance){auto d=cursor_-points_.last();double dx=std::abs(d.x()),dy=std::abs(d.y());
+            emit liveMeasure("距离 = "+document->dualLength(std::sqrt(dx*dx+dy*dy))+" · ΔX = "+document->dualLength(dx)+" · ΔY = "+document->dualLength(dy)+" · 相对 √(ΔX²+ΔY²)");}
         else if(tool_==Tool::Horizontal) emit liveMeasure("水平距离 = "+document->dualLength(std::abs(cursor_.x()-points_.last().x())));
         else if(tool_==Tool::Vertical) emit liveMeasure("垂直距离 = "+document->dualLength(std::abs(cursor_.y()-points_.last().y())));
         else if(tool_==Tool::Continuous) emit liveMeasure("本段 = "+document->dualLength(geo::length(points_.last(),cursor_))+" · 累计 = "+document->dualLength(geo::polyLength(points_)));

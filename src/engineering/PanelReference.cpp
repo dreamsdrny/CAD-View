@@ -271,9 +271,12 @@ Options panelGridFromReference(const Entity& source,const Document& reference,QS
     o.pitchX=pitchX;o.pitchY=pitchY;
     o.gapX=std::max(0.,pitchX-cellW);o.gapY=std::max(0.,pitchY-cellH);
     o.left=ml;o.right=mr;o.bottom=mb;o.top=mt;
-    o.panelWidth=uni.width()+ml+mr;o.panelHeight=uni.height()+mb+mt;
-    o.rails=false;o.automaticBridges=true;o.tolerance=0.001;
+    // Concrete process rails + bridges: margins must cover rail width + clearance.
+    o.rails=true;o.railWidth=5;o.railClearance=2;o.automaticBridges=true;o.tolerance=0.001;
     o.bridgeWidth=2; // default process bridge width (matches supplier 2.0 mm tabs)
+    const double need=o.railWidth+o.railClearance;
+    o.left=std::max(o.left,need);o.right=std::max(o.right,need);o.bottom=std::max(o.bottom,need);o.top=std::max(o.top,need);
+    o.panelWidth=uni.width()+o.left+o.right;o.panelHeight=uni.height()+o.bottom+o.top;
     o.minimumGap=std::max(0.,std::min(o.gapX,o.gapY));
     auto checked=generate(source,o,true);
     note(QString("按参考拼版反推：%1 行 × %2 列 = %3 PCS，步距 %4 × %5 mm，Array(SET) %6 × %7 mm，最小净距 %8 mm。")

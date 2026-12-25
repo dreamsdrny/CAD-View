@@ -27,6 +27,15 @@ MeasurePanel::MeasurePanel(QWidget* parent):QWidget(parent) {
     note_->setWordWrap(true);
     note_->hide();
     layout->addWidget(note_);
+    auto* legend=new QLabel;
+    legend->setObjectName("measureSnapLegend");
+    legend->setWordWrap(true);
+    legend->setTextFormat(Qt::RichText);
+    legend->setText("吸附图例（优先级从上到下）：<br>"
+        "<span style='color:#00e5ff;'>⊕ 圆心</span> · <span style='color:#3ddc84;'>□ 端点</span> · <span style='color:#ff9b3d;'>× 交点</span><br>"
+        "<span style='color:#ffd93d;'>◇ 中点</span> · <span style='color:#b06dff;'>◇ 象限点</span> · <span style='color:#ff6db3;'>● 边上</span> · <span style='color:#9aa7b8;'>· 自由点(0.01mm)</span>");
+    legend->setToolTip("测距时鼠标靠近图形自动吸附：圆心→端点→交点→中点→象限点→边上→自由点。光标旁显示类型标签，底部状态栏同步“吸附：xxx”。");
+    layout->addWidget(legend);
     layout->addWidget(new QLabel("测量记录（单击定位对象）"));
     records_=new QListWidget;
     records_->setObjectName("measureRecords");

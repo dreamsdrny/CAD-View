@@ -694,7 +694,9 @@ private slots:
         QCOMPARE(o.rows,3);QCOMPARE(o.columns,7);QCOMPARE(o.rotation,90);
         QVERIFY(std::abs(o.pitchX-28)<0.05);QVERIFY(std::abs(o.pitchY-67)<0.05);
         QVERIFY(std::abs(o.panelWidth-214.4)<0.5);
+        QVERIFY(o.rails);QVERIFY(o.automaticBridges);
         auto r=generate(pcs,o,true);QCOMPARE(r.pcs.size(),21);
+        QVERIFY(!r.rails.isEmpty());QVERIFY(!r.bridges.isEmpty());
     }
     void referenceBlockLayoutReproducesActualPanel() {
         auto referencePath=qEnvironmentVariable("CAD_TEST_PANEL_895_ENTITY"),sourcePath=qEnvironmentVariable("CAD_TEST_PANEL_895");

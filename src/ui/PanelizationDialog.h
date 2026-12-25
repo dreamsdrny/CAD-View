@@ -188,6 +188,7 @@ private:
     // export, drag picking, output) must never observe stale geometry.
     void flushRegenerate();
     void updatePreview();
+    void applyPreviewDisplay();
     void addBridge(engineering::panel::Bridge bridge);
     void editSuggestedBridges();
     void moveBridge(int index,int handle,QPointF delta);

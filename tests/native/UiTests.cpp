@@ -127,9 +127,11 @@ private slots:
         // silently fall back to the obsolete manual-pitch comparison path.
         QCOMPARE(dialog.findChild<QComboBox*>("panelStrategy")->currentIndex(),5);
         dialog.findChild<QPushButton*>("panelRunModes")->click();QTRY_VERIFY_WITH_TIMEOUT(!dialog.findChild<QPushButton*>("panelOptimizeCancel")->isEnabled(),30000);
-        auto* compared=dialog.findChild<QTableWidget*>("panelModeResults");QCOMPARE(compared->rowCount(),1);
-        QVERIFY2(compared->item(0,2)->text().toInt()>=10,qPrintable(compared->item(0,12)->text()));QVERIFY(compared->item(0,5)->text().toInt()>0);
-        qInfo()<<"905 automatic comparison PCS/SET, SET/WPNL, PCS/WPNL"<<compared->item(0,2)->text()<<compared->item(0,5)->text()<<compared->item(0,8)->text();
+        auto* compared=dialog.findChild<QTableWidget*>("panelModeResults");QVERIFY(compared->rowCount()>=1);
+        int best=0;for(int r=1;r<compared->rowCount();++r)if(compared->item(r,2)->text().toInt()>compared->item(best,2)->text().toInt())best=r;
+        QVERIFY2(compared->item(best,2)->text().toInt()>=10,qPrintable(compared->item(best,12)->text()));QVERIFY(compared->item(best,5)->text().toInt()>0);
+        qInfo()<<"905 automatic comparison PCS/SET, SET/WPNL, PCS/WPNL"<<compared->item(best,2)->text()<<compared->item(best,5)->text()<<compared->item(best,8)->text();
+        compared->selectRow(best);
         dialog.findChild<QPushButton*>("panelApplyMode")->click();QVERIFY(dialog.findChild<QCheckBox*>("panelAutoMargins")->isChecked());
         // Freeze automatic centre lines without lengthening the endpoints or
         // reconstructing waisted geometry from its display polygon.
@@ -1227,6 +1229,72 @@ private slots:
         QTRY_COMPARE(recorded.count(),1);
         QVERIFY2(recorded.first().first().toString().contains("45.000°"),qPrintable(recorded.first().first().toString()));
     }
+    void distanceToolShowsXYAndRelative() {
+        auto document=std::make_shared<Document>();document->units=4;
+        CadCanvas canvas(document);canvas.resize(800,600);canvas.show();canvas.snap=false;canvas.grid=false;canvas.fitDrawing();QTest::qWait(20);
+        canvas.setTool(Tool::Distance);
+        QSignalSpy recorded(&canvas,&CadCanvas::measured);
+        canvas.acceptPoint({0,0});
+        canvas.acceptPoint({3,4});
+        QTRY_COMPARE(recorded.count(),1);
+        const auto text=recorded.first().first().toString();
+        // 3-4-5 triangle: relative distance sqrt(3^2+4^2)=5, with X/Y components.
+        QVERIFY2(text.contains("距离 = 5.000 mm"),qPrintable(text));
+        QVERIFY2(text.contains("ΔX = 3.000 mm"),qPrintable(text));
+        QVERIFY2(text.contains("ΔY = 4.000 mm"),qPrintable(text));
+        QVERIFY2(text.contains("√(ΔX²+ΔY²)"),qPrintable(text));
+    }
+    void distanceSnapTypesPriorityAndFreePoint() {
+        auto document=std::make_shared<Document>();document->units=4;
+        Entity circle;circle.kind=Kind::Circle;circle.points={{0,0}};circle.radius=5;document->load(circle);
+        Entity line;line.points={{20,0},{30,0}};document->load(line);
+        Entity thru;thru.points={{0,0},{0,10}};document->load(thru); // endpoint coincides with centre
+        CadCanvas canvas(document);canvas.resize(900,700);canvas.show();canvas.snap=true;canvas.grid=false;canvas.gridSnap=false;canvas.fitDrawing();QTest::qWait(20);
+        canvas.setTool(Tool::Distance);
+        QSignalSpy snapSpy(&canvas,&CadCanvas::snapChanged);
+        auto snapAt=[&](QPointF model){QTest::mouseMove(&canvas,canvas.screenAt(model).toPoint());QTest::qWait(15);return canvas.cursorPoint();};
+        auto lastType=[&]{return snapSpy.isEmpty()?QString():snapSpy.last().first().toString();};
+        // Centre wins over the coincident line endpoint (priority 圆心>端点).
+        auto c=snapAt({0,0});QVERIFY(std::abs(c.x())<1e-6&&std::abs(c.y())<1e-6);QCOMPARE(lastType(),QString("圆心"));
+        auto e=snapAt({20,0});QVERIFY(std::abs(e.x()-20)<1e-6);QCOMPARE(lastType(),QString("端点"));
+        auto m=snapAt({25,0});QVERIFY(std::abs(m.x()-25)<1e-6);QCOMPARE(lastType(),QString("中点"));
+        auto q=snapAt({5,0});QVERIFY(std::abs(q.x()-5)<1e-6&&std::abs(q.y())<1e-6);QCOMPARE(lastType(),QString("象限点"));
+        auto on=snapAt({22,0});QCOMPARE(lastType(),QString("边上"));
+        // Move to an empty on-screen corner: no geometry nearby -> free point.
+        QTest::mouseMove(&canvas,QPoint(860,660));QTest::qWait(15);
+        auto free=canvas.cursorPoint();QCOMPARE(lastType(),QString("自由点"));
+        // Free point rounds to 0.01 mm.
+        QVERIFY(std::abs(free.x()*100-std::round(free.x()*100))<1e-6);
+        QVERIFY(std::abs(free.y()*100-std::round(free.y()*100))<1e-6);
+    }
+    void panelMaskColorManualEditAndComparisonAutoPopulate() {
+        Document d;d.units=4;Entity e;e.kind=Kind::Polyline;e.closed=true;e.points={{0,0},{20,0},{20,10},{0,10}};d.load(e);d.markSaved();
+        PanelizationDialog dialog(d,{},{});dialog.show();QTRY_VERIFY(dialog.findChild<QComboBox*>("panelContourCandidates")->count()>0);
+        dialog.findChild<QCheckBox*>("panelFixed")->setChecked(true);
+        dialog.findChild<QDoubleSpinBox*>("panelWidth")->setValue(100);dialog.findChild<QDoubleSpinBox*>("panelHeight")->setValue(60);
+        dialog.findChild<QSpinBox*>("panelRows")->setValue(2);dialog.findChild<QSpinBox*>("panelColumns")->setValue(2);
+        QTRY_VERIFY(dialog.findChild<QPushButton*>("panelGenerate")->isEnabled());
+        auto* preview=dialog.findChild<CadCanvas*>("panelPreviewCanvas");QVERIFY(preview);
+        // Masking: hide rails -> preview layer hidden; recolor bridges -> layer color.
+        QVERIFY(dialog.findChild<QCheckBox*>("panelMaskRail")->isChecked());
+        dialog.findChild<QCheckBox*>("panelMaskRail")->setChecked(false);
+        QVERIFY(!preview->document->layers.value("PANEL_RAIL").visible);
+        dialog.findChild<QCheckBox*>("panelMaskRail")->setChecked(true);
+        QVERIFY(preview->document->layers.value("PANEL_RAIL").visible);
+        auto* bridgeColor=dialog.findChild<QPushButton*>("panelColorBridge");
+        bridgeColor->setProperty("color",QColor("#ff0000"));dialog.findChild<QCheckBox*>("panelMaskBridge")->setChecked(false);dialog.findChild<QCheckBox*>("panelMaskBridge")->setChecked(true);
+        QCOMPARE(preview->document->layers.value("PANEL_BRIDGE").color,QColor("#ff0000"));
+        // Manual edit affordance enables advanced editing.
+        dialog.findChild<QPushButton*>("panelManualEdit")->click();
+        QVERIFY(dialog.findChild<QCheckBox*>("panelAdvancedOptions")->isChecked());
+        // Comparison tab auto-populates with multiple schemes incl. shipment/utilization.
+        dialog.findChild<QTabWidget*>("panelTabs")->setCurrentIndex(2);
+        auto* table=dialog.findChild<QTableWidget*>("panelModeResults");
+        QTRY_VERIFY_WITH_TIMEOUT(table->rowCount()>=2,60000);
+        bool hasUtil=false,hasShip=false;
+        for(int r=0;r<table->rowCount();++r){if(table->item(r,6)&&table->item(r,6)->text()!="—")hasUtil=true;if(table->item(r,11)&&table->item(r,11)->text()!="—")hasShip=true;}
+        QVERIFY(hasUtil);QVERIFY(hasShip);
+    }
     void dimensionToolsCreateRadiusDiameterAndAngular() {
         auto document=std::make_shared<Document>();document->units=4;
         Entity circle;circle.kind=Kind::Circle;circle.points={{0,0}};circle.radius=10;document->load(circle);
@@ -1842,12 +1910,16 @@ private slots:
         qInfo()<<"844 auto SET"<<w<<"x"<<h;
         // The sibling -panel.dxf reference must drive a 7x3 grid of 90-degree PCS.
         QVERIFY2(status->text().contains("按参考拼版反推"),qPrintable(status->text()));
-        QVERIFY(std::abs(w-214.4)<0.5);QVERIFY(std::abs(h-199.0)<0.5);
+        QVERIFY(std::abs(w-214.4)<0.5);QVERIFY(std::abs(h-204.65)<0.6);
         QCOMPARE(dialog.findChild<QSpinBox*>("panelRows")->value(),3);
         QCOMPARE(dialog.findChild<QSpinBox*>("panelColumns")->value(),7);
-        auto out=dialog.outputDocument();int pcs=0;for(const auto& e:out.entities)pcs+=e.layer=="PANEL_PCS";
-        QCOMPARE(pcs,21);
+        auto out=dialog.outputDocument();int pcs=0,rails=0,bridges=0;
+        for(const auto& e:out.entities){pcs+=e.layer=="PANEL_PCS";rails+=e.layer=="PANEL_RAIL";bridges+=e.layer=="PANEL_BRIDGE";}
+        QCOMPARE(pcs,21);QVERIFY(rails>0);QVERIFY(bridges>0);
         QVERIFY(dialog.findChild<QPushButton*>("panelGenerate")->isEnabled());
+        // Reference apply also kicks off the multi-method comparison.
+        auto* modes=dialog.findChild<QTableWidget*>("panelModeResults");
+        QTRY_VERIFY_WITH_TIMEOUT(modes->rowCount()>=2,60000);
         QFileInfo src(path);
         QVERIFY(QFileInfo::exists(src.absolutePath()+"/"+src.completeBaseName()+"-auto-panel.dxf"));
         auto artifacts=qEnvironmentVariable("CAD_TEST_PANEL_844_OUTPUT");

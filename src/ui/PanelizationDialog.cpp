@@ -35,6 +35,7 @@
 #include <QTimer>
 #include <QFileDialog>
 #include <QMessageBox>
+#include <QColorDialog>
 #include <QFileInfo>
 #include <QDir>
 #include <QTemporaryDir>
@@ -1018,6 +1019,24 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     connect(showOffset,&QCheckBox::toggled,this,[this]{updatePreview();});connect(outputOffset,&QCheckBox::toggled,this,[this]{updatePreview();});connect(marker,&QCheckBox::toggled,this,[this]{updatePreview();});connect(offsetDistance,&QDoubleSpinBox::valueChanged,this,[this]{updatePreview();});
     connect(details,&QPushButton::clicked,this,[this,showOffset,marker,panelCanvas]{if(!result_||result_->pcs.size()<2){status_->setText("至少需要两个有效 PCS，才能查看对拼细节。");return;}showOffset->setChecked(true);marker->setChecked(true);updatePreview();
         auto box=contour::bounds(result_->pcs[0]).united(contour::bounds(result_->pcs[1]));panelCanvas->autoFit=false;preview_->fitRegion(box.adjusted(-3,-3,3,3));});
+    auto* maskGrid=new QGridLayout;panelLayout->addLayout(maskGrid);
+    auto* maskCaption=new QLabel("屏蔽 / 颜色（仅预览显示，不影响加工输出）");maskCaption->setWordWrap(true);maskGrid->addWidget(maskCaption,0,0,1,3);
+    auto addMaskRow=[&](int row,const QString& label,const QString& boxName,const QString& colorName,const QString& color){
+        auto* box=check(label,boxName,true);maskGrid->addWidget(box,row,0);
+        auto* colorBtn=new QPushButton("颜色");colorBtn->setObjectName(colorName);colorBtn->setProperty("color",QColor(color));
+        colorBtn->setStyleSheet(QString("background:%1;").arg(color));colorBtn->setToolTip("点击修改该组在预览中的显示颜色。");
+        maskGrid->addWidget(colorBtn,row,1);
+        connect(box,&QCheckBox::toggled,this,[this]{updatePreview();});
+        connect(colorBtn,&QPushButton::clicked,this,[this,colorBtn]{QColor c=QColorDialog::getColor(colorBtn->property("color").value<QColor>(),this,"选择显示颜色");if(c.isValid()){colorBtn->setProperty("color",c);colorBtn->setStyleSheet(QString("background:%1;").arg(c.name()));updatePreview();}});
+    };
+    addMaskRow(1,"PCS 外轮廓","panelMaskPcs","panelColorPcs","#56d9bd");
+    addMaskRow(2,"工艺边 / 外框","panelMaskRail","panelColorRail","#ffce73");
+    addMaskRow(3,"凹槽 / 内部细节","panelMaskSlot","panelColorSlot","#8196a6");
+    addMaskRow(4,"连接筋连接区","panelMaskBridge","panelColorBridge","#e59cff");
+    auto* manualEdit=new QPushButton("手动添加 / 编辑 PCS·筋·尺寸");manualEdit->setObjectName("panelManualEdit");
+    manualEdit->setToolTip("打开高级编辑：独立 PCS 位置（可增删/旋转/拖动）、手动连接筋、辅助孔与 SET 宽高调整。");
+    maskGrid->addWidget(manualEdit,1,2,4,1);
+    connect(manualEdit,&QPushButton::clicked,this,[this]{if(auto* a=findChild<QCheckBox*>("panelAdvancedOptions"))a->setChecked(true);fixed_->setChecked(true);if(auto* t=findChild<QTabWidget*>("panelTabs"))t->setCurrentIndex(1);status_->setText("已打开手动编辑：在右侧高级页增删 PCS / 连接筋、调整 SET 宽高；预览可拖动 PCS / 筋 / 工艺边 / 尺寸线。");});
     auto* bridgeButtons=new QHBoxLayout;panelLayout->addLayout(bridgeButtons);
     auto* pick=new QPushButton("手动筋：点两端");pick->setToolTip("在实际 PCS / 工艺边内点起点和终点，表格可精确调整。");pick->setCheckable(true);pick->setObjectName("panelPickBridge");bridgeButtons->addWidget(pick);
     auto start=std::make_shared<std::optional<QPointF>>();
@@ -1107,6 +1126,11 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     connect(multiCancel,&QPushButton::clicked,this,[this]{if(multiCancelled_)multiCancelled_->store(true);multiStatus_->setText("正在取消多材料拼版…");});
     connect(multiResults_,&QTableWidget::itemSelectionChanged,this,[this]{int row=multiResults_->currentRow();showMultiPreview(row);multiApply_->setEnabled(!multiBusy_&&row>=0&&row<multiData_.size()&&multiData_[row].totalPcs>0);});
     connect(multiApply_,&QPushButton::clicked,this,[this]{applyMultiMaterial(multiResults_->currentRow());});
+    // Auto-populate the comparison tab so it is never empty when opened.
+    connect(tabs_,&QTabWidget::currentChanged,this,[this](int idx){
+        if(idx==2&&modeResults_&&modeResults_->rowCount()==0&&!optimizing_&&!autoSetBusy_&&fixed_->isChecked()&&contours_->currentIndex()>=0)
+            startModeComparison();
+    });
     connect(&multiWatcher_,&QFutureWatcher<engineering::panel::MultiPanelSetResult>::finished,this,[this]{
         auto r=multiWatcher_.result();multiBusy_=false;
         if(auto* b=findChild<QPushButton*>("panelMultiRun"))b->setEnabled(true);
@@ -2200,7 +2224,26 @@ void PanelizationDialog::updatePreview() {
         }
     }catch(const std::exception& e){status_->setText(status_->text()+"\n外偏置参考线未显示："+errorText(e));}}
     auto* panelCanvas=static_cast<PanelCanvas*>(preview_);panelCanvas->bridgeHandles=result_->bridgeDefinitions;
-    *preview_->document=std::move(document);preview_->synchronize();if(panelCanvas->autoFit)preview_->fitDrawing();
+    *preview_->document=std::move(document);applyPreviewDisplay();if(panelCanvas->autoFit)preview_->fitDrawing();
+}
+void PanelizationDialog::applyPreviewDisplay() {
+    if(!preview_||!preview_->document)return;
+    const QVector<QPair<QString,QStringList>> groups={
+        {"panelMaskPcs",{"PANEL_PCS","PANEL_FUSED"}},
+        {"panelMaskRail",{"PANEL_RAIL","PANEL_FRAME"}},
+        {"panelMaskSlot",{"PANEL_SLOT"}},
+        {"panelMaskBridge",{"PANEL_BRIDGE"}}};
+    for(const auto& g:groups){
+        auto* box=findChild<QCheckBox*>(g.first);
+        QString colorName=g.first;colorName.replace("Mask","Color");
+        auto* btn=findChild<QPushButton*>(colorName);
+        bool show=!box||box->isChecked();
+        QColor c=btn?btn->property("color").value<QColor>():QColor();
+        for(const auto& layer:g.second)if(preview_->document->layers.contains(layer)){
+            auto& l=preview_->document->layers[layer];l.visible=show;if(c.isValid())l.color=c;
+        }
+    }
+    preview_->synchronize();preview_->update();
 }
 void PanelizationDialog::editSuggestedBridges() {
     if(!result_||optimizing_||!autoBridges_->isChecked())return;
@@ -2412,7 +2455,7 @@ void PanelizationDialog::startReferenceAuto() {
         if(material_)material_->protectSource(abs);
         engineering::fpc::SetSpec set;set.options=o;applyMaterial(set);
         if(auto* t=findChild<QTabWidget*>("panelTabs"))t->setCurrentIndex(1);
-        if(result_){status_->setText(msg+"\n已按参考拼版 "+QFileInfo(ref).fileName()+" 自动应用；可拖动 PCS / 连接筋 / 工艺边 / 尺寸线微调。");autoSavePanel();}
+        if(result_){status_->setText(msg+"\n已按参考拼版 "+QFileInfo(ref).fileName()+" 自动应用（含工艺边 / 连接筋）；可拖动 PCS / 连接筋 / 工艺边 / 尺寸线微调。");autoSavePanel();startModeComparison();}
         else status_->setText(msg+"\n应用后校验未通过："+status_->text());
     }catch(const std::exception& e){
         status_->setText("按参考拼版不可用（"+errorText(e)+"），改用多材料自动拼版。");

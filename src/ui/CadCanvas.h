@@ -91,6 +91,9 @@ signals:
     // Completed measurement: text includes kind and dual-unit values, ids locate
     // the involved objects in the drawing.
     void measured(QString text, QVector<EntityId> ids);
+    // Current object-snap type under the cursor (empty when not snapping), for the
+    // status bar "吸附：xxx" readout.
+    void snapChanged(QString type);
 protected:
     void paintEvent(QPaintEvent*) override;
     void wheelEvent(QWheelEvent*) override;
@@ -140,6 +143,11 @@ private:
     void warnBudgetFallback(EntityId id,bool fallback);
     QPointF constrained(QPointF point);
     void refreshCursorFromMouse();
+    // Object-snap priority: 圆心→端点→交点→中点→象限点→边上→自由点.
+    static int snapRank(const QString& type);
+    static void drawSnapMarker(QPainter& painter,QPointF screen,const QString& type);
+    void publishSnap(const QString& type);
+    QString lastSnapType_;
     EntityId add(Entity entity);
     EntityId pickEntity(QPointF modelPosition, bool measurableOnly = false);
     EntityId pickTextForEditing(QPointF modelPosition);

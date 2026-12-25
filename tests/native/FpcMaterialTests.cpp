@@ -18,8 +18,12 @@ private slots:
         o.rails=false;o.automaticBridges=false;o.minimumGap=1;o.explicitPitch=true;o.gapX=o.gapY=o.pitchX=o.pitchY=9999;
         fpc::Material m;m.width=150;m.height=100;m.left=m.right=m.bottom=m.top=5;m.availablePanels=3;m.order=100;m.yieldPercent=90;
         panel::NestSettings budget;budget.maxChecks=10000;budget.maxMilliseconds=2000;
-        auto result=panel::compareModes(e,o,m,panel::LayoutStrategy::Automatic,budget);QCOMPARE(result.candidates.size(),1);
-        const auto& c=result.candidates.first();QVERIFY2(c.valid,qPrintable(c.message));QVERIFY(c.result.pcs.size()>=9);QVERIFY(c.material);
+        auto result=panel::compareModes(e,o,m,panel::LayoutStrategy::Automatic,budget);
+        // Automatic now also compares the classic layouts; pick the automatic row.
+        QCOMPARE(result.candidates.size(),5);
+        const auto* cp=&result.candidates.first();
+        for(const auto& cand:result.candidates)if(cand.strategy==panel::LayoutStrategy::Automatic)cp=&cand;
+        const auto& c=*cp;QVERIFY2(c.valid,qPrintable(c.message));QVERIFY(c.result.pcs.size()>=9);QVERIFY(c.material);
         QCOMPARE(c.material->metrics.piecesPerPanel,c.material->metrics.setsPerPanel*c.result.pcs.size());
         QCOMPARE(c.material->metrics.availableShipment,qint64(std::floor(c.material->metrics.piecesPerPanel*3*0.9+1e-9)));
     }

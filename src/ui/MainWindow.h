@@ -39,6 +39,7 @@ private:
     QTextEdit* console_;
     QLineEdit* command_;
     QLabel *coordinate_,*count_;
+    QLabel* snapStatus_=nullptr;
     QLabel* textEditHint_=nullptr;
     QPushButton* textEditButton_=nullptr;
     QAction* editTextAction_=nullptr;
