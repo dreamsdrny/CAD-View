@@ -3,7 +3,7 @@
 #include <functional>
 
 namespace cad::engineering::panel {
-enum class LayoutStrategy { Regular, Alternating, PairFill, MultiDirection, CompareAll, Current, Automatic };
+enum class LayoutStrategy { Regular, Alternating, PairFill, MultiDirection, CompareAll, Current, Automatic, Rotated, Mirror, YinYang, Ring, Radial };
 struct ModeCandidate {
     LayoutStrategy strategy=LayoutStrategy::Regular;
     QString name,message;
@@ -24,4 +24,6 @@ struct ModeComparison {
 ModeComparison compareModes(const Entity& source,const Options& options,const fpc::Material& material,
                             LayoutStrategy strategy,const NestSettings& settings={},
                             const std::function<bool()>& cancelled={});
+// Human-readable description / common use / caution for each panelization method.
+QString methodNote(LayoutStrategy strategy);
 }

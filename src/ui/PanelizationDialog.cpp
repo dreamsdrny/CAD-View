@@ -1128,7 +1128,7 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
     connect(multiApply_,&QPushButton::clicked,this,[this]{applyMultiMaterial(multiResults_->currentRow());});
     // Auto-populate the comparison tab so it is never empty when opened.
     connect(tabs_,&QTabWidget::currentChanged,this,[this](int idx){
-        if(idx==2&&modeResults_&&modeResults_->rowCount()==0&&!optimizing_&&!autoSetBusy_&&fixed_->isChecked()&&contours_->currentIndex()>=0)
+        if(idx==2&&modeResults_&&modeResults_->rowCount()==0&&!optimizing_&&!autoSetBusy_&&contours_->currentIndex()>=0)
             startModeComparison();
     });
     connect(&multiWatcher_,&QFutureWatcher<engineering::panel::MultiPanelSetResult>::finished,this,[this]{
@@ -1376,7 +1376,8 @@ PanelizationDialog::PanelizationDialog(const Document& source,const QSet<EntityI
             if(c.material){const auto& x=c.material->metrics;cells<<QString::number(x.setsPerPanel)<<percentage(x.setPanelUtilization)<<percentage(x.pcsPanelUtilization)<<QString::number(x.piecesPerPanel)<<QString::number(x.availableShipment)<<QString::number(x.panelsRequired)<<QString::number(x.expectedShipment);}
             else cells<<"—"<<"—"<<"—"<<"—"<<"—"<<"—"<<"—";
             cells<<(c.valid?(c.material?"SET / WPNL 已计算：":"SET 有效，WPNL 未计算："):"不可应用：")+c.message;
-            for(int col=0;col<cells.size();++col){auto* item=new QTableWidgetItem(cells[col]);item->setToolTip(c.message);modeResults_->setItem(row,col,item);}}
+            for(int col=0;col<cells.size();++col){auto* item=new QTableWidgetItem(cells[col]);item->setToolTip(c.message);modeResults_->setItem(row,col,item);}
+            if(auto* nameItem=modeResults_->item(row,0))nameItem->setToolTip(c.name+"\n"+engineering::panel::methodNote(c.strategy)+"\n"+c.message);}
         if(first>=0)modeResults_->selectRow(first);
         else if(!modeCandidates_.isEmpty())modeResults_->selectRow(0);
         applyingMode_=false;tabs_->setCurrentIndex(2);previewModeCandidate();
@@ -1597,13 +1598,21 @@ void PanelizationDialog::startModeComparison(){
     if(optimizing_||autoSetBusy_)return;
     flushRegenerate();
     if(material_&&material_->busy()){status_->setText("材料方案搜索进行中，请先取消或等待完成。");return;}
-    if(!fixed_->isChecked()){status_->setText("请先勾选固定 SET 并输入宽高，再计算排版方案。");return;}
     int index=contours_->currentIndex();if(index<0||index>=candidates_.size()){status_->setText("请先确认单 PCS 闭合外轮廓。");return;}
     if(contourIncomplete()){status_->setText(incompleteContourMessage());return;}
+    if(!fixed_->isChecked()){
+        // Auto-derive a 2x2 SET so the comparison always has a boundary to fill.
+        auto b=contour::bounds(candidates_[index]);double gap=minimum_->value()+0.001;
+        fixed_->setChecked(true);
+        width_->setValue(2*b.width()+gap+left_->value()+right_->value());
+        height_->setValue(2*b.height()+gap+bottom_->value()+top_->value());
+        flushRegenerate();
+    }
     try{
         auto process=options();if(!process.bridges.isEmpty())throw std::runtime_error("请先清空手动连接筋；应用方案后重新确认。");
         auto m=material_->snapshot();fpc::workArea(m);auto source=candidates_[index];auto selected=strategy_->currentIndex()==5?engineering::panel::LayoutStrategy::Automatic:static_cast<engineering::panel::LayoutStrategy>(strategy_->currentIndex());
         engineering::panel::NestSettings settings;settings.quarterTurn=nestQuarter_->isChecked();settings.fillSingles=true;
+        settings.maxMilliseconds=6000;settings.maxChecks=30000; // keep the multi-method comparison responsive
         invalidateModeComparison();optimizeCancelled_=std::make_shared<std::atomic_bool>(false);auto token=optimizeCancelled_;optimizing_=true;runModes_->setEnabled(false);optimize_->setEnabled(false);nest_->setEnabled(false);cancelOptimize_->setEnabled(true);
         findChild<QLabel*>("panelModeMaterialSummary")->setText(QString("WPNL %1 × %2 mm ｜ 四边 左/右/下/上 %3/%4/%5/%6 mm ｜ SET 间距 %7 × %8 mm ｜ 订单 %9 PCS ｜ 已有 %10 张 ｜ 良率 %11% ｜ %12")
             .arg(value(m.width,3),value(m.height,3),value(m.left,3),value(m.right,3),value(m.bottom,3),value(m.top,3),value(m.gapX,3),value(m.gapY,3))
@@ -2455,7 +2464,7 @@ void PanelizationDialog::startReferenceAuto() {
         if(material_)material_->protectSource(abs);
         engineering::fpc::SetSpec set;set.options=o;applyMaterial(set);
         if(auto* t=findChild<QTabWidget*>("panelTabs"))t->setCurrentIndex(1);
-        if(result_){status_->setText(msg+"\n已按参考拼版 "+QFileInfo(ref).fileName()+" 自动应用（含工艺边 / 连接筋）；可拖动 PCS / 连接筋 / 工艺边 / 尺寸线微调。");autoSavePanel();startModeComparison();}
+        if(result_){status_->setText(msg+"\n已按参考拼版 "+QFileInfo(ref).fileName()+" 自动应用（含工艺边 / 连接筋）；可拖动 PCS / 连接筋 / 工艺边 / 尺寸线微调。打开“排版方案比较”可见多种拼版方式。");autoSavePanel();}
         else status_->setText(msg+"\n应用后校验未通过："+status_->text());
     }catch(const std::exception& e){
         status_->setText("按参考拼版不可用（"+errorText(e)+"），改用多材料自动拼版。");

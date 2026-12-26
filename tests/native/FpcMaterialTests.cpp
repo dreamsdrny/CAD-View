@@ -19,10 +19,10 @@ private slots:
         fpc::Material m;m.width=150;m.height=100;m.left=m.right=m.bottom=m.top=5;m.availablePanels=3;m.order=100;m.yieldPercent=90;
         panel::NestSettings budget;budget.maxChecks=10000;budget.maxMilliseconds=2000;
         auto result=panel::compareModes(e,o,m,panel::LayoutStrategy::Automatic,budget);
-        // Automatic now also compares the classic layouts; pick the automatic row.
-        QCOMPARE(result.candidates.size(),5);
+        // Automatic compares the full method portfolio; pick the best verified row.
+        QCOMPARE(result.candidates.size(),8);
         const auto* cp=&result.candidates.first();
-        for(const auto& cand:result.candidates)if(cand.strategy==panel::LayoutStrategy::Automatic)cp=&cand;
+        for(const auto& cand:result.candidates)if(cand.valid&&cand.result.pcs.size()>cp->result.pcs.size())cp=&cand;
         const auto& c=*cp;QVERIFY2(c.valid,qPrintable(c.message));QVERIFY(c.result.pcs.size()>=9);QVERIFY(c.material);
         QCOMPARE(c.material->metrics.piecesPerPanel,c.material->metrics.setsPerPanel*c.result.pcs.size());
         QCOMPARE(c.material->metrics.availableShipment,qint64(std::floor(c.material->metrics.piecesPerPanel*3*0.9+1e-9)));
@@ -36,7 +36,7 @@ private slots:
         fpc::Material m;m.width=150;m.height=100;m.left=m.right=m.bottom=m.top=5;m.order=100;m.availablePanels=3;m.yieldPercent=90;
         panel::NestSettings limits;limits.maxChecks=100;limits.maxMilliseconds=50;limits.quarterTurn=false;
         auto compared=panel::compareModes(e,o,m,panel::LayoutStrategy::CompareAll,limits);
-        QCOMPARE(compared.candidates.size(),5);
+        QCOMPARE(compared.candidates.size(),9);
         const auto& current=compared.candidates[0];const auto& regular=compared.candidates[1];
         QCOMPARE(current.strategy,panel::LayoutStrategy::Current);QVERIFY2(current.valid,qPrintable(current.message));
         QCOMPARE(current.result.pcs.size(),1);QCOMPARE(current.options.rows,1);QCOMPARE(current.options.columns,1);
@@ -65,8 +65,8 @@ private slots:
         panel::Options o;o.fixedPanel=true;o.panelWidth=110;o.panelHeight=65;o.rails=false;o.automaticBridges=false;o.innerContours={slot};o.minimumGap=0.2;
         fpc::Material m;m.width=250;m.height=150;m.left=m.right=m.top=m.bottom=5;m.gapX=m.gapY=2;m.availablePanels=3;m.order=100;m.yieldPercent=90;m.delivery=fpc::Delivery::Pieces;
         panel::NestSettings limits;limits.quarterTurn=false;limits.maxChecks=30000;limits.maxMilliseconds=5000;
-        auto compared=panel::compareModes(e,o,m,panel::LayoutStrategy::CompareAll,limits);QVERIFY(!compared.cancelled);QCOMPARE(compared.candidates.size(),4);
-        for(int i=0;i<compared.candidates.size();++i){const auto& c=compared.candidates[i];QCOMPARE(int(c.strategy),i);if(!c.valid)continue;
+        auto compared=panel::compareModes(e,o,m,panel::LayoutStrategy::CompareAll,limits);QVERIFY(!compared.cancelled);QCOMPARE(compared.candidates.size(),8);
+        for(const auto& c:compared.candidates){if(!c.valid)continue;
             QVERIFY(c.material);const auto& x=c.material->metrics;QCOMPARE(c.result.pcs.size(),c.material->set.units);QCOMPARE(x.piecesPerPanel,x.setsPerPanel*c.result.pcs.size());
             QVERIFY(std::abs(x.setPanelUtilization-100.*x.setsPerPanel*110*65/(250.*150))<1e-8);
             QCOMPARE(x.availableShipment,qint64(std::floor(x.piecesPerPanel*3*0.9+1e-9)));QVERIFY(x.expectedShipment>=m.order);

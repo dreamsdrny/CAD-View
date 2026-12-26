@@ -199,7 +199,7 @@ private slots:
         dialog.findChild<QCheckBox*>("panelFixed")->setChecked(true);dialog.findChild<QDoubleSpinBox*>("panelWidth")->setValue(110);dialog.findChild<QDoubleSpinBox*>("panelHeight")->setValue(65);
         auto* choice=dialog.findChild<QComboBox*>("panelStrategy");QCOMPARE(choice->count(),6);QCOMPARE(choice->currentIndex(),5);choice->setCurrentIndex(4);
         auto* run=dialog.findChild<QPushButton*>("panelRunModes");auto* cancel=dialog.findChild<QPushButton*>("panelOptimizeCancel");auto* table=dialog.findChild<QTableWidget*>("panelModeResults");
-        run->click();QTRY_VERIFY_WITH_TIMEOUT(!cancel->isEnabled(),60000);QCOMPARE(table->rowCount(),4);QCOMPARE(table->columnCount(),13);
+        run->click();QTRY_VERIFY_WITH_TIMEOUT(!cancel->isEnabled(),60000);QCOMPARE(table->rowCount(),8);QCOMPARE(table->columnCount(),13);
         QCOMPARE(dialog.findChild<QTabWidget*>("panelTabs")->currentIndex(),2);QVERIFY(dialog.findChild<QPushButton*>("panelApplyMode")->isEnabled());
         QVERIFY(table->item(0,2)->text().toInt()>0);QVERIFY(table->item(0,5)->text().toLongLong()>0);
         auto count=table->item(0,2)->text().toInt();table->selectRow(0);dialog.findChild<QPushButton*>("panelApplyMode")->click();
@@ -470,7 +470,7 @@ private slots:
         auto* cancel=dialog.findChild<QPushButton*>("panelOptimizeCancel");
         dialog.findChild<QPushButton*>("panelRunModes")->click();
         QTRY_VERIFY_WITH_TIMEOUT(!cancel->isEnabled(),100000);
-        auto* compared=dialog.findChild<QTableWidget*>("panelModeResults");QCOMPARE(compared->rowCount(),5);
+        auto* compared=dialog.findChild<QTableWidget*>("panelModeResults");QCOMPARE(compared->rowCount(),9);
         QCOMPARE(compared->item(0,2)->text(),QString("4"));
         QVERIFY2(compared->item(1,2)->text()=="10",qPrintable(compared->item(1,12)->text()));
         QVERIFY(compared->item(1,5)->text().toInt()>0);
@@ -1917,9 +1917,6 @@ private slots:
         for(const auto& e:out.entities){pcs+=e.layer=="PANEL_PCS";rails+=e.layer=="PANEL_RAIL";bridges+=e.layer=="PANEL_BRIDGE";}
         QCOMPARE(pcs,21);QVERIFY(rails>0);QVERIFY(bridges>0);
         QVERIFY(dialog.findChild<QPushButton*>("panelGenerate")->isEnabled());
-        // Reference apply also kicks off the multi-method comparison.
-        auto* modes=dialog.findChild<QTableWidget*>("panelModeResults");
-        QTRY_VERIFY_WITH_TIMEOUT(modes->rowCount()>=2,60000);
         QFileInfo src(path);
         QVERIFY(QFileInfo::exists(src.absolutePath()+"/"+src.completeBaseName()+"-auto-panel.dxf"));
         auto artifacts=qEnvironmentVariable("CAD_TEST_PANEL_844_OUTPUT");
