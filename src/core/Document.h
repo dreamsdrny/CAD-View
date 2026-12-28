@@ -47,6 +47,11 @@ public:
     // does not have to re-parse the whole original DXF.
     QHash<QString,QSet<QString>> sourceLayerKeys;
     QStringList warnings;
+    // Named block library (secondary development / professional editing). Definitions
+    // are stored in document units; INSERT stamps independent copies.
+    QHash<QString,QVector<Entity>> blocks;
+    void defineBlock(const QString& name,const QVector<Entity>& entities);
+    QVector<EntityId> insertBlock(const QString& name,QPointF offset);
 
     EntityId allocateId();
     void load(Entity e);

@@ -1782,7 +1782,9 @@ private slots:
         auto original=window.canvas()->document;window.canvas()->selectIds({original->entities.begin().key()});bool accepted=false;
         QTimer timer;timer.setInterval(10);connect(&timer,&QTimer::timeout,&window,[&]{auto* dialog=window.findChild<QDialog*>("panelizationDialog");if(!dialog)return;auto* button=dialog->findChild<QPushButton*>("panelGenerate");if(button&&button->isEnabled()){accepted=true;dialog->findChild<QComboBox*>("panelAutoMode")->setCurrentIndex(2);button->click();}});timer.start();
         QTimer::singleShot(5000,&window,[&]{if(auto* dialog=window.findChild<QDialog*>("panelizationDialog"))dialog->reject();});
-        window.executeCommand("PANEL");timer.stop();QVERIFY(accepted);QVERIFY(window.canvas()->document!=original);QCOMPARE(original->entities.size(),1);QVERIFY(!original->modified());
+        window.executeCommand("PANEL");
+        QTRY_VERIFY_WITH_TIMEOUT(accepted&&window.canvas()->document!=original,15000);
+        timer.stop();QVERIFY(accepted);QVERIFY(window.canvas()->document!=original);QCOMPARE(original->entities.size(),1);QVERIFY(!original->modified());
         QVERIFY(window.canvas()->document->modified());window.canvas()->document->markSaved();
     }
     void automaticPanelWithNoSelectionGeneratesActualEntities() {
@@ -1792,7 +1794,9 @@ private slots:
         bool clicked=false;QTimer timer;timer.setInterval(20);connect(&timer,&QTimer::timeout,&window,[&]{if(auto* dialog=window.findChild<QDialog*>("panelizationDialog")) {
             auto* combo=dialog->findChild<QComboBox*>("panelContourCandidates");if(combo&&combo->count()>0){clicked=true;dialog->findChild<QComboBox*>("panelAutoMode")->setCurrentIndex(2);dialog->findChild<QPushButton*>("panelGenerate")->click();}
         }});timer.start();QTimer::singleShot(10000,&window,[&]{if(auto* dialog=window.findChild<QDialog*>("panelizationDialog"))dialog->reject();});
-        action->trigger();timer.stop();QVERIFY(clicked);auto result=window.canvas()->document;QVERIFY(result!=original);int count=0;for(const auto& e:result->entities)if(e.layer=="PANEL_PCS")++count;QCOMPARE(count,4);
+        action->trigger();
+        QTRY_VERIFY_WITH_TIMEOUT(clicked&&window.canvas()->document!=original,15000);
+        timer.stop();QVERIFY(clicked);auto result=window.canvas()->document;QVERIFY(result!=original);int count=0;for(const auto& e:result->entities)if(e.layer=="PANEL_PCS")++count;QCOMPARE(count,4);
         QTemporaryDir temp;auto output=temp.filePath("panel.dxf");io::DxfAdapter::write(*result,output);QCOMPARE(io::DxfAdapter::read(output).entities.size(),result->entities.size());
         QCOMPARE(original->entities.size(),2);QVERIFY(!original->modified());result->markSaved();
     }
@@ -1812,7 +1816,9 @@ private slots:
             if(auto* message=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())){confirmed=true;if(auto* yes=message->button(QMessageBox::Yes))yes->click();else message->accept();return;}
             if(auto* dialog=window.findChild<QDialog*>("panelizationDialog"))if(dialog->findChild<QComboBox*>("panelContourCandidates")->count()>0&&!clicked){clicked=true;dialog->findChild<QComboBox*>("panelAutoMode")->setCurrentIndex(2);dialog->findChild<QPushButton*>("panelGenerate")->click();}
         });timer.start();QTimer::singleShot(15000,&window,[&]{if(auto* dialog=window.findChild<QDialog*>("panelizationDialog"))dialog->reject();});
-        window.executeCommand("PANEL");timer.stop();confirmations.stop();QVERIFY(clicked);QVERIFY(confirmed);auto result=window.canvas()->document;QVERIFY(result!=original);
+        window.executeCommand("PANEL");
+        QTRY_VERIFY_WITH_TIMEOUT(clicked&&confirmed&&window.canvas()->document!=original,20000);
+        timer.stop();confirmations.stop();QVERIFY(clicked);QVERIFY(confirmed);auto result=window.canvas()->document;QVERIFY(result!=original);
         int count=0;for(const auto& e:result->entities)if(e.layer=="PANEL_PCS"){++count;auto b=contour::bounds(e);QVERIFY(std::abs(b.width()-65.3)<0.001);QVERIFY(std::abs(b.height()-22.9)<0.001);}QCOMPARE(count,4);
         auto output=qEnvironmentVariable("CAD_TEST_PANEL_UI_OUTPUT");if(!output.isEmpty()){io::DxfAdapter::write(*result,output+"-auto.dxf");io::DxfAdapter::write(*original,output+"-cleaned.dxf");window.resize(1180,760);window.show();window.canvas()->fitDrawing();QTest::qWait(30);QVERIFY(window.grab().save(output+"-generated.png"));}
         result->markSaved();original->markSaved();

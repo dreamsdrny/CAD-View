@@ -8,6 +8,16 @@
 namespace cad {
 EntityId Document::allocateId() { return nextId_++; }
 void Document::load(Entity e) { if(!e.id)e.id=allocateId(); nextId_=std::max(nextId_,e.id+1); entities.insert(e.id,std::move(e)); ++revision_; changeLogFull_=true; }
+void Document::defineBlock(const QString& name,const QVector<Entity>& entities){
+    if(name.isEmpty()||entities.isEmpty())return;
+    QVector<Entity> norm;for(auto e:entities){e.id=0;e.sourceKey.clear();norm.append(e);}
+    blocks.insert(name,norm);++revision_;
+}
+QVector<EntityId> Document::insertBlock(const QString& name,QPointF offset){
+    if(!blocks.contains(name))return {};
+    QVector<Entity> copies;for(auto e:blocks.value(name)){e.id=0;e.translate(offset);copies.append(e);}
+    return commit("插入块 "+name,{},copies);
+}
 QVector<EntityId> Document::takeChangeLog() { changeLogFull_=false; QVector<EntityId> ids; ids.swap(changeLog_); return ids; }
 void Document::apply(const Change& c,bool forward) {
     const auto& remove=forward?c.before:c.after;

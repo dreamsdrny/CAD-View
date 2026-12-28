@@ -6,10 +6,15 @@
 #include "StepViewer.h"
 #include "branding/AppBrand.h"
 #include "core/Editing.h"
+#include "core/AdvancedEditing.h"
+#include "ai/AiAssistant.h"
+#include "ai/AiContext.h"
+#include "diagnostics/SelfTest.h"
 #include "core/TextLayout.h"
 #include "core/DimensionLayout.h"
 #include "core/Styles.h"
 #include "io/DwgAdapter.h"
+#include "io/DxfAdapter.h"
 #include "io/DrawingFormat.h"
 #include "io/FileSafety.h"
 #include <QtConcurrent>
@@ -115,6 +120,8 @@ MainWindow::MainWindow(bool demo,QString recoveryDirectory) {
     recoveryCleanTimer_.start();
     recovery_=new RecoveryManager(std::move(recoveryDirectory),this);recovery_->setObjectName("recoveryManager");
     setWindowIcon(branding::AppBrand::icon());setMinimumSize(640,480);resize(compactWindowSize());buildUi();
+    initExtensions();
+    initEditOps();
     setAcceptDrops(true);
     if(!QStandardPaths::isTestModeEnabled()) {
         auto saved=settings_.value("ui/windowGeometry").toByteArray();
@@ -145,6 +152,9 @@ void MainWindow::buildUi() {
     auto* open=action("打开 DXF / DWG / STEP",[this]{auto p=QFileDialog::getOpenFileName(this,"打开图纸",{},"CAD (*.dxf *.dwg *.stp *.step)");if(!p.isEmpty())openPath(p);},"Ctrl+O");file->addAction(open);
     auto* save=action("保存",[this]{saveFile();},"Ctrl+S");file->addAction(save);file->addAction(action("另存为",[this]{saveFile(true);},"Ctrl+Shift+S"));
     file->addAction(action("导出 PDF",[this]{exportPdf();}));
+    auto* xrefMenu=file->addMenu("外部参照");
+    xrefMenu->addAction(action("附着外部参照 (XATTACH)",[this]{xrefAttach();}));
+    xrefMenu->addAction(action("拆离外部参照 (XDETACH)",[this]{xrefDetach();}));
     auto* recover=action("恢复未保存图纸…",[this]{showRecoveryDialog();});recover->setObjectName("recoverDocumentsAction");file->addAction(recover);
     auto* snapshot=action("立即创建恢复快照",[this]{recovery_->captureNow();log("已请求后台恢复快照，仅记录未保存修改，不替代手动保存。");});snapshot->setObjectName("captureRecoveryAction");file->addAction(snapshot);
     file->addAction(action("设置单位",[this]{QStringList names{"图形单位","inch","ft","mm","cm","m","mil","µm"};QVector<int> codes{0,1,2,4,5,6,9,13};bool ok=false;
@@ -162,10 +172,21 @@ void MainWindow::buildUi() {
     redo_=action("恢复",[this]{canvas()->setTool(Tool::Select);if(canvas()->document->redo()){results_->clear();canvas()->synchronize();refresh();}},"Ctrl+Y");edit->addActions({undo_,redo_});
     edit->addAction(action("全选可见对象",[this]{QSet<EntityId> ids;for(const auto& e:canvas()->document->entities)if(canvas()->document->layers.value(e.layer).visible)ids.insert(e.id);canvas()->selectIds(ids);},"Ctrl+A"));
     auto* erase=action("删除选中",[this]{canvas()->deleteSelection();},"Delete");erase->setObjectName("deleteSelectionAction");edit->addAction(erase);
-    for(auto op:QStringList{"旋转","缩放","阵列","偏移","圆角","倒角","修剪","延伸","分解","合并"})edit->addAction(action(op,[this,op]{editSelected(op);}));
+    for(auto op:QStringList{"旋转","缩放","阵列","偏移","圆角","倒角","修剪","延伸","分解","合并","布尔","打断","拉长","对齐","拉伸","特性匹配"})edit->addAction(action(op,[this,op]{editSelected(op);}));
     edit->addAction(action("编辑 / 批量属性",[this]{editProperties();}));
     editTextAction_=action("编辑文字 / 标注",[this]{editText();},"Ctrl+E");editTextAction_->setObjectName("editTextAction");
     editTextAction_->setToolTip("选择文字或尺寸标注后点击编辑；也可在画布上直接双击文字（Ctrl+E）");edit->addAction(editTextAction_);
+    edit->addSeparator();
+    edit->addAction(action("快速选择 (QSELECT)",[this]{quickSelect();}));
+    edit->addAction(action("应用文字/标注样式",[this]{applyStyle();}));
+    auto* layerMenu=edit->addMenu("图层");
+    layerMenu->addAction(action("图层隔离 (LAYISO)",[this]{layerIsolate(true);}));
+    layerMenu->addAction(action("取消图层隔离 (LAYUNISO)",[this]{layerIsolate(false);}));
+    layerMenu->addAction(action("图层匹配 (LAYMCH)",[this]{layerMatch();}));
+    auto* blockMenu=edit->addMenu("块");
+    blockMenu->addAction(action("创建块 (BLOCK)",[this]{blockDefine();}));
+    blockMenu->addAction(action("插入块 (INSERT)",[this]{blockInsert();}));
+    edit->addAction(action("样式管理 (STYLEMAN)",[this]{styleManager();}));
     auto* draw=menuBar()->addMenu("绘图");auto* measure=menuBar()->addMenu("测量");auto* view=menuBar()->addMenu("视图");
     auto* fit=action("显示全部",[this]{canvas()->fitDrawing();},"Home");view->addAction(fit);
     auto* showStep=action("显示已打开的 STEP 三维预览",[this]{
@@ -198,6 +219,12 @@ void MainWindow::buildUi() {
     auto* engineering=menuBar()->addMenu("工程分析");for(auto op:QStringList{"板框","孔径","间距","焊盘","工艺边","重复"})engineering->addAction(action(op,[this,op]{runAnalysis(op);}));
     auto* panelAction=action("拼版",[this]{panelize();});panelAction->setObjectName("panelizationAction");engineering->addAction(panelAction);
     engineering->addAction(action("清理重复对象",[this]{editSelected("清理");}));
+    auto* aiMenu=menuBar()->addMenu("AI / 扩展");
+    auto* aiToggle=action("AI 助手",[this]{if(aiAssistant_){aiAssistant_->parentWidget()->setVisible(!aiAssistant_->parentWidget()->isVisible());}});
+    aiMenu->addAction(aiToggle);
+    aiMenu->addAction(action("自检（几何/IO/AI/插件）",[this]{runSelfTestUi();}));
+    aiMenu->addAction(action("运行脚本 / 宏…",[this]{runScriptUi();}));
+    aiMenu->addAction(action("已注册扩展命令",[this]{log("扩展命令: "+registry_.names().join(", "));}));
     auto* help=menuBar()->addMenu("帮助");help->addAction(action("操作教程 / 快速上手",[this]{showStartupTutorial(false);}));help->addAction(action("关于 CAD / 支持范围",[this]{QMessageBox::information(this,branding::AppBrand::name()+" "+branding::AppBrand::version(),"Qiao · Qt 6 + C++20 / CMake\n支持 ASCII / 二进制 DXF，DWG 通过 LibreDWG 或可选 ODA 读取；保存 DWG 需要 ODA。\nSTEP（.stp / .step）为只读三维网格预览；Z 高度为整体包围盒高度，不是局部板厚。\n支持基础二维绘图、编辑、测量、图层和 PCB 分析；工程结果不代表工艺合格。\n未支持对象和原 DWG 不保证完整显示或无损转换。\nLibreDWG GPLv3 许可证及对应源码位于 tools/libredwg。详见使用说明。");}));
     auto* toolbar=addToolBar("文件与视图");toolbar->setObjectName("mainToolbar");toolbar->setMovable(false);
     auto* brandIcon=new QLabel;brandIcon->setObjectName("brandIcon");brandIcon->setPixmap(branding::AppBrand::icon().pixmap(28,28));brandIcon->setToolTip("Qiao");toolbar->addWidget(brandIcon);
@@ -537,14 +564,44 @@ void MainWindow::exportPdf(){
     }catch(const std::exception& e){file.cancelWriting();error(exceptionText(e));return;}
     if(!file.commit())error("PDF 原子保存失败："+file.errorString());
 }
+void MainWindow::initExtensions() {
+    plugins_.add(std::make_unique<plugin::SamplePlugin>());
+    plugins_.initializeAll(registry_);
+    registry_.add("SELFTEST",{"CHECK"},[this](const QString&){runSelfTestUi();return true;});
+    registry_.add("SCRIPT",{"MACRO"},[this](const QString&){runScriptUi();return true;});
+    aiAssistant_=new ai::AiAssistant(this);
+    aiAssistant_->setContextProvider([this]{return ai::summarize(*canvas()->document);});
+    aiAssistant_->setCommandExecutor([this](const QString& cmd){executeCommand(cmd);});
+    auto* dock=new QDockWidget("AI 助手",this);dock->setObjectName("aiAssistantDock");dock->setWidget(aiAssistant_);
+    addDockWidget(Qt::RightDockWidgetArea,dock);dock->hide();
+}
+void MainWindow::runSelfTestUi() {
+    auto r=diag::runSelfTest();
+    log("自检结果:\n"+r.report);
+    if(r.ok)QMessageBox::information(this,"自检","全部通过。\n"+r.report);
+    else QMessageBox::warning(this,"自检","存在失败项:\n"+r.report);
+}
+void MainWindow::runScriptUi() {
+    auto path=QFileDialog::getOpenFileName(this,"运行脚本 / 宏",{},"CAD 脚本 (*.cadscript *.txt);;所有文件 (*)");
+    QString script;
+    if(!path.isEmpty()){QFile f(path);if(f.open(QIODevice::ReadOnly))script=QString::fromUtf8(f.readAll());}
+    else{bool ok=false;script=QInputDialog::getMultiLineText(this,"运行脚本 / 宏","每行一条命令，# 为注释:",{},&ok);if(!ok)return;}
+    auto logText=plugin::runScript(script,[this](const QString& line){executeCommand(line);return true;});
+    log("脚本执行:\n"+logText);
+}
 void MainWindow::panelize() {
     auto* c=canvas();
     if(jobsByCanvas_.value(c)>0){log("当前文档有后台任务，请稍后拼版。");return;}
     if(c->document->units==0&&QMessageBox::question(this,"确认未声明的图纸单位","该图纸未声明单位。打开拼版后，请在“原图外轮廓选择 → 原图坐标单位”核对或选择实际单位。初始预览暂按毫米显示。\n继续打开拼版？",QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
-    PanelizationDialog dialog(*c->document,c->selection,settings_.value("converter").toString(),this);
-    dialog.setWindowState(dialog.windowState()|Qt::WindowMaximized);
-    dialog.onDrawing=[this](Document d){addDocument(std::move(d));canvas()->fitDrawing();canvas()->setFocus();log("材料排布图已在新标签打开；不自动保存，请 Ctrl+S。");};
-    if(dialog.exec()==QDialog::Accepted){addDocument(dialog.outputDocument());canvas()->fitDrawing();canvas()->setFocus();log("拼版完成：结果已在新标签“PCB-FPC 拼版”打开。原图未修改，请 Ctrl+S 保存；尺寸来自实际外形。");}
+    auto* dialog=new PanelizationDialog(*c->document,c->selection,settings_.value("converter").toString(),this);
+    dialog->setModal(false); // modeless: main window stays interactive (no blocking second-level dialog)
+    dialog->setWindowState(dialog->windowState()|Qt::WindowMaximized);
+    dialog->onDrawing=[this](Document d){addDocument(std::move(d));canvas()->fitDrawing();canvas()->setFocus();log("材料排布图已在新标签打开；不自动保存，请 Ctrl+S。");};
+    connect(dialog,&QDialog::finished,this,[this,dialog](int r){
+        if(r==QDialog::Accepted){try{addDocument(dialog->outputDocument());canvas()->fitDrawing();canvas()->setFocus();log("拼版完成：结果已在新标签“PCB-FPC 拼版”打开。原图未修改，请 Ctrl+S 保存；尺寸来自实际外形。");}catch(const std::exception& e){log(QString("拼版输出失败：")+e.what());}}
+        dialog->deleteLater();
+    });
+    dialog->show();dialog->raise();dialog->activateWindow();
 }
 void MainWindow::editProperties() {
     auto selected=canvas()->document->selected(canvas()->selection);
@@ -733,40 +790,207 @@ void MainWindow::showRecoveryDialog(bool startup) {
 }
 void MainWindow::editSelected(QString op) {
     auto before=canvas()->document->selected(canvas()->selection,true);if(before.isEmpty()&&op!="清理"){log("请先选择可编辑对象。");return;}
-    try {QVector<Entity> after;bool replace=true,ok=false;
-        if(op=="旋转"){QDialog dialog(this);dialog.setWindowTitle(op);QFormLayout form(&dialog);QVector<QPointF> extrema;for(const auto& e:before){auto b=e.bounds();extrema+={b.topLeft(),b.bottomRight()};}auto center=geo::bounds(extrema).center();auto* x=number(center.x());auto* y=number(center.y());auto* degrees=number(90);form.addRow("中心 X",x);form.addRow("中心 Y",y);form.addRow("角度 (°，逆时针)",degrees);if(!dialogButtons(dialog,form))return;after=before;for(auto& e:after)e.rotate({x->value(),y->value()},degrees->value());}
-        else if(op=="偏移"){double amount=QInputDialog::getDouble(this,op,"正值：圆/闭合轮廓外扩，直线向左",1,-1e6,1e6,4,&ok);if(!ok)return;for(const auto& e:before)after.append(edit::offset(e,amount));replace=false;}
-        else if(op=="缩放"){QDialog dialog(this);dialog.setWindowTitle(op);QFormLayout form(&dialog);QVector<QPointF> extrema;for(const auto& e:before){auto b=e.bounds();extrema+={b.topLeft(),b.bottomRight()};}auto center=geo::bounds(extrema).center();auto* x=number(center.x());auto* y=number(center.y());auto* factor=number(2,0.000001,1e12);form.addRow("中心 X",x);form.addRow("中心 Y",y);form.addRow("比例（>1 放大）",factor);if(!dialogButtons(dialog,form))return;after=before;for(auto& e:after)e=edit::scale(e,{x->value(),y->value()},factor->value());}
-        else if(op=="圆角"){if(before.size()!=2)throw std::runtime_error("圆角需要选择两条直线。");double radius=QInputDialog::getDouble(this,op,"圆角半径",1,0.000001,1e6,6,&ok);if(!ok)return;auto result=edit::fillet(before[0],before[1],radius);after={result.first,result.second,result.arc};}
-        else if(op=="倒角"){if(before.size()!=2)throw std::runtime_error("倒角需要选择两条直线。");QDialog dialog(this);dialog.setWindowTitle(op);QFormLayout form(&dialog);auto* first=number(1,0.000001,1e6);auto* second=number(1,0.000001,1e6);form.addRow("第一条直线倒角距离",first);form.addRow("第二条直线倒角距离",second);if(!dialogButtons(dialog,form))return;auto result=edit::chamfer(before[0],before[1],first->value(),second->value());after={result.first,result.second,result.connector};}
-        else if(op=="分解"){for(const auto& e:before)after+=edit::explode(e);}
-        else if(op=="合并")after={edit::join(before)};
-        else if(op=="修剪"||op=="延伸"){
-            if(before.size()!=2)throw std::runtime_error("请选择一条目标直线和一个边界（直线/圆/圆弧/多段线）。");
-            auto isLine=[](const Entity& e){return e.kind==Kind::Line&&e.points.size()==2;};
-            if(!isLine(before[0])&&!isLine(before[1]))throw std::runtime_error("修剪/延伸需要至少一条有效直线目标。");
-            int i=0;
-            if(isLine(before[0])&&isLine(before[1])){
-                QStringList labels;for(const auto& e:before)labels.append(QString("%1: %2,%3 → %4,%5").arg(e.id).arg(value(e.points[0].x()),value(e.points[0].y()),value(e.points[1].x()),value(e.points[1].y())));
-                auto target=QInputDialog::getItem(this,op,"要修改的直线（另一条作为边界）",labels,0,false,&ok);if(!ok)return;i=labels.indexOf(target);
-            } else i=isLine(before[0])?0:1;
-            const auto& boundary=before[1-i];
-            if(boundary.kind!=Kind::Line&&boundary.kind!=Kind::Circle&&boundary.kind!=Kind::Arc&&boundary.kind!=Kind::Polyline&&boundary.kind!=Kind::Rectangle)
-                throw std::runtime_error("边界支持直线、圆、圆弧或多段线。");
-            auto endpoint=QInputDialog::getItem(this,op,"修改端点",{"起点","终点"},1,false,&ok);if(!ok)return;
-            after={edit::trimExtend(before[i],boundary,endpoint=="起点"?0:1,op=="延伸")};before={before[i]};
-        }
-        else if(op=="阵列"){int rows=QInputDialog::getInt(this,op,"行数（含原对象）",2,1,100,1,&ok);if(!ok)return;int columns=QInputDialog::getInt(this,op,"列数（含原对象）",2,1,100,1,&ok);if(!ok)return;
-            double dx=QInputDialog::getDouble(this,op,"列距 ΔX",10,-1e6,1e6,4,&ok);if(!ok)return;double dy=QInputDialog::getDouble(this,op,"行距 ΔY",10,-1e6,1e6,4,&ok);if(!ok)return;
-            if(rows*columns*before.size()>10000)throw std::runtime_error("单次阵列最多 10000 个对象。");
-            for(int i=0;i<rows;++i)for(int j=0;j<columns;++j)if(i||j)for(const auto& e:before){auto copy=edit::clone(e);copy.readOnly=false;copy.translate({j*dx,i*dy});after.append(copy);}
-            replace=false;}
-        else if(op=="清理"){auto findings=engineering::duplicates(scopeEntities());QSet<EntityId> remove;for(const auto& f:findings){QList<EntityId> ids=f.ids.values();std::sort(ids.begin(),ids.end());for(qsizetype i=1;i<ids.size();++i)if(canvas()->document->editable(ids[i]))remove.insert(ids[i]);}before=canvas()->document->selected(remove,true);if(before.isEmpty()){log("没有可清理的重复对象。");return;}
-            QStringList candidates;for(const auto& e:before)candidates.append(QString("ID %1 · %2 · 图层 %3").arg(e.id).arg(e.typeName(),e.layer));
-            QDialog confirm(this);confirm.setWindowTitle("确认清理重复对象");QVBoxLayout layout(&confirm);layout.addWidget(new QLabel(QString("将删除以下 %1 个对象，保留每组中 ID 最小的对象：").arg(before.size())));auto* list=new QListWidget;list->addItems(candidates);layout.addWidget(list);QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);layout.addWidget(&buttons);connect(&buttons,&QDialogButtonBox::accepted,&confirm,&QDialog::accept);connect(&buttons,&QDialogButtonBox::rejected,&confirm,&QDialog::reject);if(confirm.exec()!=QDialog::Accepted)return;}
+    auto it=editOps_.find(op);
+    if(it==editOps_.end()){log("未知编辑命令: "+op);return;}
+    try{QVector<Entity> after;bool replace=true;
+        if(!it.value()(before,after,replace))return;
         for(auto& e:after)if(!e.id)e.id=canvas()->document->allocateId();
         canvas()->document->commit(op,replace?before:QVector<Entity>{},after);QSet<EntityId> ids;for(const auto& e:after)ids.insert(e.id);canvas()->selectIds(ids);canvas()->synchronize();results_->clear();refresh();log(op+"完成。");
     }catch(const std::exception& e){error(exceptionText(e));}
+}
+void MainWindow::initEditOps() {
+    using H=std::function<bool(QVector<Entity>&,QVector<Entity>&,bool&)>;
+    auto add=[this](const QString& name,H h){editOps_.insert(name,h);};
+    add("旋转",[this](QVector<Entity>& before,QVector<Entity>& after,bool&){QDialog dialog(this);dialog.setWindowTitle("旋转");QFormLayout form(&dialog);QVector<QPointF> extrema;for(const auto& e:before){auto b=e.bounds();extrema+={b.topLeft(),b.bottomRight()};}auto center=geo::bounds(extrema).center();auto* x=number(center.x());auto* y=number(center.y());auto* degrees=number(90);form.addRow("中心 X",x);form.addRow("中心 Y",y);form.addRow("角度 (°，逆时针)",degrees);if(!dialogButtons(dialog,form))return false;after=before;for(auto& e:after)e.rotate({x->value(),y->value()},degrees->value());return true;});
+    add("偏移",[this](QVector<Entity>& before,QVector<Entity>& after,bool& replace){bool ok=false;double amount=QInputDialog::getDouble(this,"偏移","正值：圆/闭合轮廓外扩，直线向左",1,-1e6,1e6,4,&ok);if(!ok)return false;for(const auto& e:before)after.append(edit::offset(e,amount));replace=false;return true;});
+    add("缩放",[this](QVector<Entity>& before,QVector<Entity>& after,bool&){QDialog dialog(this);dialog.setWindowTitle("缩放");QFormLayout form(&dialog);QVector<QPointF> extrema;for(const auto& e:before){auto b=e.bounds();extrema+={b.topLeft(),b.bottomRight()};}auto center=geo::bounds(extrema).center();auto* x=number(center.x());auto* y=number(center.y());auto* factor=number(2,0.000001,1e12);form.addRow("中心 X",x);form.addRow("中心 Y",y);form.addRow("比例（>1 放大）",factor);if(!dialogButtons(dialog,form))return false;after=before;for(auto& e:after)e=edit::scale(e,{x->value(),y->value()},factor->value());return true;});
+    add("圆角",[this](QVector<Entity>& before,QVector<Entity>& after,bool&){if(before.size()!=2)throw std::runtime_error("圆角需要选择两条直线。");bool ok=false;double radius=QInputDialog::getDouble(this,"圆角","圆角半径",1,0.000001,1e6,6,&ok);if(!ok)return false;auto r=edit::fillet(before[0],before[1],radius);after={r.first,r.second,r.arc};return true;});
+    add("倒角",[this](QVector<Entity>& before,QVector<Entity>& after,bool&){if(before.size()!=2)throw std::runtime_error("倒角需要选择两条直线。");QDialog dialog(this);dialog.setWindowTitle("倒角");QFormLayout form(&dialog);auto* first=number(1,0.000001,1e6);auto* second=number(1,0.000001,1e6);form.addRow("第一条直线倒角距离",first);form.addRow("第二条直线倒角距离",second);if(!dialogButtons(dialog,form))return false;auto r=edit::chamfer(before[0],before[1],first->value(),second->value());after={r.first,r.second,r.connector};return true;});
+    add("分解",[](QVector<Entity>& before,QVector<Entity>& after,bool&){for(const auto& e:before)after+=edit::explode(e);return true;});
+    add("合并",[](QVector<Entity>& before,QVector<Entity>& after,bool&){after={edit::join(before)};return true;});
+    add("修剪",[this](QVector<Entity>& before,QVector<Entity>& after,bool&){return trimExtendOp(before,after,false);});
+    add("延伸",[this](QVector<Entity>& before,QVector<Entity>& after,bool&){return trimExtendOp(before,after,true);});
+    add("阵列",[this](QVector<Entity>& before,QVector<Entity>& after,bool& replace){bool ok=false;int rows=QInputDialog::getInt(this,"阵列","行数（含原对象）",2,1,100,1,&ok);if(!ok)return false;int columns=QInputDialog::getInt(this,"阵列","列数（含原对象）",2,1,100,1,&ok);if(!ok)return false;
+        double dx=QInputDialog::getDouble(this,"阵列","列距 ΔX",10,-1e6,1e6,4,&ok);if(!ok)return false;double dy=QInputDialog::getDouble(this,"阵列","行距 ΔY",10,-1e6,1e6,4,&ok);if(!ok)return false;
+        if(rows*columns*before.size()>10000)throw std::runtime_error("单次阵列最多 10000 个对象。");
+        for(int i=0;i<rows;++i)for(int j=0;j<columns;++j)if(i||j)for(const auto& e:before){auto copy=edit::clone(e);copy.readOnly=false;copy.translate({j*dx,i*dy});after.append(copy);}
+        replace=false;return true;});
+    add("清理",[this](QVector<Entity>& before,QVector<Entity>&,bool&){auto findings=engineering::duplicates(scopeEntities());QSet<EntityId> remove;for(const auto& f:findings){QList<EntityId> ids=f.ids.values();std::sort(ids.begin(),ids.end());for(qsizetype i=1;i<ids.size();++i)if(canvas()->document->editable(ids[i]))remove.insert(ids[i]);}before=canvas()->document->selected(remove,true);if(before.isEmpty()){log("没有可清理的重复对象。");return false;}
+        QStringList candidates;for(const auto& e:before)candidates.append(QString("ID %1 · %2 · 图层 %3").arg(e.id).arg(e.typeName(),e.layer));
+        QDialog confirm(this);confirm.setWindowTitle("确认清理重复对象");QVBoxLayout layout(&confirm);layout.addWidget(new QLabel(QString("将删除以下 %1 个对象，保留每组中 ID 最小的对象：").arg(before.size())));auto* list=new QListWidget;list->addItems(candidates);layout.addWidget(list);QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);layout.addWidget(&buttons);connect(&buttons,&QDialogButtonBox::accepted,&confirm,&QDialog::accept);connect(&buttons,&QDialogButtonBox::rejected,&confirm,&QDialog::reject);return confirm.exec()==QDialog::Accepted;});
+    add("布尔",[this](QVector<Entity>& before,QVector<Entity>& after,bool&){if(before.size()!=2)throw std::runtime_error("布尔运算需要选择两个闭合轮廓。");bool ok=false;
+        auto choice=QInputDialog::getItem(this,"布尔","运算",{"并集","差集","交集"},0,false,&ok);if(!ok)return false;
+        auto o=choice=="并集"?edit::BoolOp::Union:choice=="差集"?edit::BoolOp::Difference:edit::BoolOp::Intersection;
+        after=edit::booleanOp(before[0],before[1],o);return true;});
+    add("打断",[this](QVector<Entity>& before,QVector<Entity>& after,bool&){if(before.size()!=1)throw std::runtime_error("打断需要选择一个直线/开放多段线。");
+        QDialog d(this);d.setWindowTitle("打断");QFormLayout f(&d);auto* x=number(canvas()->cursorPoint().x());auto* y=number(canvas()->cursorPoint().y());f.addRow("断点 X",x);f.addRow("断点 Y",y);if(!dialogButtons(d,f))return false;
+        after=edit::breakAt(before[0],{x->value(),y->value()});return true;});
+    add("拉长",[this](QVector<Entity>& before,QVector<Entity>& after,bool&){if(before.size()!=1)throw std::runtime_error("拉长需要选择一条直线。");bool ok=false;
+        double delta=QInputDialog::getDouble(this,"拉长","增量（正=加长）",1,-1e6,1e6,4,&ok);if(!ok)return false;
+        auto ep=QInputDialog::getItem(this,"拉长","端点",{"起点","终点"},1,false,&ok);if(!ok)return false;
+        after={edit::lengthen(before[0],delta,ep=="起点"?0:1)};return true;});
+    add("对齐",[this](QVector<Entity>& before,QVector<Entity>& after,bool&){if(before.isEmpty())throw std::runtime_error("对齐需要选择对象。");
+        QDialog d(this);d.setWindowTitle("对齐");QFormLayout f(&d);
+        auto* s1x=number(0);auto* s1y=number(0);auto* s2x=number(1);auto* s2y=number(0);auto* d1x=number(0);auto* d1y=number(0);auto* d2x=number(0);auto* d2y=number(2);
+        f.addRow("源1 X",s1x);f.addRow("源1 Y",s1y);f.addRow("源2 X",s2x);f.addRow("源2 Y",s2y);f.addRow("目标1 X",d1x);f.addRow("目标1 Y",d1y);f.addRow("目标2 X",d2x);f.addRow("目标2 Y",d2y);
+        if(!dialogButtons(d,f))return false;
+        after=edit::align(before,{s1x->value(),s1y->value()},{s2x->value(),s2y->value()},{d1x->value(),d1y->value()},{d2x->value(),d2y->value()});return true;});
+    add("拉伸",[this](QVector<Entity>& before,QVector<Entity>& after,bool&){if(before.isEmpty())throw std::runtime_error("拉伸需要选择对象。");
+        QDialog d(this);d.setWindowTitle("拉伸");QFormLayout f(&d);
+        auto* x1=number(0);auto* y1=number(0);auto* x2=number(10);auto* y2=number(10);auto* dx=number(5);auto* dy=number(0);
+        f.addRow("窗 X1",x1);f.addRow("窗 Y1",y1);f.addRow("窗 X2",x2);f.addRow("窗 Y2",y2);f.addRow("ΔX",dx);f.addRow("ΔY",dy);
+        if(!dialogButtons(d,f))return false;
+        QRectF w(QPointF(x1->value(),y1->value()),QPointF(x2->value(),y2->value()));
+        after=edit::stretchWindow(before,w.normalized(),{dx->value(),dy->value()});return true;});
+    add("特性匹配",[](QVector<Entity>& before,QVector<Entity>& after,bool&){if(before.size()<2)throw std::runtime_error("特性匹配需先选源对象再选目标（≥2）。");
+        after=edit::matchProperties(before[0],before.mid(1));before=before.mid(1);return true;});
+}
+bool MainWindow::trimExtendOp(QVector<Entity>& before,QVector<Entity>& after,bool extend) {
+    bool ok=false;const QString op=extend?"延伸":"修剪";
+    if(before.size()!=2)throw std::runtime_error("请选择一条目标直线和一个边界（直线/圆/圆弧/多段线）。");
+    auto isLine=[](const Entity& e){return e.kind==Kind::Line&&e.points.size()==2;};
+    if(!isLine(before[0])&&!isLine(before[1]))throw std::runtime_error("修剪/延伸需要至少一条有效直线目标。");
+    int i=0;
+    if(isLine(before[0])&&isLine(before[1])){
+        QStringList labels;for(const auto& e:before)labels.append(QString("%1: %2,%3 → %4,%5").arg(e.id).arg(value(e.points[0].x()),value(e.points[0].y()),value(e.points[1].x()),value(e.points[1].y())));
+        auto target=QInputDialog::getItem(this,op,"要修改的直线（另一条作为边界）",labels,0,false,&ok);if(!ok)return false;i=labels.indexOf(target);
+    } else i=isLine(before[0])?0:1;
+    const auto& boundary=before[1-i];
+    if(boundary.kind!=Kind::Line&&boundary.kind!=Kind::Circle&&boundary.kind!=Kind::Arc&&boundary.kind!=Kind::Polyline&&boundary.kind!=Kind::Rectangle)
+        throw std::runtime_error("边界支持直线、圆、圆弧或多段线。");
+    auto endpoint=QInputDialog::getItem(this,op,"修改端点",{"起点","终点"},1,false,&ok);if(!ok)return false;
+    after={edit::trimExtend(before[i],boundary,endpoint=="起点"?0:1,extend)};before={before[i]};
+    return true;
+}
+void MainWindow::quickSelect() {
+    QDialog d(this);d.setWindowTitle("快速选择");QFormLayout f(&d);
+    auto* kind=new QComboBox;kind->addItems({"全部","直线","多段线","矩形","圆","圆弧","椭圆","文字","标注"});
+    auto* layer=new QComboBox;layer->addItem("全部图层");for(auto it=canvas()->document->layers.cbegin();it!=canvas()->document->layers.cend();++it)layer->addItem(it.key());
+    f.addRow("类型",kind);f.addRow("图层",layer);
+    if(!dialogButtons(d,f))return;
+    QMap<QString,Kind> km{{"直线",Kind::Line},{"多段线",Kind::Polyline},{"矩形",Kind::Rectangle},{"圆",Kind::Circle},{"圆弧",Kind::Arc},{"椭圆",Kind::Ellipse},{"文字",Kind::Text},{"标注",Kind::Dimension}};
+    QSet<EntityId> ids;
+    for(const auto& e:canvas()->document->entities){
+        if(kind->currentText()!="全部"&&e.kind!=km[kind->currentText()])continue;
+        if(layer->currentText()!="全部图层"&&e.layer!=layer->currentText())continue;
+        ids.insert(e.id);
+    }
+    canvas()->selectIds(ids);refresh();log(QString("快速选择: %1 个对象。").arg(ids.size()));
+}
+void MainWindow::applyStyle() {
+    auto sel=canvas()->document->selected(canvas()->selection,true);
+    QDialog d(this);d.setWindowTitle("应用文字/标注样式");QFormLayout f(&d);
+    auto* th=number(2.5,0.1,100);auto* dh=number(2.5,0.1,100);
+    f.addRow("文字高度",th);f.addRow("标注字高",dh);
+    if(!dialogButtons(d,f))return;
+    QVector<Entity> after;
+    for(auto e:sel){if(e.kind==Kind::Text)e.height=th->value();else if(e.kind==Kind::Dimension)e.height=dh->value();else continue;after.append(e);}
+    if(after.isEmpty()){log("没有可应用样式的文字/标注。");return;}
+    canvas()->document->commit("应用样式",sel,after);canvas()->synchronize();refresh();log("样式已应用。");
+}
+void MainWindow::layerIsolate(bool isolate) {
+    auto doc=canvas()->document;
+    if(isolate){
+        QSet<QString> keep;
+        auto sel=doc->selected(canvas()->selection);
+        if(sel.isEmpty())keep.insert(doc->currentLayer);else for(const auto& e:sel)keep.insert(e.layer);
+        layerVisBackup_.clear();
+        auto next=doc->layers;
+        for(auto it=next.begin();it!=next.end();++it){layerVisBackup_[it.key()]=it.value().visible;it.value().visible=keep.contains(it.key());}
+        doc->changeLayers("图层隔离",next);layerIsolated_=true;
+    }else{
+        if(!layerIsolated_){log("当前未隔离图层。");return;}
+        auto next=doc->layers;
+        for(auto it=next.begin();it!=next.end();++it)if(layerVisBackup_.contains(it.key()))it.value().visible=layerVisBackup_[it.key()];
+        doc->changeLayers("取消图层隔离",next);layerIsolated_=false;
+    }
+    canvas()->synchronize();refresh();
+}
+void MainWindow::layerMatch() {
+    auto sel=canvas()->document->selected(canvas()->selection,true);
+    if(sel.isEmpty()){log("请先选择要匹配图层的对象。");return;}
+    QVector<Entity> after;for(auto e:sel){e.layer=canvas()->document->currentLayer;after.append(e);}
+    canvas()->document->commit("图层匹配",sel,after);canvas()->synchronize();refresh();log("已匹配到当前图层。");
+}
+void MainWindow::blockDefine() {
+    auto sel=canvas()->document->selected(canvas()->selection,true);
+    if(sel.isEmpty()){log("请先选择要定义为块的对象。");return;}
+    bool ok=false;auto name=QInputDialog::getText(this,"创建块","块名称:",QLineEdit::Normal,"BLOCK1",&ok);
+    if(!ok||name.trimmed().isEmpty())return;
+    canvas()->document->defineBlock(name.trimmed(),sel);
+    log(QString("块「%1」已定义（%2 个对象）。可用 INSERT 插入。").arg(name).arg(sel.size()));
+}
+void MainWindow::blockInsert() {
+    auto doc=canvas()->document;
+    if(doc->blocks.isEmpty()){log("没有已定义的块。先用 BLOCK 创建。");return;}
+    bool ok=false;auto name=QInputDialog::getItem(this,"插入块","选择块:",doc->blocks.keys(),0,false,&ok);
+    if(!ok)return;
+    QDialog d(this);d.setWindowTitle("插入点");QFormLayout f(&d);
+    auto* x=number(canvas()->cursorPoint().x());auto* y=number(canvas()->cursorPoint().y());
+    f.addRow("X",x);f.addRow("Y",y);
+    if(!dialogButtons(d,f))return;
+    auto ids=doc->insertBlock(name,{x->value(),y->value()});
+    canvas()->selectIds(QSet<EntityId>(ids.begin(),ids.end()));canvas()->synchronize();refresh();
+    log(QString("已插入块「%1」(%2 个对象)。").arg(name).arg(ids.size()));
+}
+void MainWindow::styleManager() {
+    QDialog d(this);d.setWindowTitle("文字/标注样式管理");QVBoxLayout lay(&d);
+    auto* table=new QTableWidget(0,3);table->setHorizontalHeaderLabels({"名称","文字高","标注高"});lay.addWidget(table);
+    auto load=[&]{table->setRowCount(0);QSettings s;int n=s.beginReadArray("styles");
+        for(int i=0;i<n;++i){s.setArrayIndex(i);int r=table->rowCount();table->insertRow(r);
+            table->setItem(r,0,new QTableWidgetItem(s.value("name").toString()));
+            table->setItem(r,1,new QTableWidgetItem(s.value("text").toString()));
+            table->setItem(r,2,new QTableWidgetItem(s.value("dim").toString()));}
+        s.endArray();};
+    load();
+    auto* row=new QHBoxLayout;auto* add=new QPushButton("保存当前为样式");auto* del=new QPushButton("删除");auto* apply=new QPushButton("应用到选中");
+    row->addWidget(add);row->addWidget(del);row->addWidget(apply);lay.addLayout(row);
+    connect(add,&QPushButton::clicked,&d,[&]{bool ok=false;auto name=QInputDialog::getText(&d,"样式名称","名称:",QLineEdit::Normal,"STYLE1",&ok);if(!ok||name.isEmpty())return;
+        double th=QInputDialog::getDouble(&d,"文字高","文字高度",2.5,0.1,100,2,&ok);if(!ok)return;
+        double dh=QInputDialog::getDouble(&d,"标注高","标注字高",2.5,0.1,100,2,&ok);if(!ok)return;
+        QSettings s;int n=s.beginReadArray("styles");QVector<QVariantMap> all;
+        for(int i=0;i<n;++i){s.setArrayIndex(i);all.append({{"name",s.value("name")},{"text",s.value("text")},{"dim",s.value("dim")}});}
+        s.endArray();all.append({{"name",name},{"text",th},{"dim",dh}});
+        s.beginWriteArray("styles");for(int i=0;i<all.size();++i){s.setArrayIndex(i);s.setValue("name",all[i]["name"]);s.setValue("text",all[i]["text"]);s.setValue("dim",all[i]["dim"]);}s.endArray();load();});
+    connect(del,&QPushButton::clicked,&d,[&]{int r=table->currentRow();if(r<0)return;QString name=table->item(r,0)->text();
+        QSettings s;int n=s.beginReadArray("styles");QVector<QVariantMap> all;
+        for(int i=0;i<n;++i){s.setArrayIndex(i);if(s.value("name").toString()!=name)all.append({{"name",s.value("name")},{"text",s.value("text")},{"dim",s.value("dim")}});}
+        s.endArray();s.beginWriteArray("styles");for(int i=0;i<all.size();++i){s.setArrayIndex(i);s.setValue("name",all[i]["name"]);s.setValue("text",all[i]["text"]);s.setValue("dim",all[i]["dim"]);}s.endArray();load();});
+    connect(apply,&QPushButton::clicked,&d,[&]{int r=table->currentRow();if(r<0)return;
+        double th=table->item(r,1)->text().toDouble(),dh=table->item(r,2)->text().toDouble();
+        auto sel=canvas()->document->selected(canvas()->selection,true);QVector<Entity> after;
+        for(auto e:sel){if(e.kind==Kind::Text)e.height=th;else if(e.kind==Kind::Dimension)e.height=dh;else continue;after.append(e);}
+        if(after.isEmpty())return;
+        canvas()->document->commit("应用样式",sel,after);canvas()->synchronize();refresh();});
+    auto* close=new QPushButton("关闭");connect(close,&QPushButton::clicked,&d,&QDialog::accept);lay.addWidget(close);
+    d.exec();
+}
+void MainWindow::xrefAttach() {
+    auto path=QFileDialog::getOpenFileName(this,"附着外部参照",{},"DXF (*.dxf)");if(path.isEmpty())return;
+    Document ref;
+    try{ref=io::DxfAdapter::read(path);}catch(const std::exception& e){error(exceptionText(e));return;}
+    QFileInfo fi(path);const QString layer="XREF:"+fi.completeBaseName();
+    QDialog d(this);d.setWindowTitle("插入点");QFormLayout f(&d);
+    auto* x=number(0);auto* y=number(0);f.addRow("X",x);f.addRow("Y",y);
+    if(!dialogButtons(d,f))return;
+    auto layers=canvas()->document->layers;
+    Layer l;l.name=layer;l.locked=true;l.color=QColor("#8196a6");layers.insert(layer,l);
+    canvas()->document->changeLayers("附着参照图层",layers);
+    QVector<Entity> add;
+    for(auto e:ref.entities){e.id=0;e.sourceKey.clear();e.sourceAttributes.clear();e.readOnly=true;e.layer=layer;e.translate({x->value(),y->value()});add.append(e);}
+    canvas()->document->commit("附着外部参照",{},add);
+    canvas()->synchronize();refresh();
+    log(QString("已附着参照「%1」(%2 个对象, 图层 %3, 锁定)。").arg(fi.fileName()).arg(add.size()).arg(layer));
+}
+void MainWindow::xrefDetach() {
+    QStringList names;for(auto it=canvas()->document->layers.cbegin();it!=canvas()->document->layers.cend();++it)if(it.key().startsWith("XREF:"))names<<it.key();
+    if(names.isEmpty()){log("没有外部参照图层。");return;}
+    bool ok=false;auto layer=QInputDialog::getItem(this,"拆离外部参照","选择参照图层:",names,0,false,&ok);if(!ok)return;
+    QVector<Entity> before;for(const auto& e:canvas()->document->entities)if(e.layer==layer)before.append(e);
+    canvas()->document->commit("拆离外部参照",before,{});
+    auto layers=canvas()->document->layers;layers.remove(layer);
+    canvas()->document->changeLayers("拆离参照图层",layers);
+    canvas()->synchronize();refresh();log("已拆离 "+layer);
 }
 QVector<Entity> MainWindow::scopeEntities() const {
     auto* c=canvas();if(!c->selection.isEmpty())return c->document->selected(c->selection);QVector<Entity> result;for(const auto& e:c->document->entities)if(c->document->layers.value(e.layer).visible&&(scope_->currentIndex()==0||e.layer==scope_->currentText()))result.append(e);return result;
@@ -832,6 +1056,7 @@ void MainWindow::applyPrecision() {
 }
 void MainWindow::executeCommand(QString text) {
     text=text.trimmed();if(text.isEmpty()){canvas()->finish();return;}log("> "+text);auto cmd=text.toUpper();
+    if(registry_.execute(text))return; // extension / plugin commands first
     if(cmd=="PANEL"||cmd=="PANELARRAY"){panelize();return;}
     if(cmd=="FPCPLAN"||cmd=="MATERIAL"){panelize();return;}
     if(cmd=="DDEDIT"||cmd=="TEXTEDIT"||cmd=="DIMEDIT"){editText();return;}
@@ -844,7 +1069,18 @@ void MainWindow::executeCommand(QString text) {
     if(cmd=="C"&&canvas()->tool()==Tool::Polyline){canvas()->finish(true);return;}if(aliases.contains(cmd)){canvas()->setTool(aliases[cmd]);return;}
     if(cmd=="UNDO"||cmd=="U"){undo_->trigger();return;}if(cmd=="REDO"){redo_->trigger();return;}if(cmd=="ERASE"||cmd=="E"){canvas()->deleteSelection();return;}
     if(cmd=="ZOOM"||cmd=="Z"||cmd=="EXTENTS"){canvas()->fitDrawing();return;}
-    QMap<QString,QString> edits{{"OFFSET","偏移"},{"O","偏移"},{"ROTATE","旋转"},{"RO","旋转"},{"SCALE","缩放"},{"SC","缩放"},{"FILLET","圆角"},{"F","圆角"},{"CHAMFER","倒角"},{"CHA","倒角"},{"ARRAY","阵列"},{"TRIM","修剪"},{"TR","修剪"},{"EXTEND","延伸"},{"EX","延伸"},{"EXPLODE","分解"},{"X","分解"},{"JOIN","合并"},{"J","合并"}};
+    if(cmd=="QSELECT"||cmd=="QS"){quickSelect();return;}
+    if(cmd=="STYLE"||cmd=="DDSTYLE"){applyStyle();return;}
+    if(cmd=="STYLEMAN"){styleManager();return;}
+    if(cmd=="BLOCK"||cmd=="BMAKE"){blockDefine();return;}
+    if(cmd=="INSERT"||cmd=="DDINSERT"){blockInsert();return;}
+    if(cmd=="PLOT"||cmd=="PRINT"){exportPdf();return;}
+    if(cmd=="XATTACH"){xrefAttach();return;}
+    if(cmd=="XDETACH"){xrefDetach();return;}
+    if(cmd=="LAYISO"){layerIsolate(true);return;}
+    if(cmd=="LAYUNISO"){layerIsolate(false);return;}
+    if(cmd=="LAYMCH"){layerMatch();return;}
+    QMap<QString,QString> edits{{"OFFSET","偏移"},{"O","偏移"},{"ROTATE","旋转"},{"RO","旋转"},{"SCALE","缩放"},{"SC","缩放"},{"FILLET","圆角"},{"F","圆角"},{"CHAMFER","倒角"},{"CHA","倒角"},{"ARRAY","阵列"},{"TRIM","修剪"},{"TR","修剪"},{"EXTEND","延伸"},{"EX","延伸"},{"EXPLODE","分解"},{"X","分解"},{"JOIN","合并"},{"J","合并"},{"BOOL","布尔"},{"BOOLEAN","布尔"},{"BREAK","打断"},{"BR","打断"},{"LENGTHEN","拉长"},{"LEN","拉长"},{"ALIGN","对齐"},{"AL","对齐"},{"STRETCH","拉伸"},{"S","拉伸"},{"MATCHPROP","特性匹配"},{"MA","特性匹配"}};
     if(edits.contains(cmd)){editSelected(edits[cmd]);return;}if(cmd=="AREA"){for(const auto& e:canvas()->document->selected(canvas()->selection)){if(e.kind==Kind::SplinePreview||e.kind==Kind::Hatch){log("只读预览填充或样条不支持面积/长度测量。");continue;}log("面积 "+value(e.area())+" · 周长/长度 "+value(e.length()));}return;}
     if(canvas()->tool()==Tool::Select||canvas()->tool()==Tool::Zoom){log("请先输入绘图或测量命令。");return;}
     auto base=canvas()->inputPoints().isEmpty()?QPointF{}:canvas()->inputPoints().last();

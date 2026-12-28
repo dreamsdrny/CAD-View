@@ -23,7 +23,7 @@ struct ModeComparison {
 // values as clearances. Failed rows retain the validator's reason.
 ModeComparison compareModes(const Entity& source,const Options& options,const fpc::Material& material,
                             LayoutStrategy strategy,const NestSettings& settings={},
-                            const std::function<bool()>& cancelled={});
+                            const std::function<bool()>& cancelled={},bool fastOnly=false,bool heavyOnly=false);
 // Human-readable description / common use / caution for each panelization method.
 QString methodNote(LayoutStrategy strategy);
 }

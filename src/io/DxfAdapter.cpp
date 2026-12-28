@@ -1006,6 +1006,14 @@ QByteArray DxfAdapter::serialize(const Document& d) {
     std::sort(additions.begin(),additions.end(),[](const Entity& a,const Entity& b){return a.id<b.id;});
     Tags extraEntities,extraBlocks,extraBlockRecords;
     QSet<QString> blockNames;for(const auto& r:recs)if(r.type=="BLOCK")blockNames.insert(str(r.tags,2));
+    for(auto it=d.blocks.cbegin();it!=d.blocks.cend();++it){
+        const QString name=it.key();if(blockNames.contains(name))continue;blockNames.insert(name);
+        extraBlockRecords+={tag(0,"BLOCK_RECORD"),tag(100,"AcDbSymbolTableRecord"),tag(100,"AcDbBlockTableRecord"),tag(2,name),tag(70,0.),tag(280,1.),tag(281,0.)};
+        Tags b{tag(0,"BLOCK"),tag(100,"AcDbEntity"),tag(8,"0"),tag(100,"AcDbBlockBegin"),tag(2,name),tag(70,0.),tag(10,0.),tag(20,0.),tag(30,0.),tag(3,name),tag(1,"")};
+        for(const auto& e:it.value())b+=fresh(e);
+        b+={tag(0,"ENDBLK"),tag(100,"AcDbEntity"),tag(8,"0"),tag(100,"AcDbBlockEnd")};
+        extraBlocks+=b;
+    }
     QHash<QString,QString> editedDimensionBlocks;
     for(auto it=dimensionEdits.cbegin();it!=dimensionEdits.cend();++it) {
         Record dimension;for(const auto& r:recs)if(r.key==it.key()&&model(r)&&r.type=="DIMENSION")dimension=r;

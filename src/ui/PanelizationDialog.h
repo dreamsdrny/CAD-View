@@ -3,6 +3,7 @@
 #include "engineering/Panelization.h"
 #include "engineering/PanelAutoSet.h"
 #include "engineering/PanelModePlanner.h"
+#include "PanelParams.h"
 #include <QDialog>
 #include <functional>
 #include <optional>
@@ -62,10 +63,10 @@ private:
     QCheckBox *innerSlots_=nullptr;
     QPushButton* nest_=nullptr;
     QComboBox* strategy_=nullptr;
-    QTableWidget* modeResults_=nullptr;
-    QPushButton *runModes_=nullptr,*applyMode_=nullptr;
-    QVector<engineering::panel::ModeCandidate> modeCandidates_;
-    QFutureWatcher<engineering::panel::ModeComparison> modeWatcher_;
+    QPushButton* runModes_=nullptr;
+    class ModeComparisonSection* modeSection_=nullptr;
+    std::optional<engineering::panel::ModeCandidate> modeShown_;
+    void renderModePreview(const engineering::panel::ModeCandidate& c);
     bool applyingMode_=false;
     QLabel* status_;
     QPushButton* generate_;
@@ -154,7 +155,7 @@ private:
     void updateLayoutDiagram();
     void invalidateModeComparison();
     void previewModeCandidate();
-    void applyModeCandidate();
+    void applyModeCandidate(const engineering::panel::ModeCandidate& c);
     void cancelOptimizeAndWait();
     void cancelExportAndWait();
     void confirmContour();
@@ -202,5 +203,7 @@ private:
     void updateZoomScale();
     void bindViewNavigation();
     engineering::panel::Options options() const;
+    PanelParams readPanelParams() const;
+    void writePanelParams(const PanelParams& p);
 };
 }

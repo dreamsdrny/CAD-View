@@ -1,6 +1,8 @@
 #pragma once
 #include "CadCanvas.h"
 #include "engineering/Analysis.h"
+#include "plugin/CommandRegistry.h"
+#include "plugin/PluginInterface.h"
 #include <QMainWindow>
 #include <QSettings>
 #include <QPointer>
@@ -8,6 +10,7 @@
 #include <functional>
 
 class QTabWidget;class QTableWidget;class QComboBox;class QListWidget;class QTextEdit;class QLineEdit;class QLabel;class QAction;class QPushButton;class QDoubleSpinBox;
+namespace cad::ai {class AiAssistant;}
 namespace cad::ui {
 class MeasurePanel;
 class RecoveryManager;
@@ -62,6 +65,14 @@ private:
     QHash<CadCanvas*,QString> recoveryIds_;
     bool recoveryFailureWarned_=false;
     QElapsedTimer recoveryCleanTimer_;
+    ai::AiAssistant* aiAssistant_=nullptr;
+    plugin::CommandRegistry registry_;
+    plugin::PluginManager plugins_;
+    QMap<QString,bool> layerVisBackup_;
+    bool layerIsolated_=false;
+    void initExtensions();
+    void runSelfTestUi();
+    void runScriptUi();
     QAction* action(QString text,std::function<void()> callback,QString shortcut={});
     void buildUi();
     void refresh();
@@ -71,6 +82,18 @@ private:
     void editProperties();
     void editText();
     void editSelected(QString operation);
+    void initEditOps();
+    bool trimExtendOp(QVector<Entity>& before,QVector<Entity>& after,bool extend);
+    QHash<QString,std::function<bool(QVector<Entity>&,QVector<Entity>&,bool&)>> editOps_;
+    void quickSelect();
+    void applyStyle();
+    void layerIsolate(bool isolate);
+    void layerMatch();
+    void blockDefine();
+    void blockInsert();
+    void styleManager();
+    void xrefAttach();
+    void xrefDetach();
     void runAnalysis(QString operation);
     QVector<Entity> scopeEntities() const;
     void changeLayer(int row,int column);

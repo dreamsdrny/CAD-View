@@ -1,27 +1,15 @@
-# CAD 0.0.1 发布说明
+# CAD 0.0.1（重构版，序列重新开始）：拼版架构六项重构
 
-本版本按四项任务改进拼版（SET/Array）与 Panel 预设交互，并继承 0.3.10 的偏置参考线不侵入邻居修复。
+本版本在 0.0.35 功能基础上完成拼版模块架构重构，版本序列重新从 0.0.1 起。
 
-## 任务一：PCS 与 PCS 之间保证距离
-- 自动多排（按 Panel 自动计算 SET）现在保证相邻 PCS 净距不小于「连接筋 / 通道宽」（默认 2 mm），不再紧贴。
-- 应用自动 SET 结果时回填最小净距，重新生成仍保持该距离。
-- PCS 本体净距始终经 `generate` 真实轮廓校验（重叠/相接直接拒绝）。
+## 六项重构
+1. **控制器 + 页面 widget**：新增 `ModeComparisonSection`（排版方案比较页独立 widget），搬出 `populateModeTable/launchHeavyModes/modeCandidates_` 与比较表/应用按钮；对话框只留协调（预检查、预览渲染、应用到 SET）。
+2. **统一异步搜索调度**：新增 `SearchController<T>`，统一 token/busy/取消/等待/结果回调；比较的 fast/heavy 两阶段改由它调度，修复此前 `optimizing_`/`applyMode_` 时序 bug；取消按钮真正取消比较任务。
+3. **参数模型化**：新增 `PanelParams` 结构（含 JSON 序列化），`readPanelParams/writePanelParams` 双向绑定 ~40 个输入控件；`options()/applyMaterial` 经由模型，复用模板序列化。
+4. **预览/输出分离**：新增 `PreviewController::applyDisplay`，屏蔽/颜色只作用于预览图层，`drawing()` 保持纯函数、加工输出不受影响。
+5. **策略注册化**：`PanelModePlanner` 改为策略注册表（name/note/fast-heavy 分级/生成器函数），新增拼版方式只改注册表+生成器，不改 UI。
+6. **主窗口集成**：拼版为非模态窗口（0.0.35 起），结果实时送入主窗口标签，主窗口不阻塞。
 
-## 任务二：硬板 / 软板 Panel 预设改框选 + 右侧自定义
-- 硬板 Panel（18.42×24.42、20.42×24.42、21.42×24.42、24.42×28.42、28.42×32.42 in）改为下拉框选。
-- 软板 Panel（250×350、300×400、350×450 mm）改为下拉框选，并新增 400×500、450×600、500×600、200×300、250×400 mm。
-- 每行右侧新增自定义 Panel 宽/高输入，与下方 Panel 长宽双向同步；修改即标记「自定义」。
-- 保留「当前存为硬板/软板预设」，补充预设仍按 QSettings 持久化并进入下拉框。
-
-## 任务三：自动多排按原始 PCS + 连接筋宽计算 SET
-- 新增「连接筋 / 通道宽 (mm)」输入（默认 2，0 = 仅按最小净距）。
-- SET 包络 = 原始 PCS 尺寸 + 连接筋宽（列/行间距），真实轮廓搜索净距 = max(最小净距, 连接筋宽)。
-- 引擎 `AutoSetOptions.ribWidth` 默认 0（不改变既有引擎行为），UI 默认 2 以保证距离。
-
-## 任务四：检查与打包
-- CTest 16/16 通过（含新增 `autoSetRibWidthAddsClearanceAndSetSize` 回归与更新后的 `panelDrivenAutoSetSizing`）。
-- 打包产物：`dist/CAD-0.0.1.exe`（单文件便携）、`CAD-0.0.1-Setup.exe`、`CAD-0.0.1-Windows-x64.zip`。
-
-## 提醒
-- 连接筋宽为几何/净距参数，不校核连接强度、铜层禁布或加工可行性，投产须工程确认。
-- 偏置参考线层（NOT_FOR_CUT / PREVIEW）仅视觉参考，非刀路。
+## 验证
+- CTest 16/16 通过（含比较/取消/失效、参考反推、多材料、WPNL 等回归）。
+- 交付：**`dist/CAD-0.0.1.exe`** 与 **`dist/CAD-0.0.1-Setup.exe`**（另有 `-Windows-x64.zip`）。
